@@ -30,6 +30,8 @@ at that moment - a takeaway, a definition, an analogy, a warning, a real number 
 words, 2-5 words, at most 24 characters. A title that copies 3+ words in a row from SPOKEN is NOT relevant ("AMOUNT OF
 PARAMETERS" while someone says "the amount of parameters"). Vague titles ("SECRET TIP", "FOLLOW",
 "EXPERTS") or titles about something said at a different moment are NOT relevant either.
+A title that names the specific person, company or product being talked about ("SAM ALTMAN",
+"LM STUDIO") IS relevant - keep it.
 For every window return:
 - relevant: does the current title state the point of SPOKEN, specifically and in its own words?
 - title: keep it if relevant, else a new 2-5 word UPPERCASE title stating that point
@@ -303,6 +305,11 @@ def run(ctx) -> None:
                 continue
             new_title = short_title(f.get("title") or s["title"])               # ST1-ST4: whole words
             if is_echo(new_title, s["spoken"]):           # EC1-EC3: never swap in an echo
+                new_title = s["title"]
+            # a title naming the specific person/product being talked about ("SAM ALTMAN") is
+            # exactly what the window should show - never rewrite it into a generic phrase
+            named = [n.upper() for n in named_things(s["spoken"])]
+            if any(n in s["title"].upper() for n in named) and not any(n in new_title for n in named):
                 new_title = s["title"]
             if (not f.get("relevant", True) or is_echo(s["title"], s["spoken"])) and new_title != s["title"]:
                 ctx.log(f'#{s["index"]} title "{s["title"]}" -> "{new_title}" ({f.get("why", "")})')

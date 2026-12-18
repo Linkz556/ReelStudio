@@ -53,4 +53,4 @@ log "headless Chromium for page screenshots"
 .venv/bin/python -m playwright install chromium
 
 chmod +x launch.sh install_launcher.sh 2>/dev/null || true
-log "done. Next: ./install_launcher.sh  (adds ReelStudio to your desktop + app grid)"
+log "done. Next: start llama-server (README, Install step 3), then ./launch.sh"

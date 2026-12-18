@@ -124,8 +124,9 @@ def ensure_server(log: Callable[[str], None] = print) -> None:
     try:
         requests.get(f"{_base()}/health", timeout=3).raise_for_status()
     except Exception:
-        msg = (f"llama.cpp server is not answering at {_base()} - start it with "
-               "`sudo systemctl start llama-server`")
+        msg = (f"llama.cpp server is not answering at {_base()} - start llama-server "
+               "(`sudo systemctl start llama-server` if you set it up as a service; see README "
+               "'Install', step 3)")
         log(msg)
         raise RuntimeError(msg)
 
@@ -177,7 +178,8 @@ def _load_and_wait(model: str, log, timeout: float) -> None:
             break
         _emit("status", f"loading {model}… {time.time() - t0:.0f}s")
         time.sleep(1)
-    raise RuntimeError(f"llama.cpp could not load '{model}' (status {_status(model)}) - see `journalctl -u llama-server`")
+    raise RuntimeError(f"llama.cpp could not load '{model}' (status {_status(model)}) - check the llama-server output "
+                       "(`journalctl -u llama-server` if it runs as a service, else its terminal)")
 
 
 def ensure_loaded(model: str, log: Callable[[str], None] = print, timeout: float = 900) -> None:

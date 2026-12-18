@@ -44,7 +44,7 @@ def ensure_running(log=print) -> None:
             log("ComfyUI ready")
             return
         time.sleep(1)
-    raise RuntimeError("ComfyUI did not start - see .reelstudio/comfyui.log")
+    raise RuntimeError(f"ComfyUI did not start - see {STATE_DIR / 'comfyui.log'}")
 
 
 def free(log=print, timeout: float = 30) -> None:

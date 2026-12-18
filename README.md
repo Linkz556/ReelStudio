@@ -11,22 +11,79 @@ Finished/   approved reels: <slug>.mp4 + caption.md, ready to post manually
 ```
 
 ## Requirements
-- Linux (built on Ubuntu + GNOME), an NVIDIA GPU with 16 GB VRAM (CUDA 12.8 PyTorch), ~40 GB disk
-  for models; `ffmpeg`, `git`, `curl`.
-- [Kdenlive](https://kdenlive.org) (provides `melt`, used for the final render).
-- A [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` in router mode on
-  127.0.0.1:8080 with presets named like the ones in `config/settings.json` (`gemma-4` by default:
-  a vision-capable model with its mmproj, used for planning and the overlay check) - or pick
-  Claude (`claude -p`, needs Claude Code) per step in the GUI.
-- `./setup.sh` installs the rest: the Python env (uv), WhisperX, ComfyUI + FLUX.1-schnell for
-  generated images, the YuNet face model, the voice model and the fonts.
-- Optional: a free Pexels API key in `config/settings.json` (`keys.pexels`) for more photos.
+- **Linux** (built and tested on Ubuntu + GNOME; macOS/Windows are not supported - the scripts use
+  `setsid`, `xdg-open`, systemd and CUDA).
+- An **NVIDIA GPU with 16 GB VRAM** and a working driver (`nvidia-smi` must work), ~60 GB free disk.
+- System packages: `git`, `curl`, `ffmpeg`, `python3`, `fontconfig` and **Kdenlive** (it provides
+  `melt`, used for the final render). On Ubuntu:
+  `sudo apt install git curl ffmpeg python3 fontconfig kdenlive`
+- A **llama.cpp `llama-server`** on 127.0.0.1:8080 (step 3 below) - or switch every LLM step to
+  Claude (`claude -p`, needs Claude Code installed and logged in) in the GUI.
 
-## Run it
-- **Desktop/app grid:** `./install_launcher.sh` once, then click **ReelStudio**.
+## Install (first time, in this order)
+1. **Get the code**
+   ```
+   git clone https://github.com/Linkz556/ReelStudio.git ~/ReelStudio
+   cd ~/ReelStudio
+   ```
+2. **Run the installer** - `./setup.sh` (30-60 min, ~20 GB of downloads; safe to re-run if it
+   stops). It installs the Python env (uv), WhisperX, ComfyUI + FLUX.1-schnell, the voice model
+   and headless Chromium. It must end with `==> done.` - if it stopped on an error, fix that
+   error and run it again. **`./launch.sh` cannot work until setup has finished.**
+3. **Start a llama.cpp server** (the LLM for planning, cutting and the overlay check):
+   - Download a CUDA build of llama.cpp for Linux from
+     <https://github.com/ggml-org/llama.cpp/releases> (`llama-bNNNN-bin-ubuntu-cuda-*-x64.tar.gz`)
+     and unpack it, e.g. to `~/models/llama.cpp/current/`.
+   - Download a vision-capable GGUF model **and its `mmproj` file** from Hugging Face. The
+     default is Gemma 4 26B-A4B-it QAT (`gemma-4-26B-A4B-it-QAT-Q4_0.gguf` +
+     `mmproj-gemma-4-26B-A4B-it-QAT-BF16.gguf`).
+   - Create `~/models/llama.cpp/models.ini`. The section name (`[gemma-4]`) must match the
+     model name in `config/settings.json` (`"llamacpp:gemma-4"`):
+     ```ini
+     version = 1
+     [*]
+     c = 65536
+     flash-attn = on
+     jinja = true
+
+     [gemma-4]
+     model = /home/YOU/models/gemma-4-26B-A4B-it-QAT-GGUF/gemma-4-26B-A4B-it-QAT-Q4_0.gguf
+     mmproj = /home/YOU/models/gemma-4-26B-A4B-it-QAT-GGUF/mmproj-gemma-4-26B-A4B-it-QAT-BF16.gguf
+     ```
+   - Start it (keep this terminal open), and check that `curl 127.0.0.1:8080/health` answers:
+     ```
+     cd ~/models/llama.cpp/current
+     LD_LIBRARY_PATH=$PWD ./llama-server --models-preset ~/models/llama.cpp/models.ini \
+       --models-max 1 --host 127.0.0.1 --port 8080
+     ```
+   - Optional: to have it start on boot, make it a systemd service named `llama-server`
+     (`/etc/systemd/system/llama-server.service` with that command as `ExecStart`, your user as
+     `User`, then `sudo systemctl enable --now llama-server`).
+   - No GPU for this? Skip it, and choose a Claude model for every LLM step in the GUI.
+4. **Start ReelStudio** - `./launch.sh` opens http://127.0.0.1:8765 in your browser.
+   Drop a video into `Inbox/` and press **RUN ALL** (or `./launch.sh --process-inbox`).
+5. Optional: `./install_launcher.sh` adds a **ReelStudio** icon to the desktop and app grid.
+   Optional: a free Pexels API key in `config/settings.json` (`keys.pexels`) for more photos.
+
+## Run it (after install)
+- **Desktop/app grid:** click **ReelStudio** (after `./install_launcher.sh`).
 - **Terminal:** `./launch.sh` (GUI) · `./launch.sh --process-inbox` (queue Inbox too) · `./stop.sh`
 - **Claude Code:** the `reel` skill (copy `skill/reel` to `~/.claude/skills/reel`).
-- First-time install / repair: `./setup.sh` (safe to re-run).
+
+## Troubleshooting
+- **Where are the logs?** In the hidden folder `.reelstudio/` *inside the ReelStudio folder*
+  (e.g. `~/ReelStudio/.reelstudio/server.log`). Hidden folders don't show in `ls` (use `ls -a`)
+  or in Files (press Ctrl+H). `server.log` = the app, `comfyui.log` = image generation.
+  Each step also writes `Projects/<video>/steps/NN_<step>/log.txt` (shown in the GUI's step card).
+- **"ReelStudio is not installed yet" / `setsid: failed to execute .venv/bin/uvicorn`:**
+  `./setup.sh` has not finished - run it again and read the first error it prints.
+- **The desktop icon does nothing:** it runs without a terminal, so errors are invisible. Run
+  `./launch.sh` in a terminal once to see the message.
+- **"llama.cpp server is not answering at http://127.0.0.1:8080":** step 3 above isn't running.
+- **"llama.cpp has no model 'gemma-4'":** the `[section]` name in `models.ini` doesn't match
+  `config/settings.json` - rename one of them, then restart `llama-server`.
+- **"ComfyUI not installed":** `./setup.sh` stopped before the ComfyUI part - re-run it.
+- **Port 8765 already in use:** change `server.port` in `config/settings.json`.
 
 ## Pipeline (each step = one card in the GUI, with model picker + live log + re-run)
 | # | Step | Model | Writes (in `steps/NN_name/`) |
@@ -85,7 +142,7 @@ LLM choices: any model in your llama.cpp router (its `models.ini`, served by the
 `target_seconds` (60), `cutting.max_pause`, filler list, overlay spacing (2-5 s), max
 full-screen cutaways, `keys.pexels` (optional free key for more photos), `llamacpp.base_url`
 (http://127.0.0.1:8080). To add a model: add a `[name]` section to models.ini (model + mmproj for vision)
-and `sudo systemctl restart llama-server`.
+and restart `llama-server`.
 - `captions`: `y` (vertical centre, 1400 of 1920), `font_size`, `max_words` / `max_chars`
   per line. No bar or box behind the words (black outline only). Captions never move.
 - `overlays.min_relevance` / `min_quality` (0-10): how strict the vision check is;

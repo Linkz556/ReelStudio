@@ -137,8 +137,8 @@ def local_models() -> list[str]:
         return []
 
 
-def _status(model: str) -> str:
-    for m in _listing().get("data", []):
+def _status(model: str, timeout: float = 3) -> str:
+    for m in _listing(timeout).get("data", []):
         if m["id"] == model:
             return (m.get("status") or {}).get("value", "unknown")
     return "missing"
@@ -166,10 +166,13 @@ def _wait_for_vram(log, timeout: float = 90) -> None:
 
 def _load_and_wait(model: str, log, timeout: float) -> None:
     t0 = time.time()
-    if _status(model) != "loading":
+    if _status(model, timeout=15) != "loading":
         requests.post(f"{_base()}/models/load", json={"model": model}, timeout=60).raise_for_status()
     while time.time() - t0 < timeout:
-        st = _status(model)
+        try:
+            st = _status(model, timeout=15)
+        except requests.RequestException:   # a router busy loading weights can answer slowly:
+            st = "loading"                  # that is not a failure, keep waiting
         if st == "loaded":
             log(f"{model} ready after {time.time() - t0:.0f}s")
             return

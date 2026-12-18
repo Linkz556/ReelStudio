@@ -1,0 +1,114 @@
+"""Minimal ComfyUI API client for FLUX.1-schnell (GGUF)."""
+from __future__ import annotations
+
+import io
+import random
+import subprocess
+import time
+import uuid
+
+import requests
+from PIL import Image
+
+from .core import ROOT, STATE_DIR, load_settings
+
+COMFY_DIR = ROOT / "vendor" / "ComfyUI"
+
+
+def _base() -> str:
+    return load_settings()["comfyui"]["base_url"].rstrip("/")
+
+
+def alive() -> bool:
+    try:
+        return requests.get(f"{_base()}/system_stats", timeout=2).ok
+    except Exception:
+        return False
+
+
+def ensure_running(log=print) -> None:
+    if alive():
+        return
+    if not load_settings()["comfyui"].get("autostart", True):
+        raise RuntimeError("ComfyUI is not running and autostart is off")
+    py = COMFY_DIR / ".venv" / "bin" / "python"
+    if not py.exists():
+        raise RuntimeError("ComfyUI not installed - run ./setup.sh")
+    port = _base().rsplit(":", 1)[-1]
+    log("starting ComfyUI…")
+    subprocess.Popen([str(py), "main.py", "--listen", "127.0.0.1", "--port", port],
+                     cwd=COMFY_DIR, stdout=open(STATE_DIR / "comfyui.log", "a"),
+                     stderr=subprocess.STDOUT, start_new_session=True)
+    for _ in range(180):
+        if alive():
+            log("ComfyUI ready")
+            return
+        time.sleep(1)
+    raise RuntimeError("ComfyUI did not start - see .reelstudio/comfyui.log")
+
+
+def free(log=print, timeout: float = 30) -> None:
+    """Give ALL of its VRAM back: ComfyUI's /free leaves the CUDA context and cache behind,
+    which made llama.cpp load models half on the CPU. So we stop the process; it restarts
+    by itself (ensure_running) the next time FLUX is needed."""
+    try:
+        requests.post(f"{_base()}/free", json={"unload_models": True, "free_memory": True}, timeout=10)
+    except Exception:
+        pass
+    port = _base().rsplit(":", 1)[-1]
+    pids = subprocess.run(["pgrep", "-f", f"ComfyUI/.venv/bin/python main.py.*--port {port}"],
+                          capture_output=True, text=True).stdout.split()
+    for pid in pids:
+        subprocess.run(["kill", pid], capture_output=True)
+    t0 = time.time()
+    while pids and alive() and time.time() - t0 < timeout:
+        time.sleep(0.5)
+    for pid in pids:                                   # still there? force it
+        subprocess.run(["kill", "-9", pid], capture_output=True)
+    if pids:
+        log("ComfyUI stopped (VRAM fully released)")
+
+
+def flux_workflow(prompt: str, w: int, h: int, seed: int) -> dict:
+    return {
+        "1": {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": "flux1-schnell-Q6_K.gguf"}},
+        "2": {"class_type": "DualCLIPLoader", "inputs": {
+            "clip_name1": "t5xxl_fp8_e4m3fn.safetensors", "clip_name2": "clip_l.safetensors", "type": "flux"}},
+        "3": {"class_type": "VAELoader", "inputs": {"vae_name": "ae.safetensors"}},
+        "4": {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": ["2", 0]}},
+        "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}},
+        "6": {"class_type": "EmptySD3LatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+        "7": {"class_type": "KSampler", "inputs": {
+            "model": ["1", 0], "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["6", 0],
+            "seed": seed, "steps": 4, "cfg": 1.0, "sampler_name": "euler", "scheduler": "simple",
+            "denoise": 1.0}},
+        "8": {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}},
+        "9": {"class_type": "SaveImage", "inputs": {"images": ["8", 0], "filename_prefix": "reelstudio"}},
+    }
+
+
+def generate(prompt: str, w: int, h: int, seed: int | None = None, timeout: int = 300) -> Image.Image:
+    seed = seed if seed is not None else random.randint(0, 2**31 - 1)
+    wf = flux_workflow(prompt, w // 64 * 64, h // 64 * 64, seed)
+    from . import audit
+    audit.tool("comfyui-flux", [prompt], width=w // 64 * 64, height=h // 64 * 64, seed=seed,
+               purpose="generate an AI image (prompt, size and seed reproduce it)")
+    r = requests.post(f"{_base()}/prompt", json={"prompt": wf, "client_id": str(uuid.uuid4())}, timeout=30)
+    if not r.ok:
+        raise RuntimeError(f"ComfyUI rejected workflow: {r.text[:400]}")
+    pid = r.json()["prompt_id"]
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        hist = requests.get(f"{_base()}/history/{pid}", timeout=10).json()
+        if pid in hist:
+            entry = hist[pid]
+            if entry.get("status", {}).get("status_str") == "error":
+                raise RuntimeError(f"ComfyUI error: {entry['status']}")
+            for node in entry.get("outputs", {}).values():
+                for im in node.get("images", []):
+                    data = requests.get(f"{_base()}/view", timeout=30, params={
+                        "filename": im["filename"], "subfolder": im.get("subfolder", ""),
+                        "type": im.get("type", "output")}).content
+                    return Image.open(io.BytesIO(data)).convert("RGB")
+        time.sleep(0.7)
+    raise TimeoutError("ComfyUI generation timed out")

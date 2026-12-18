@@ -1,0 +1,27 @@
+# Python / tooling
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.hypothesis/
+.claude/
+
+# Runtime state, logs, local backups
+.reelstudio/
+backups/
+staging-audit/
+
+# Media + per-user data (large, private)
+Inbox/*
+Projects/*
+Finished/*
+samples/
+!Inbox/.gitkeep
+!Projects/.gitkeep
+!Finished/.gitkeep
+*.mp4
+*.mov
+*.mkv
+
+# Vendored third-party installs (setup.sh fetches them)
+vendor/ComfyUI/

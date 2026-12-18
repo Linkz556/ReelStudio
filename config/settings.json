@@ -1,0 +1,105 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8765
+  },
+  "comfyui": {
+    "base_url": "http://127.0.0.1:8188",
+    "autostart": true
+  },
+  "keys": {
+    "pexels": ""
+  },
+  "target_seconds": 60,
+  "fps": 30,
+  "steps": {
+    "transcribe": "whisperx:large-v3",
+    "cut": "llamacpp:gemma-4",
+    "hooks": "llamacpp:gemma-4",
+    "overlay_plan": "llamacpp:gemma-4",
+    "overlays": "comfyui:flux-schnell",
+    "overlay_check": "llamacpp:gemma-4",
+    "post_caption": "llamacpp:gemma-4",
+    "split": "llamacpp:gemma-4"
+  },
+  "cutting": {
+    "max_pause": 0.3,
+    "pad_before": 0.05,
+    "pad_after": 0.08,
+    "fillers": [
+      "um",
+      "umm",
+      "uh",
+      "uhh",
+      "uhm",
+      "erm",
+      "er",
+      "ah",
+      "ahh",
+      "hmm",
+      "mm",
+      "mhm"
+    ]
+  },
+  "captions": {
+    "y": 1400,
+    "font_size": 112,
+    "max_chars": 16,
+    "max_words": 3
+  },
+  "overlays": {
+    "min_gap": 2.0,
+    "max_gap": 5.0,
+    "max_silence": 10.0,
+    "max_fullscreen": 2,
+    "history_videos": 3,
+    "candidates_per_slot": 3,
+    "min_relevance": 6,
+    "min_quality": 5,
+    "sources": [
+      "openverse",
+      "wikimedia",
+      "pexels",
+      "screenshot",
+      "ai"
+    ],
+    "max_ai_look": 6,
+    "max_terminal": 2
+  },
+  "style": {
+    "red": "#E53935",
+    "black": "#0A0A0A",
+    "white": "#FFFFFF",
+    "display_font": "Anton",
+    "mono_font": "JetBrains Mono"
+  },
+  "think": {
+    "cut": true,
+    "hooks": false,
+    "overlay_plan": true,
+    "overlay_check": false,
+    "post_caption": false,
+    "split": false
+  },
+  "llamacpp": {
+    "base_url": "http://127.0.0.1:8080",
+    "unload_before_gpu_steps": true,
+    "note": "llama.cpp router server (llama-server with a models.ini of presets); may be shared with other local apps",
+    "max_tokens": {
+      "think": 16384
+    }
+  },
+  "motion": {
+    "enabled": true,
+    "overlays": true,
+    "captions": true
+  },
+  "split": {
+    "min_seconds": 240,
+    "max_clips": 8,
+    "min_raw": 45,
+    "max_raw": 120,
+    "min_score": 6,
+    "max_listed": 16
+  }
+}

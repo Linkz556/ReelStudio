@@ -1,0 +1,209 @@
+"""Property tests for the 2026-12-17 overlay fixes: window titles are never cut off (FT, ST),
+a window is never animated empty (BB, LB, window_picture). No browser, no GPU.
+
+Run:  .venv/bin/python -m pytest -q tests/test_overlay_fixes.py
+"""
+from __future__ import annotations
+
+from hypothesis import given, settings, strategies as st
+from PIL import Image
+
+from app.graphics import TITLE_H, mono, overlay_canvas
+from app.motion import body_box, looks_blank, window_picture
+from app.motion_math import TITLE_CHAR_W, TITLE_INNER_H, TITLE_LINE_H, fit_title, title_space
+from app.overlay_rules import short_title
+
+word_s = st.text(st.sampled_from("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-=:'"), min_size=1, max_size=40)
+raw_title_s = st.lists(word_s, min_size=0, max_size=12).map(" ".join)
+# what reaches fit_title in the pipeline: short_title() output, in windows >= 450 px (graphics.LAYOUTS)
+title_s = raw_title_s.map(short_title)
+width_s = st.integers(450, 1080)
+
+
+# --------------------------------------------------------------------------- fit_title (FT1-FT5)
+
+@settings(max_examples=400)
+@given(title_s, width_s)
+def test_fit_title_never_cut(text, w):
+    size, lines = fit_title(text, w)
+    norm = " ".join(text.upper().split())
+    assert " ".join(lines) == norm                                              # FT2
+    assert 1 <= len(lines) <= 2                                                 # FT3
+    assert 1 <= size <= 24                                                      # FT4
+    assert len(lines) * size * TITLE_LINE_H <= TITLE_INNER_H + 1e-9             # FT3
+    for line in lines:
+        assert len(line) * TITLE_CHAR_W * size <= title_space(w) + 1e-9        # FT1
+
+
+@settings(max_examples=300)
+@given(title_s.filter(lambda t: len(t) <= 28), width_s)
+def test_fit_title_readable(text, w):
+    """Any real title (<= 28 chars, whole words) is drawn at >= 17 px - readable on a phone."""
+    assert fit_title(text, w)[0] >= 17
+
+
+@settings(max_examples=300)
+@given(title_s, width_s, st.integers(0, 400))
+def test_fit_title_monotone(text, w, extra):
+    assert fit_title(text, w + extra)[0] >= fit_title(text, w)[0]               # FT5
+
+
+@settings(max_examples=60, deadline=None)
+@given(title_s.filter(lambda t: t.strip()), width_s)
+def test_fit_title_real_font_fits(text, w):
+    """FT1 against the actual font file, not just the 0.6 em model."""
+    size, lines = fit_title(text, w)
+    f = mono(size)
+    assert all(f.getlength(l) <= title_space(w) + 0.5 for l in lines)
+
+
+# --------------------------------------------------------------------------- short_title (ST1-ST4)
+
+@settings(max_examples=400)
+@given(raw_title_s, st.integers(4, 40))
+def test_short_title(text, n):
+    out = short_title(text, n)
+    words = text.upper().split()
+    got = out.split()
+    assert got == words[:len(got)]                                              # ST1 whole words
+    assert len(out) <= n or len(got) == 1                                       # ST2
+    assert short_title(out, n) == out                                           # ST3
+    if len(" ".join(words)) <= n:
+        assert out == " ".join(words)                                           # ST4
+
+
+# --------------------------------------------------------------------------- never an empty window
+
+@given(st.tuples(st.integers(0, 255), st.integers(0, 255), st.integers(0, 255)),
+       st.integers(8, 300), st.integers(8, 300))
+def test_flat_is_blank(rgb, w, h):
+    assert looks_blank(Image.new("RGB", (w, h), rgb))                           # LB1
+
+
+@given(st.integers(0, 100), st.integers(155, 255), st.floats(0.05, 0.95))
+def test_two_colours_not_blank(a, b, frac):
+    img = Image.new("L", (200, 200), a)
+    img.paste(b, (0, 0, 200, max(10, int(200 * frac))))
+    assert not looks_blank(img)                                                 # LB2
+
+
+@given(st.integers(0, 600), st.integers(0, 1400), st.integers(150, 1000), st.integers(120, 700))
+def test_body_box_inside(x, y, w, h):
+    bx, by, bw, bh = body_box((x, y, w, h))                                     # BB1
+    assert bx >= x and by >= y + TITLE_H and bx + bw <= x + w and by + bh <= y + h
+
+
+def test_window_picture_falls_back_to_layer(tmp_path):
+    """raw missing (a planned diagram) -> the body is cut from the still layer, never empty."""
+    body = Image.new("RGB", (300, 200), "white")
+    body.paste((229, 57, 53), (40, 40, 200, 120))
+    rect = (40, 160, 500, 470)
+    overlay_canvas(body, "top_left", "A DIAGRAM", rect).save(tmp_path / "l.png")
+    o = {"index": 4, "layout": "top_left", "rect": list(rect), "raw": None, "layer": "l.png"}
+    pic = window_picture(tmp_path, o, tmp_path / "bodies")
+    assert pic is not None and not looks_blank(Image.open(pic))
+    # a raw that exists but is flat white is not trusted either
+    Image.new("RGB", (64, 64), "white").save(tmp_path / "flat.png")
+    pic2 = window_picture(tmp_path, {**o, "raw": "flat.png"}, tmp_path / "bodies")
+    assert pic2 is not None and pic2.name == "04.png"
+
+
+def test_window_picture_none_when_nothing_usable(tmp_path):
+    o = {"index": 1, "layout": "top", "rect": [80, 150, 920, 620], "raw": "missing.jpg", "layer": "nope.png"}
+    assert window_picture(tmp_path, o, tmp_path / "bodies") is None
+
+
+# --------------------------------------------------------------------------- checklist template
+
+from app.graphics import anton, checklist_layout, diagram  # noqa: E402
+from app.motion import body_box as _bb, overlay_item  # noqa: E402
+from app.motion_math import check_times  # noqa: E402
+from app.overlay_rules import clean_diagram  # noqa: E402
+
+
+@settings(max_examples=400)
+@given(st.integers(0, 8), st.floats(0, 5), st.floats(-1, 10))
+def test_check_times(n, start, end):
+    ts = check_times(n, start, end)
+    assert len(ts) == n                                                         # CT1
+    hi = max(start, end)
+    for t0, t1 in ts:
+        assert start - 1e-9 <= t0 <= t1 <= hi + 1e-9                            # CT1
+        if end > start:
+            assert t1 > t0                                                      # CT3
+    for (a0, a1), (b0, b1) in zip(ts, ts[1:]):
+        assert a1 <= b0 + 1e-9                                                  # CT2
+    gaps = [b[0] - a[0] for a, b in zip(ts, ts[1:])]
+    assert all(abs(g - gaps[0]) < 1e-9 for g in gaps)                           # CT4
+
+
+item_s = st.text(st.sampled_from("abcdefghij 0123456789-"), min_size=0, max_size=40)
+
+
+@settings(max_examples=300)
+@given(st.lists(st.one_of(item_s, st.fixed_dictionaries({"text": item_s})), max_size=8))
+def test_clean_checklist(items):
+    out = clean_diagram({"type": "checklist", "heading": "steps", "items": items})
+    if out is not None:
+        assert 2 <= len(out["items"]) <= 5                                       # CD4
+        assert all(1 <= len(i["text"].split()) <= 5 for i in out["items"])      # CD2
+        assert clean_diagram(out) == out                                        # CD6
+
+
+@settings(max_examples=40, deadline=None)
+@given(st.lists(st.lists(st.sampled_from(["CHECK", "YOUR", "VRAM", "QUANTIZATION", "4-BIT", "TOKENS",
+                                          "PER", "SECOND", "CONTEXT", "WINDOW"]), min_size=1, max_size=5)
+                .map(" ".join), min_size=2, max_size=5),
+       st.sampled_from([(40, 160, 500, 470), (30, 760, 450, 420), (80, 150, 920, 620)]))
+def test_checklist_text_fits(texts, rect):
+    """Every line of a checklist stays inside the window body and never runs into the next row."""
+    _, _, w, h = _bb(rect)
+    lay = checklist_layout({"heading": "BEFORE YOU START", "items": [{"text": t} for t in texts]}, w, h)
+    for r in lay["rows"]:
+        f = anton(r["px"])
+        assert all(r["tx"] + f.getlength(l) <= w for l in r["lines"])
+        assert r["y"] <= r["ty"] and r["ty"] + r["lh"] * len(r["lines"]) <= r["y"] + r["h"] + 1
+        assert r["by"] + r["box"] <= r["y"] + r["h"] and r["y"] + r["h"] <= h
+    diagram({"type": "checklist", "items": [{"text": t} for t in texts]}, w, h)   # draws without error
+
+
+def test_checklist_motion_item():
+    spec = {"type": "checklist", "items": [{"text": "A"}, {"text": "B"}, {"text": "C"}]}
+    o = {"index": 0, "start": 1, "end": 4, "layout": "top_left", "rect": [40, 160, 500, 470],
+         "kind": "diagram", "spec": spec, "label": "STEPS"}
+    it = overlay_item(o, "pop", None, 30, frames=90)
+    assert it["type"] == "checklist" and len(it["checks"]) == 3
+    assert it["checks"][-1][1] <= it["duration"] - it["exit_d"]                 # done before the exit
+
+
+# --------------------------------------------------------------------------- named things (NT1-NT4)
+
+from app.overlay_rules import GENERIC, _STOP, named_things  # noqa: E402
+
+tok_s = st.sampled_from(["Sam", "Altman", "said", "the", "The", "LM", "Studio", "runs", "on", "RTX", "5080",
+                         "and", "Gemma", "4", "AI", "GPU", "So", "I", "OpenAI", "is", "great", "models",
+                         "Everything", "you", "do", "NVIDIA", "llama.cpp"])
+punct_s = st.sampled_from(["", "", "", ".", ",", "?"])
+speech_s = st.lists(st.tuples(tok_s, punct_s), max_size=30).map(lambda ts: " ".join(t + p for t, p in ts))
+
+
+@settings(max_examples=500)
+@given(speech_s)
+def test_named_things_invariants(text):
+    out = named_things(text)
+    toks = [w.strip(".,?!;:") for w in text.split()]
+    for name in out:
+        parts = name.split()
+        assert any(toks[i:i + len(parts)] == parts for i in range(len(toks)))     # NT1
+        assert any(p.lower() not in _STOP and p.lower() not in GENERIC and not p.isdigit()
+                   for p in parts)                                                  # NT2
+    assert len({n.lower() for n in out}) == len(out)                                # NT4
+    assert named_things(text.lower()) == [] or all(any(c.isdigit() for c in n) for n in named_things(text.lower()))
+
+
+def test_named_things_examples():
+    assert named_things("going back to what Sam Altman said, the metered quotation.") == ["Sam Altman"]
+    assert named_things("Everything that you do can be broken down into processes and systems.") == []
+    assert named_things("I run LM Studio on an RTX 5080. NVIDIA wins.") == ["LM Studio", "RTX 5080", "NVIDIA"]
+    assert named_things("The GPU and the AI matter.") == []
+    assert named_things("models are like choosing your class in a game") == []              # NT3

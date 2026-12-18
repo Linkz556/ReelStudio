@@ -1,0 +1,21 @@
+ReelStudio Motion Graphics
+==========================
+
+The animated overlay / caption renderer in ReelStudio is a Python port of ideas and code
+patterns from HyperFrames by HeyGen (https://github.com/heygen-com/hyperframes),
+licensed under the Apache License 2.0 (full text: HYPERFRAMES-LICENSE.txt in this folder).
+Copyright HeyGen, Inc. and HyperFrames contributors.
+
+Derived from HyperFrames (modified):
+- The seek-and-capture technique: one paused GSAP timeline per page, seeked to t = k / fps
+  for every frame k and screenshotted with a transparent background (packages/engine,
+  packages/producer) - reimplemented in Python with Playwright in app/motion.py.
+- Caption rules (skills/hyperframes/references/captions.md): one group on screen at a time,
+  hard kill (visibility: hidden) when a group ends, overflow visible, groups fitted to width.
+- The kinetic-slam word entrance (registry/components/caption-kinetic-slam) and the seeded
+  mulberry32 PRNG used for deterministic glitches (assets/motion/motion.js).
+
+Not derived from HyperFrames: the poster visual style, window/terminal designs, all Python
+code under app/ (motion_math.py, motion.py, steps/motion.py).
+
+Third party, unmodified: vendor/gsap.min.js (GSAP 3.14.2, see vendor/GSAP-LICENSE.txt).

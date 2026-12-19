@@ -321,7 +321,10 @@ def test_hostile_text_is_shown_literally_and_runs_no_script(open_page, app):
         {"start": 2.0, "end": 4.0, "kind": 'content" onmouseover="window.__xss=2" x="', "reason": XSS, "text": XSS}]}))
     (d / "steps/06_hooks/hooks.json").write_text(json.dumps({"options": [
         {"id": '1" onfocus="window.__xss=3" autofocus x="', "card_text": XSS, "angle": XSS, "why": XSS, "spoken_text": XSS}]}))
-    (app.home / "Inbox" / "<img src=x onerror=window.__xss=4>.mp4").write_bytes(b"x")
+    try:
+        (app.home / "Inbox" / "<img src=x onerror=window.__xss=4>.mp4").write_bytes(b"x")
+    except OSError:
+        pass                                                          # Windows does not allow < > in file names
     try:
         page = open_page(select=None, mock_ws=True)
         page.expect_problems = True                                   # the hostile image path 404s
@@ -468,15 +471,17 @@ CONTRAST = """() => {
 def test_text_contrast_meets_wcag_aa(open_page, scheme):
     page = open_page(scheme=scheme, mock_ws=True)
     page.locator('.step[data-step="cut"]').get_by_role("button", name=re.compile("details")).click()
-    state = stored_state = json.loads(json.dumps({"status": "running", "progress": .3, "started": 1, "activity": "working"}))
-    page.ws_send({"type": "step", "slug": SLUG, "step": "motion", "data": state})
+    page.ws_send({"type": "step", "slug": SLUG, "step": "motion",
+                  "data": {"status": "running", "progress": .3, "started": 1, "activity": "working"}})
     page.ws_send({"type": "toast", "text": "a message"})
     page.locator(".toast").wait_for()
-    assert page.evaluate(CONTRAST) == [], stored_state
+    page.locator("#doctor").wait_for()                                # the setup banner is part of the page
+    assert page.evaluate(CONTRAST) == []
 
 
 def test_page_reflows_at_320px_without_sideways_scrolling(open_page):
     page = open_page(width=320, height=700)
+    page.locator("#doctor").wait_for()
     for card in ("cut", "render"):
         page.locator(f'.step[data-step="{card}"]').get_by_role("button", name=re.compile("details")).click()
     size = page.evaluate("({scroll: document.documentElement.scrollWidth, view: innerWidth})")
@@ -486,6 +491,8 @@ def test_page_reflows_at_320px_without_sideways_scrolling(open_page):
 def test_pointer_targets_are_at_least_24px(open_page):
     page = open_page()
     page.locator('.step[data-step="cut"]').get_by_role("button", name=re.compile("details")).click()
+    page.locator('.step[data-step="cut"]').get_by_role("button", name=re.compile("LIVE")).click()
+    page.locator("#doctor").wait_for()
     small = page.evaluate("""() => [...document.querySelectorAll('button, select, input, a[href]')]
         .filter(e => e.getClientRects().length && !e.closest('label'))
         .map(e => [e.className || e.tagName, e.getBoundingClientRect()])

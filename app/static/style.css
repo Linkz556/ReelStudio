@@ -257,12 +257,12 @@ html, body { background-attachment: fixed !important; }
 /* setup problems banner (GET /api/doctor) */
 .doctor { position: relative; margin: 0; padding: 10px 44px 10px 16px; background: #0A0A0A; color: #fff;
   border-bottom: 3px solid var(--red); font-family: "JetBrains Mono", monospace; font-size: 12px; line-height: 1.5; }
-.doctor > b { color: var(--red-ink); letter-spacing: 1px; }
+.doctor > b { color: #FF7A73; letter-spacing: 1px; }      /* on black in both schemes */
 .doctor ul { margin: 6px 0 0; padding-left: 18px; }
 .doctor li { margin-bottom: 4px; }
 .doctor .fix { color: #BDBDBD; }
 .doctor .hint { margin: 6px 0 0; color: #BDBDBD; }
-.doctor .close { position: absolute; top: 8px; right: 12px; background: none; border: 0; color: #fff; cursor: pointer; font-size: 14px; }
+.doctor .close { position: absolute; top: 8px; right: 12px; min-width: 24px; min-height: 24px; background: none; border: 0; color: #fff; cursor: pointer; font-size: 14px; }
 
 /* ---------- local fonts (setup.sh puts them in assets/fonts; no font CDN, works offline) */
 @font-face { font-family: "Anton"; src: local("Anton"), url("/fonts/Anton-Regular.ttf") format("truetype"); font-display: swap; }

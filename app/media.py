@@ -7,11 +7,16 @@ import subprocess
 from pathlib import Path
 from typing import Callable
 
+from .tools import need
+
 
 def ffprobe(path: Path) -> dict:
-    p = subprocess.run(["ffprobe", "-v", "error", "-print_format", "json",
+    p = subprocess.run([need("ffprobe"), "-v", "error", "-print_format", "json",
                         "-show_format", "-show_streams", str(path)],
-                       capture_output=True, text=True, check=True)
+                       capture_output=True, text=True, errors="replace")
+    if p.returncode != 0:
+        why = (p.stderr or "").strip().splitlines()[-1:] or ["unknown reason"]
+        raise RuntimeError(f"cannot read {Path(path).name} - is it a complete video file? (ffprobe: {why[0]})")
     return json.loads(p.stdout)
 
 
@@ -44,7 +49,7 @@ def run_ffmpeg(args: list[str], duration: float | None = None,
                progress: Callable[[float], None] | None = None,
                log: Callable[[str], None] = print) -> None:
     """Run ffmpeg, streaming progress from its stderr."""
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "info", *args]
+    cmd = [need("ffmpeg"), "-y", "-hide_banner", "-loglevel", "info", *args]
     log("$ " + " ".join(cmd))
     from . import audit
     audit.tool("ffmpeg", cmd)

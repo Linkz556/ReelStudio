@@ -40,7 +40,18 @@ def run(ctx) -> None:
     jobs = len(ovs) + (1 if cfg["captions"] else 0)
     t_start = time.time()
 
-    with Stage() as stage:
+    try:
+        stage_cm = Stage()
+        stage = stage_cm.__enter__()
+    except Exception as ex:
+        # no Playwright / no Chromium / missing system libraries: the reel is still made, with
+        # still overlays and .ass subtitles, exactly as with settings.motion.enabled = false
+        hint = "run ./setup.sh again (it installs headless Chromium), or: .venv/bin/python -m playwright install --with-deps chromium"
+        ctx.log(f"motion graphics skipped - headless Chromium could not start ({ex}). To fix: {hint}")
+        write_json(out, {"enabled": False, "reason": f"headless Chromium could not start: {ex}"})
+        ctx.artifact(out, "motion clips manifest")
+        return
+    try:
         for k, (o, enter) in enumerate(zip(ovs, enters)):
             s, e = round(o["start"] * fps), min(round(o["end"] * fps), total)
             if e - s < 2:
@@ -79,6 +90,8 @@ def run(ctx) -> None:
                 ctx.log(f"captions: {len(groups)} animated groups, {n} frames")
             except Exception as ex:
                 ctx.log(f"caption animation failed ({ex}) - Kdenlive uses the .ass subtitles")
+    finally:
+        stage_cm.__exit__(None, None, None)
 
     write_json(out, manifest)
     ctx.log(f"rendered {len(manifest['overlays'])}/{len(ovs)} overlay clips"

@@ -18,15 +18,14 @@ if "REELSTUDIO_HOME" not in os.environ:
     os.environ["REELSTUDIO_HOME"] = tempfile.mkdtemp(prefix="reelstudio-tests-")
 
 
-@pytest.fixture
-def workspace(tmp_path, monkeypatch):
-    """Point every module's workspace paths at tmp_path (the code binds them at import time)."""
+def isolate(monkeypatch, root: Path) -> SimpleNamespace:
+    """Point every module's workspace paths at `root` (the code binds them at import time)."""
     from app import clips, comfy, core, history, server
 
-    ws = SimpleNamespace(root=tmp_path, inbox=tmp_path / "Inbox", projects=tmp_path / "Projects",
-                         finished=tmp_path / "Finished", state=tmp_path / ".reelstudio",
-                         config=tmp_path / "defaults" / "settings.json",
-                         local=tmp_path / "config" / "settings.local.json")
+    ws = SimpleNamespace(root=root, inbox=root / "Inbox", projects=root / "Projects",
+                         finished=root / "Finished", state=root / ".reelstudio",
+                         config=root / "defaults" / "settings.json",
+                         local=root / "config" / "settings.local.json")
     for d in (ws.inbox, ws.projects, ws.finished, ws.state, ws.config.parent, ws.local.parent):
         d.mkdir(parents=True)
     shutil.copy2(REPO / "config" / "settings.json", ws.config)     # a copy tests may break
@@ -43,6 +42,11 @@ def workspace(tmp_path, monkeypatch):
             monkeypatch.setattr(mod, name, value)
     ws.settings = core.load_settings
     return ws
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    return isolate(monkeypatch, tmp_path)
 
 
 @pytest.fixture

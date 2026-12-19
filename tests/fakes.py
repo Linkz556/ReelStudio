@@ -91,3 +91,54 @@ def fake_llama(**kw):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# --------------------------------------------------------------------------- pipeline fakes
+
+SENTENCES = ["Running models locally is easier than you think.",
+             "First you check how much memory your card has.",
+             "Then you pick a model size that fits.",
+             "That is all you need to get started today."]
+
+
+def fake_transcript(duration: float, sentences=SENTENCES) -> dict:
+    """What WhisperX would return for `sentences` spread evenly over `duration` seconds."""
+    span = (duration - 0.6) / len(sentences)
+    segs, t = [], 0.3
+    for i, text in enumerate(sentences):
+        ws = text.split()
+        d = (span - 0.3) / len(ws)
+        words = [{"w": w, "s": round(t + k * d, 3), "e": round(t + (k + 1) * d - 0.02, 3)}
+                 for k, w in enumerate(ws)]
+        segs.append({"id": i, "start": round(t, 3), "end": round(t + span - 0.3, 3), "text": text, "words": words})
+        t += span
+    return {"language": "en", "duration": duration, "segments": segs}
+
+
+def fake_transcribe_step(duration: float):
+    def run(ctx):
+        from app.core import write_json
+        write_json(ctx.dir / "transcript.json", fake_transcript(duration))
+        (ctx.dir / "transcript.txt").write_text("fake transcript", encoding="utf-8")
+        ctx.artifact(ctx.dir / "transcript.json")
+    return run
+
+
+def fake_chat(spec, system, user, **kw):
+    """Canned replies for every LLM step, picked by a phrase of that step's system prompt."""
+    if "scroll-stopping hooks" in system:
+        return json.dumps({"options": [{"spoken_id": None, "card_text": "LOCAL AI IS EASY",
+                                        "angle": "bold claim", "why": "short and concrete"}]})
+    if "plan on-screen overlays" in system:
+        return json.dumps({"overlays": [
+            {"start": 0.6, "end": 3.2, "layout": "top", "kind": "terminal", "label": "START THE SERVER",
+             "lines": [{"kind": "cmd", "text": "llama-server --port 8080"}]},
+            {"start": 5.6, "end": 8.4, "layout": "top", "kind": "diagram", "label": "PICK YOUR SIZE",
+             "spec": {"type": "flow", "heading": "HOW TO START",
+                      "steps": ["CHECK MEMORY", "PICK SIZE", "RUN IT"]}}]})
+    if "Instagram Reel captions" in system:
+        return json.dumps({"caption": "Local AI is easy — réel 🚀", "hashtags": ["localai"]})
+    if "TITLE" in system or "titles" in system.lower():
+        return json.dumps({"slots": []})
+    return json.dumps({"keep": list(range(len(SENTENCES))), "topic": "Local AI: getting started in three steps",
+                       "overlays": [], "slots": [], "prompts": []})

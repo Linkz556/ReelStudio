@@ -96,7 +96,11 @@ def _open_path(path: Path, app_cmd: str | None = None) -> dict:
     """Open a folder/file with the desktop (or `app_cmd`). Never raises: on a machine with no
     desktop opener the browser gets {"ok": False, "path": ...} and shows the path instead."""
     if app_cmd:
-        cmd = [app_cmd, str(path)]
+        from .tools import find, missing_message
+        exe = find(app_cmd)
+        if not exe:
+            return {"ok": False, "path": str(path), "error": missing_message(app_cmd)}
+        cmd = [exe, str(path)]
     elif sys.platform == "darwin":
         cmd = ["open", str(path)]
     elif os.name == "nt":

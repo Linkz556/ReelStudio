@@ -251,11 +251,13 @@ def run_project(project: Project, start: str = "ingest", keep: tuple[str, ...] =
             mod = importlib.import_module(f"app.steps.{name}")
             mod.run(ctx)
         except Exception as e:
-            ctx.log("ERROR: " + "".join(traceback.format_exception_only(type(e), e)).strip())
+            from .tools import explain
+            reason = explain(e) or str(e) or e.__class__.__name__
+            ctx.log("ERROR: " + (explain(e) or "".join(traceback.format_exception_only(type(e), e)).strip()))
             ctx.log(traceback.format_exc())
-            project.step_update(name, status="error", error=str(e), ended=time.time())
+            project.step_update(name, status="error", error=reason, ended=time.time())
             project.update(status="error", current_step=name)
-            audit.end("error", time.time() - t_step, str(e))
+            audit.end("error", time.time() - t_step, reason)
             _write_audit_report(project)
             return
         audit.end("done", time.time() - t_step)

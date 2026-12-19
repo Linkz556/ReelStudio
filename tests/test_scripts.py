@@ -56,7 +56,7 @@ exit 0
 
 
 class Sandbox:
-    def __init__(self, tmp: Path, gpu: bool = False, tools=("uv", "curl", "git", "fc-cache")):
+    def __init__(self, tmp: Path, gpu: bool = False, tools=("uv", "curl", "git", "fc-cache"), system="Linux"):
         self.root = tmp / "dir with spaces" / "Reel Studio"
         self.home = tmp / "home dir"
         self.bin = tmp / "bin"
@@ -75,6 +75,8 @@ class Sandbox:
                 (self.bin / tool).symlink_to(real)
         for name in [*tools, *(["nvidia-smi"] if gpu else [])]:
             self.stub(name, STUBS[name])
+        # the same answers on every machine that runs these tests (a Mac would say Darwin)
+        self.stub("uname", f'#!/usr/bin/env bash\necho {system}\n')
 
     def stub(self, name: str, text: str) -> None:
         p = self.bin / name
@@ -253,6 +255,17 @@ def test_setup_survives_a_chromium_install_failure(box):
     r = box.run("setup.sh", STUB_PY_CODE=1)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "Chromium could not be installed" in r.stdout and "==> done." in r.stdout
+
+
+def test_setup_on_macos_uses_default_pytorch_and_the_mac_font_folder(tmp_path):
+    box = Sandbox(tmp_path, system="Darwin")
+    r = box.run("setup.sh", SKIP_MODELS=1)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "macOS" in r.stdout and "brew install" in r.stdout
+    uv = box.calls("uv ")
+    assert any("torch torchaudio" in c for c in uv) and not any("download.pytorch.org" in c for c in uv)
+    assert len(box.calls("git clone")) == 2                          # ComfyUI is installed on a Mac
+    assert (box.home / "Library" / "Fonts" / "Anton-Regular.ttf").is_file()
 
 
 def test_setup_refuses_to_run_outside_linux_and_macos(box):

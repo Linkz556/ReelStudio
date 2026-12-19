@@ -15,6 +15,7 @@ jobs:
   linux:
     name: ${{ matrix.os }} / Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -42,6 +43,7 @@ jobs:
   other-systems:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -67,4 +69,4 @@ jobs:
         run: python -m app.doctor
         continue-on-error: true
       - name: Tests
-        run: python -m pytest -ra
+        run: python -m pytest -ra -v

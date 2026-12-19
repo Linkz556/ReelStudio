@@ -31,7 +31,13 @@ def _chromium_ok() -> bool:
         return False
 
 
-HAVE_MELT = shutil.which("melt") is not None
+def _melt_ok() -> bool:
+    from app import tools
+    melt = tools.find("melt")
+    return bool(melt) and not tools.melt_missing_plugins(melt)
+
+
+HAVE_MELT = _melt_ok()
 HAVE_CHROMIUM = _chromium_ok()
 
 
@@ -56,7 +62,8 @@ def _steps(slug):
 def reel(tmp_path_factory):
     """One full run, shared by the tests below (about a minute)."""
     if not (HAVE_MELT and HAVE_CHROMIUM):
-        pytest.skip("the full run needs melt and a launchable Chromium (see README 'Tests')")
+        pytest.skip("the full run needs a melt with frei0r + avfilter and a launchable Chromium "
+                    "(./launch.sh --doctor says which is missing)")
     from app import core, pipeline
     from app.core import Project
     mp = pytest.MonkeyPatch()

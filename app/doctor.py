@@ -219,12 +219,13 @@ def check_whisperx(s: dict | None, deep: bool = True) -> Check:
     if not deep:
         return Check(name, OK, "installed")
     code, out = _run([sys.executable, "-c",
-                      "import torch, whisperx; print(torch.__version__, torch.cuda.is_available())"], 180)
+                      "import torch, whisperx; print('RS-TORCH', torch.__version__, torch.cuda.is_available())"], 180)
     if code != 0:
         last = (out.strip().splitlines() or ["unknown error"])[-1][:200]
         return Check(name, FAIL, f"installed but does not import: {last}",
                      "delete .venv and run ./setup.sh (a half-finished install leaves broken packages)")
-    version, cuda = (out.strip().split() + ["?", "False"])[-2:]
+    marker = [line.split() for line in out.splitlines() if line.startswith("RS-TORCH")]
+    version, cuda = (marker[-1][1], marker[-1][2]) if marker and len(marker[-1]) == 3 else ("?", "False")
     if cuda != "True":
         return Check(name, WARN, f"torch {version} cannot use the GPU - transcription runs on the CPU (slow)",
                      "update the NVIDIA driver, then delete .venv and run ./setup.sh")

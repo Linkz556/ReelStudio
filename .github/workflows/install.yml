@@ -28,7 +28,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends ffmpeg melt frei0r-plugins fontconfig curl git
       - name: System packages (macOS)
         if: runner.os == 'macOS'
-        run: brew install ffmpeg mlt
+        run: |
+          brew install ffmpeg
+          brew install --cask kdenlive
+          ls /Applications | grep -i kdenlive
       - name: ./setup.sh
         run: WITH_COMFYUI=0 SKIP_MODELS=1 ./setup.sh
       - name: The heavy packages import

@@ -41,6 +41,11 @@ def alive(pid: int) -> bool:
         out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
                              capture_output=True, text=True, errors="replace").stdout
         return f'"{pid}"' in out
+    try:                                    # our own child that has exited: collect it, it is gone
+        if os.waitpid(pid, os.WNOHANG)[0] == pid:
+            return False
+    except (ChildProcessError, OSError):
+        pass                                # not our child: ask the system
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

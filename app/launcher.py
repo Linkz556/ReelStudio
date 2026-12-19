@@ -49,12 +49,19 @@ def ping(url: str) -> dict | None:
 
 
 def port_in_use(host: str, port: int) -> bool:
+    """True when another program is listening there. Tested by binding, the way the server
+    itself will (a connect() test missed listeners on macOS)."""
+    import errno
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.settimeout(0.5)
-            return s.connect_ex((host, port)) == 0
-    except OSError:                      # a host name that does not resolve: the server will say so
+            if os.name == "nt":
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind((host, port))
         return False
+    except OSError as e:                 # anything else (a host name that does not resolve,
+        return e.errno in (errno.EADDRINUSE, errno.EACCES, 10048, 10013)   # ...): the server will say so
 
 
 def _same(a: str | None, b: Path) -> bool:

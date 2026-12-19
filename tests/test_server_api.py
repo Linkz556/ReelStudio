@@ -93,7 +93,11 @@ def test_models_without_any_llm_server(client, monkeypatch):
     assert r.status_code == 200
     m = r.json()
     assert set(m) >= {"llm", "transcribe", "image"}
-    assert any(x.startswith("claude:") for x in m["llm"])       # Claude stays selectable offline
+    assert m["local_online"] is False and not any(x.startswith("llamacpp:") for x in m["llm"])
+    monkeypatch.setattr(llm.shutil, "which", lambda name: "/usr/bin/claude")
+    assert any(x.startswith("claude:") for x in client.get("/api/models").json()["llm"])   # selectable offline
+    monkeypatch.setattr(llm.shutil, "which", lambda name: None)
+    assert client.get("/api/models").json()["llm"] == []
 
 
 # ------------------------------------------------------------------ settings

@@ -18,7 +18,7 @@ TOOLS: dict[str, dict] = {
              "paths": ["/Applications/kdenlive.app/Contents/MacOS/melt",
                        r"C:\Program Files\kdenlive\bin\melt.exe"],
              "install": {"apt": "melt frei0r-plugins", "dnf": "mlt frei0r-plugins", "pacman": "mlt frei0r-plugins",
-                         "brew": "mlt", "winget": "KDE.Kdenlive"}},
+                         "brew": "--cask kdenlive", "winget": "KDE.Kdenlive"}},
     "kdenlive": {"paths": ["/Applications/kdenlive.app/Contents/MacOS/kdenlive",
                            r"C:\Program Files\kdenlive\bin\kdenlive.exe"],
                  "install": {"apt": "kdenlive", "dnf": "kdenlive", "pacman": "kdenlive",
@@ -35,17 +35,24 @@ class MissingTool(RuntimeError):
     """An external program is not installed; the message says how to install it."""
 
 
-def find(name: str) -> str | None:
-    """Full path of `name`, looking at its other names and at app bundles outside PATH."""
+def candidates(name: str) -> list[str]:
+    """Every install of `name` on this machine: on PATH under any of its names, then app bundles."""
     spec = TOOLS.get(name, {})
-    for n in spec.get("names", [name]):
-        hit = shutil.which(n)
-        if hit:
-            return hit
-    for p in spec.get("paths", []):
-        if Path(p).is_file():
-            return p
-    return None
+    hits = [shutil.which(n) for n in spec.get("names", [name])]
+    hits += [p for p in spec.get("paths", []) if Path(p).is_file()]
+    return list(dict.fromkeys(h for h in hits if h))
+
+
+def find(name: str) -> str | None:
+    """Full path of `name`, looking at its other names and at app bundles outside PATH.
+    For melt, an install that has the plug-ins the render needs wins over one that lacks them
+    (Homebrew's `mlt` has no frei0r / avfilter modules; the melt inside Kdenlive.app does)."""
+    found = candidates(name)
+    if name == "melt" and len(found) > 1:
+        for m in found:
+            if not melt_missing_plugins(m):
+                return m
+    return found[0] if found else None
 
 
 def package_manager() -> str | None:
@@ -74,7 +81,9 @@ def install_hint(name: str) -> str:
 
 def missing_message(name: str) -> str:
     extra = ""
-    if name in ("melt", "kdenlive") and sys.platform.startswith("linux"):
+    if name == "melt" and sys.platform == "darwin":
+        extra = " (Homebrew's mlt cannot render reels - install Kdenlive, ReelStudio uses the melt inside it)"
+    elif name in ("melt", "kdenlive") and sys.platform.startswith("linux"):
         extra = " (a Flatpak, Snap or AppImage Kdenlive does not put it on PATH - use the distro package)"
     return f"{name} is not installed, or not on PATH{extra}. Install it with:  {install_hint(name)}"
 

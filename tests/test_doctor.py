@@ -61,6 +61,15 @@ def test_missing_required_tool_fails_with_the_install_command(monkeypatch, tool,
     assert c.level == FAIL and "install" in c.fix
 
 
+def test_whisperx_check_reads_the_marker_line_among_library_noise(workspace, monkeypatch):
+    monkeypatch.setattr(doctor, "_has", lambda m: True)
+    monkeypatch.setattr(doctor, "_run", lambda cmd, timeout=20: (0, "UserWarning: something\nRS-TORCH 2.8.0 False\nbye\n"))
+    c = doctor.check_whisperx({})
+    assert c.level == WARN and "torch 2.8.0" in c.detail
+    monkeypatch.setattr(doctor, "_run", lambda cmd, timeout=20: (0, "RS-TORCH 2.8.0+cu128 True\n"))
+    assert doctor.check_whisperx({}).level == OK
+
+
 def test_missing_kdenlive_is_only_a_warning(monkeypatch):
     monkeypatch.setattr(tools, "find", lambda name: None)
     assert doctor.check_kdenlive().level == WARN
@@ -175,6 +184,17 @@ def test_api_doctor_reports_checks_without_the_port_check(client):
     d = client.get("/api/doctor").json()
     names = [c["name"] for c in d["checks"]]
     assert "ffmpeg" in names and "Server port" not in names and isinstance(d["ok"], bool)
+
+
+def test_a_melt_that_can_render_wins_over_one_that_cannot(monkeypatch):
+    """macOS: Homebrew's mlt is on PATH but has no frei0r; the melt inside Kdenlive.app has."""
+    monkeypatch.setattr(tools, "candidates", lambda name: ["/opt/homebrew/bin/melt", "/Applications/kdenlive.app/Contents/MacOS/melt"])
+    monkeypatch.setattr(tools, "melt_missing_plugins", lambda m: ["frei0r.cairoblend"] if "homebrew" in m else [])
+    assert tools.find("melt") == "/Applications/kdenlive.app/Contents/MacOS/melt"
+    monkeypatch.setattr(tools, "melt_missing_plugins", lambda m: ["frei0r.cairoblend"])
+    assert tools.find("melt") == "/opt/homebrew/bin/melt"            # none works: report the first
+    monkeypatch.setattr(tools, "candidates", lambda name: [])
+    assert tools.find("melt") is None
 
 
 def test_install_hint_is_for_this_machines_package_manager(monkeypatch):

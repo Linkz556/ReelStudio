@@ -181,7 +181,8 @@ def main(argv: list[str] | None = None) -> int:
         url = start()
         if args.process_inbox:
             r = _http(f"{url}/api/run", {}, timeout=30)
-            print(f"queued {len(r.get('started', []))} video(s) from Inbox/")
+            started = r.get("started", [])
+            print(f"queued {len(started)} video(s) from Inbox/" + (": " + ", ".join(started) if started else ""))
         if not args.no_browser:
             open_browser(url)
         print(f"ReelStudio running at {url}")

@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
+from datetime import date, datetime
 from pathlib import Path
 
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -37,9 +39,10 @@ async def _lifespan(_app: FastAPI):
             _mark_interrupted(p)
         except (StateError, OSError) as e:          # one unreadable project must not stop the server
             print(f"could not tidy up {p.slug}: {e}")
-    pusher = asyncio.create_task(_gpu_pusher())
+    tasks = [asyncio.create_task(_gpu_pusher()), asyncio.create_task(_post_scheduler())]
     yield
-    pusher.cancel()
+    for t in tasks:
+        t.cancel()
     BUS.loop = None
 
 
@@ -68,6 +71,16 @@ async def _settings_error(_request, exc: SettingsError):
 async def _state_error(_request, exc: StateError):
     """The project's own file is damaged: nothing was changed, and the message says what to do."""
     return JSONResponse({"detail": str(exc), "kind": "state"}, status_code=409)
+
+
+class ScheduleError(RuntimeError):
+    """Finished/schedule.json cannot be used, so it is left alone; the message says what to do."""
+
+
+@app.exception_handler(ScheduleError)
+async def _schedule_error(_request, exc: ScheduleError):
+    """The post planner's file is damaged: nothing was changed and nothing is posted."""
+    return JSONResponse({"detail": str(exc), "kind": "schedule"}, status_code=409)
 
 
 @app.exception_handler(Exception)
@@ -418,8 +431,38 @@ def approve(slug: str):
     shutil.copy2(video, dest / video.name)
     if (p.dir / "caption.md").exists():
         shutil.copy2(p.dir / "caption.md", dest / "caption.md")
-    p.update(status="approved", finished_path=str(dest))
+    p.update(status="approved", finished_path=str(dest), approved_at=time.time())
+    try:
+        planner_state()                            # lands on the calendar right away
+    except ScheduleError:
+        pass                                       # the reel IS approved; the planner tab says what is wrong
+    BUS.publish({"type": "planner"})
     return {"ok": True, "path": str(dest)}
+
+
+@app.post("/api/projects/{slug}/unapprove")
+def unapprove(slug: str):
+    """Undo an approval: off the calendar, out of Finished/, back to review. Refused once any
+    platform has posted it (a published post can't be pulled back from here)."""
+    p = _project(slug)
+    if p.state.get("status") != "approved":
+        raise HTTPException(400, "this reel is not approved")
+    with file_lock(SCHEDULE):
+        entry = next((e for e in _entries() if e["slug"] == slug), {})
+        posted = [k for k, r in (entry.get("results") or {}).items() if r.get("status") == "posted"]
+        if posted or entry.get("status") == "posted":
+            raise HTTPException(409, f"already posted ({', '.join(posted) or 'posted'}) - it can't be unapproved")
+        dest = FINISHED / slug                     # only the copy APPROVE made; Projects/<slug> is untouched
+        try:                                       # (_project: slug is one plain folder name)
+            if dest.is_dir():
+                shutil.rmtree(dest)
+        except OSError as e:
+            raise HTTPException(409, f"could not remove Finished/{slug} ({e.strerror or type(e).__name__}) "
+                                     "- it is still approved") from None
+        p.update(status="awaiting_review", finished_path=None, approved_at=None)
+        planner_state()                            # SY2: the reel leaves the calendar
+    BUS.publish({"type": "planner"})
+    return {"ok": True}
 
 
 @app.post("/api/projects/{slug}/reject")
@@ -447,6 +490,217 @@ def open_in(slug: str, what: str = Body(..., embed=True)):
 def open_inbox():
     INBOX.mkdir(parents=True, exist_ok=True)
     return _open_path(INBOX)
+
+
+# ------------------------------------------------------------------ post planner
+# Which approved reel goes out on which day: the rules are app/planner.py, this is the IO.
+# Finished/schedule.json is the only record of what was already posted, and a file the user can
+# edit or lose power on - so it is input, not memory (tests/test_planner_api.py):
+#   P1  a schedule that is not valid (planner.valid_entry, EN1) is NEVER rewritten and nothing is
+#       posted from it: the planner answers 409 with what to do. Treating it as empty would
+#       forget what was posted and send those reels again.
+#   P2  every read-modify-write of the file happens under its lock, and no upload runs under it.
+#   P3  unusable planner settings, titles, captions and dates in project files never give a 5xx.
+
+SCHEDULE = FINISHED / "schedule.json"
+
+
+def _planner_cfg() -> dict:
+    from .planner import clean_settings
+    return clean_settings(load_settings().get("planner"))                          # P3 (CF1)
+
+
+def _entries() -> list[dict]:
+    """The stored schedule, or ScheduleError (P1). No file yet = an empty calendar."""
+    from .planner import valid_entry
+    if not SCHEDULE.exists():
+        return []
+    data = core.read_json(SCHEDULE, None)
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list) or not all(valid_entry(e) for e in entries):
+        raise ScheduleError("Finished/schedule.json is damaged (not a list of calendar entries), so the post "
+                            "planner is paused and nothing is posted. Fix the file - or delete it to start "
+                            "the calendar again, which also forgets what was already posted. Nothing was "
+                            "overwritten.")
+    return entries
+
+
+def _number(x) -> float:
+    return x if isinstance(x, (int, float)) and not isinstance(x, bool) else 0
+
+
+def _caption(slug: str) -> str:
+    try:
+        return (FINISHED / slug / "caption.md").read_text(encoding="utf-8", errors="replace")
+    except (OSError, ValueError):
+        return ""
+
+
+def _thumb(slug: str) -> Path | None:
+    """A small still of the reel for the calendar cell (made once with ffmpeg)."""
+    from .tools import find
+    video = FINISHED / slug / f"{slug}.mp4"
+    thumb = FINISHED / slug / "thumb.jpg"
+    if not video.is_file():
+        return None
+    with file_lock(thumb):                         # two calendars open: one ffmpeg, not two writers
+        if not thumb.exists() or thumb.stat().st_mtime < video.stat().st_mtime:
+            tmp = thumb.with_name("thumb.tmp.jpg")
+            for at in ("1.5", "0"):                # a reel shorter than 1.5 s still gets its first frame
+                subprocess.run([find("ffmpeg") or "ffmpeg", "-v", "error", "-y", "-ss", at, "-i", str(video),
+                                "-frames:v", "1", "-vf", "scale=180:-2:out_range=full,format=yuvj420p",
+                                "-q:v", "4", str(tmp)], timeout=30,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if tmp.is_file() and tmp.stat().st_size:
+                    tmp.replace(thumb)
+                    break
+            tmp.unlink(missing_ok=True)
+    return thumb if thumb.is_file() else None
+
+
+def planner_state() -> dict:
+    """Sync the schedule with the approved reels (planner.sync SY1-SY7) and return it for the GUI."""
+    from . import publish
+    from .planner import first_day, sync, window
+    cfg = _planner_cfg()
+    approved = [p.state for p in Project.all()
+                if p.state.get("status") == "approved" and (FINISHED / p.slug / f"{p.slug}.mp4").is_file()]
+    approved.sort(key=lambda st: _number(st.get("approved_at")) or _number(st.get("updated")))
+    with file_lock(SCHEDULE):                                                      # P2
+        old = _entries()
+        entries = sync(old, [st["slug"] for st in approved], first_day(datetime.now(), cfg["post_time"]),
+                       cfg["per_day"], cfg["post_time"], cfg["platforms"])
+        if entries != old:
+            core.write_json(SCHEDULE, {"entries": entries})
+    info = {st["slug"]: st for st in approved}
+    out = []
+    for e in entries:
+        st = info.get(e["slug"]) or Project(e["slug"]).state
+        title, duration = st.get("title"), st.get("duration")
+        out.append({**e, "title": title if isinstance(title, str) and title.strip() else e["slug"],
+                    "caption": _caption(e["slug"])[:600], "duration": _number(duration) or None})
+    first, last = window(date.today())
+    return {"today": date.today().isoformat(), "first": first.isoformat(), "last": last.isoformat(),
+            "settings": cfg, "entries": out,
+            "accounts": {p: publish.connected(p) for p in cfg["platforms"]}, "names": publish.NAMES}
+
+
+def _same(a: dict, b: dict) -> bool:
+    return {k: v for k, v in a.items() if k != "at"} == {k: v for k, v in b.items() if k != "at"}
+
+
+def _dispatch() -> bool:
+    """Send every reel whose day + time has arrived (planner.due DU1/DU2) to its platforms.
+    Per platform: posted once, never again; not connected -> "waiting"; an error is retried
+    after 10 minutes. Returns True when the schedule changed. Uploads run outside the file's
+    lock (P2) and their results are then merged into the schedule as it is by then."""
+    from . import publish
+    from .planner import due
+    with file_lock(SCHEDULE):
+        todo = due(_entries(), datetime.now())
+    sent: dict[str, dict[str, dict]] = {}
+    for e in todo:
+        res = e.get("results") or {}
+        for plat in e.get("platforms") or []:
+            r = res.get(plat) or {}
+            if r.get("status") == "posted":
+                continue
+            if r.get("status") == "error" and time.time() - _number(r.get("at")) < 600:
+                continue
+            try:
+                out = publish.post(plat, FINISHED / e["slug"] / f'{e["slug"]}.mp4', _caption(e["slug"]))
+                new = {"status": "posted", "at": time.time(), **(out if isinstance(out, dict) else {})}
+            except publish.NotConnected as x:
+                new = {"status": "waiting", "detail": str(x)}
+            except Exception as x:
+                new = {"status": "error", "at": time.time(), "detail": f"{x.__class__.__name__}: {x}"[:300]}
+            sent.setdefault(e["slug"], {})[plat] = new
+    with file_lock(SCHEDULE):
+        entries, changed = _entries(), False
+        still_due = {e["slug"] for e in due(entries, datetime.now())}
+        for i, e in enumerate(entries):
+            if e["slug"] not in {t["slug"] for t in todo}:
+                continue
+            res = dict(e.get("results") or {})
+            for plat, new in sent.get(e["slug"], {}).items():
+                if res.get(plat, {}).get("status") != "posted" and not _same(res.get(plat) or {}, new):
+                    res[plat], changed = new, True
+            plats = e.get("platforms") or []
+            status = ("posted" if plats and all(res.get(p, {}).get("status") == "posted" for p in plats)
+                      else "due" if e["slug"] in still_due else e.get("status"))
+            if e.get("status") != status:
+                changed = True
+            entries[i] = {**e, "results": res, "status": status}
+        if changed:
+            core.write_json(SCHEDULE, {"entries": entries})
+    return changed
+
+
+async def _post_scheduler() -> None:
+    """Every 30 s: post whatever is due. Also runs right after start-up, so a reel whose
+    time passed while ReelStudio was closed goes out as soon as it is opened again."""
+    said = None
+    while True:
+        try:
+            if await asyncio.to_thread(_dispatch):
+                BUS.publish({"type": "planner"})
+            said = None
+        except Exception as x:                     # a damaged schedule (P1) or a bug: say it once, keep going
+            if str(x) != said:
+                said = str(x)
+                print("post scheduler:", x)
+        await asyncio.sleep(30)
+
+
+@app.get("/api/planner")
+def planner():
+    return planner_state()
+
+
+def _change_schedule(change) -> dict:
+    """One planner edit: `change(entries) -> entries` under the file's lock; planner.py's
+    KeyError / ValueError become "not on the calendar" / the reason."""
+    with file_lock(SCHEDULE):
+        try:
+            entries = change(_entries())
+        except KeyError:
+            raise HTTPException(404, "that reel is not on the calendar") from None
+        except ValueError as e:
+            raise HTTPException(400, str(e)[:200]) from None
+        core.write_json(SCHEDULE, {"entries": entries})
+    BUS.publish({"type": "planner"})
+    return planner_state()
+
+
+@app.post("/api/planner/move")
+def planner_move(slug: str = Body(...), day: str = Body(...)):
+    from .planner import move
+    try:
+        to = date.fromisoformat(day)
+    except ValueError:
+        raise HTTPException(400, "day must be a date like 2026-12-24") from None
+    return _change_schedule(lambda entries: move(entries, slug, to, date.today()))
+
+
+@app.post("/api/planner/entry")
+def planner_entry(slug: str = Body(...), platforms: list[str] | None = Body(None), time: str | None = Body(None)):
+    from .planner import set_entry
+    return _change_schedule(lambda entries: set_entry(entries, slug, platforms, time))
+
+
+@app.get("/api/finished/{slug}/{what}")
+def finished_file(slug: str, what: str):
+    """The approved copy of a reel, for the calendar: its video or a thumbnail."""
+    plain = not slug.startswith(".") and not any(c in slug for c in "/\\\0")
+    try:
+        if not plain or what not in ("video", "thumb"):
+            raise HTTPException(404)
+        f = _thumb(slug) if what == "thumb" else FINISHED / slug / f"{slug}.mp4"
+        if not f or not f.is_file():
+            raise HTTPException(404)
+    except (OSError, ValueError, subprocess.SubprocessError):     # a 5000-character name, no ffmpeg, a hung ffmpeg
+        raise HTTPException(404) from None
+    return FileResponse(f)
 
 
 # ------------------------------------------------------------------ live stream

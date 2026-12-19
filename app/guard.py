@@ -12,7 +12,9 @@ One ASGI layer in front of every route, so a new route cannot forget it:
     G3  No Origin at all (curl, scripts, the /reel skill) is allowed: only browsers attach
         one, and only browsers can be tricked into sending a request.
     G4  Every response carries the hardening headers; a project file opened as a page is
-        sandboxed, so HTML a model wrote cannot act as the app.
+        sandboxed, so HTML a model wrote cannot act as the app. The GUI's own files are
+        always revalidated (no-cache), so after an update the browser never mixes an old
+        script with a new page.
 (OWASP ASVS 5.0 V3.4-V3.5; WSTG client-side testing 7-9.)"""
 from __future__ import annotations
 
@@ -92,7 +94,8 @@ class Guard:
         csp = CSP.format(host=host or "'none'")
         if path.startswith("/api/projects/") and path.endswith("/file"):
             csp += "; sandbox"
+        fresh = [] if path.startswith("/api/") else [(b"cache-control", b"no-cache")]
         return [(b"content-security-policy", csp.encode("latin-1")),
                 (b"x-content-type-options", b"nosniff"),
                 (b"referrer-policy", b"no-referrer"),
-                (b"cross-origin-opener-policy", b"same-origin")]
+                (b"cross-origin-opener-policy", b"same-origin"), *fresh]

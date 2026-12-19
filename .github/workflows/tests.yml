@@ -1,0 +1,70 @@
+# Runs the whole test suite on every push, on the systems ReelStudio is meant to run on.
+# No GPU is needed: WhisperX and the LLM are faked, everything else (ffmpeg, OpenCV, headless
+# Chromium, melt, the server, the GUI, the install scripts) is real.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: System packages (as in the README)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg melt frei0r-plugins fontconfig
+      - name: Python packages
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -r requirements-core.txt -r requirements-dev.txt
+          .venv/bin/python -m playwright install --with-deps chromium
+      - name: Doctor (what this machine has)
+        run: .venv/bin/python -m app.doctor || true
+      - name: Tests
+        run: .venv/bin/python -m pytest -ra
+
+  other-systems:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+      - name: ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
+      - name: Python packages
+        run: |
+          python -m pip install -r requirements-core.txt -r requirements-dev.txt
+          python -m playwright install chromium
+      - name: Doctor (what this machine has)
+        run: python -m app.doctor
+        continue-on-error: true
+      - name: Tests
+        run: python -m pytest -ra

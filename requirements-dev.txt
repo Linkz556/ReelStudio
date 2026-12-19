@@ -1,3 +1,5 @@
 # test-only dependencies:  uv pip install --python .venv/bin/python -r requirements-dev.txt
 pytest
 hypothesis
+httpx
+shellcheck-py

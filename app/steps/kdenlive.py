@@ -16,7 +16,6 @@ import xml.etree.ElementTree as ET
 
 from .. import audit
 from ..core import read_json
-from .. import graphics
 
 TRACK_FILTERS = [  # what Kdenlive itself adds to every track/tractor
     {"window": "75", "max_gain": "20dB", "mlt_service": "volume", "internal_added": "237", "disable": "1"},

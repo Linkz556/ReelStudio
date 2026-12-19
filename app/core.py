@@ -232,12 +232,6 @@ class Project:
         d.mkdir(parents=True, exist_ok=True)
         return d
 
-    def find_step_dir(self, name: str) -> Path:
-        base = self.dir / "steps"
-        for d in sorted(base.glob(f"*_{name}")):
-            return d
-        raise FileNotFoundError(f"step output '{name}' missing - run that step first")
-
     def rel(self, path: Path) -> str:
         return str(Path(path).resolve().relative_to(self.dir.resolve()))
 

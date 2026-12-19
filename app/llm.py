@@ -310,7 +310,6 @@ def resolve(spec: str) -> str:
 # The pipeline installs a per-thread "sink" so every model call streams to the GUI:
 # sink(kind, payload) with kinds: call_start, status, think, output, call_end.
 import threading
-import time
 
 _tls = threading.local()
 

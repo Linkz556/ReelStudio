@@ -6,7 +6,6 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -95,7 +94,3 @@ def read_pid(path: Path) -> int | None:
 def write_pid(path: Path, pid: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(str(pid))
-
-
-def python_exe() -> str:
-    return sys.executable

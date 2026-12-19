@@ -108,7 +108,7 @@ def test_vram_real_cases():
 
 
 # --------------------------------------------------------------------------- other machines
-from app.llm import is_router, parse_gpu_mb, placement_ok, should_reload, vram_ready  # noqa: E402
+from app.llm import is_router, should_reload  # noqa: E402
 
 
 def test_an_unrelated_model_is_never_substituted():

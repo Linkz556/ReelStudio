@@ -148,7 +148,7 @@ def test_changing_a_step_model_and_think_is_saved_to_the_local_settings(page, ap
     think = card.locator(".think input")
     before = think.is_checked()
     think.click()
-    page.wait_for_selector(".toast")
+    page.locator(".toast", has_text="thinking").wait_for()               # this save, not an earlier toast
     local = json.loads((app.home / "config" / "settings.local.json").read_text())
     assert local["think"]["cut"] is (not before)
     defaults = json.loads((Path(__file__).resolve().parent.parent / "config" / "settings.json").read_text())

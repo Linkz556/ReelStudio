@@ -10,11 +10,15 @@
 <body>
 <header class="topbar">
   <div class="brand">REELSTUDIO</div>
+  <nav class="tabs" aria-label="Views">
+    <a href="#studio" data-view="studio">STUDIO</a>
+    <a href="#planner" data-view="planner">POST PLANNER</a>
+  </nav>
   <div class="gpu" id="gpu" title="GPU memory">GPU —</div>
   <div class="clock" id="clock"></div>
 </header>
 
-<main class="layout">
+<main class="layout" id="studio">
   <!-- left: inbox + projects -->
   <aside class="col left" aria-label="Inbox and projects">
     <section class="win">
@@ -49,6 +53,40 @@
     </section>
   </aside>
 </main>
+
+<!-- post planner: its own tab - December 2026 up to 90 days past today (planner.js) -->
+<main id="planner" class="planner" aria-label="Post planner" hidden>
+  <div class="plan-head">
+    <h1>POST PLANNER<span class="red">.</span></h1>
+    <div class="plan-tools">
+      <span class="mono plan-count" id="planCount"></span>
+      <button class="btn small red" id="planToday">TODAY</button>
+    </div>
+  </div>
+  <p class="mono plan-hint"><span id="planWindow"></span><br><span id="planAccounts"></span></p>
+  <div id="planProblem" class="plan-problem" role="alert" hidden></div>
+  <div id="planScroll" class="plan-scroll"></div>
+</main>
+
+<dialog id="planPlayer" aria-labelledby="ppTitle">
+  <section class="win plan-win">
+    <div class="win-title"><i></i><b id="ppHead">REEL</b><i></i><button class="close" id="ppClose" aria-label="close">✕</button></div>
+    <div class="pp-cols">
+      <video id="ppVideo" controls playsinline preload="metadata" aria-label="reel preview"></video>
+      <div class="pp-body">
+        <h2 class="pp-title" id="ppTitle"></h2>
+        <p class="pp-status" id="ppStatus"></p>
+        <fieldset class="pp-set"><legend>Post to</legend><div class="pp-plat" id="ppPlat"></div></fieldset>
+        <div class="pp-row">
+          <label for="ppDay">Day</label><input type="date" id="ppDay">
+          <label for="ppTime">Time</label><input type="time" id="ppTime">
+        </div>
+        <div class="row"><button class="btn small" id="ppUnapprove" title="take it off the calendar and back to review">UNAPPROVE ↺</button></div>
+        <p class="pp-cap" id="ppCap"></p>
+      </div>
+    </div>
+  </section>
+</dialog>
 
 <template id="stepTpl">
   <article class="step">
@@ -89,5 +127,6 @@
 <div id="toasts" role="status" aria-live="polite"></div>
 
 <script src="app.js"></script>
+<script src="planner.js"></script>
 </body>
 </html>

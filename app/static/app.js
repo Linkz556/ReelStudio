@@ -292,7 +292,9 @@ function reviewHtml(st, cutsJson, hooksJson) {
     ${rendered ? html`<video controls playsinline src="${fileUrl(st.slug, `render/${st.slug}.mp4`)}&t=${st.steps.render.ended}"></video>`
       : html`<p class="hint">&gt; not rendered yet — watch the pipeline _</p>`}
     <div class="row">
-      <button class="btn red" id="approve" data-act="approve" ${raw(rendered && !BUSY.includes(st.status) ? "" : "disabled")}>APPROVE ✓</button>
+      ${st.status === "approved"
+        ? html`<button class="btn" id="unapprove" data-act="unapprove" title="take it off the post planner and back to review">UNAPPROVE ↺</button>`
+        : html`<button class="btn red" id="approve" data-act="approve" ${raw(rendered && !BUSY.includes(st.status) ? "" : "disabled")}>APPROVE ✓</button>`}
       <button class="btn ghost" id="reject" data-act="reject">REJECT</button>
       <button class="btn" id="openKd" data-act="open" data-what="kdenlive">OPEN IN KDENLIVE</button>
       <button class="btn" id="openFolder" data-act="open" data-what="project_folder">OPEN FOLDER</button>
@@ -344,8 +346,12 @@ const REVIEW_ACTIONS = {
   async approve(slug, body) {
     await REVIEW_ACTIONS["save-caption"](slug, body, true);
     await api(`/api/projects/${slug}/approve`, {});
-    toast("approved → Finished/");
+    toast("approved → Finished/ and the post planner");
     await openIn(`/api/projects/${slug}/open`, { what: "finished_folder" });
+  },
+  async unapprove(slug) {
+    if (!confirm("Unapprove this reel? It comes off the post planner and goes back to review.")) return;
+    await api(`/api/projects/${slug}/unapprove`, {}); toast("unapproved - off the calendar");
   },
   async reject(slug) {
     const note = prompt("What's wrong? (saved to the project notes)");
@@ -430,8 +436,9 @@ const EVENTS = {
   },
   project(ev) {
     if (mine(ev) && ev.state) { detail.state = ev.state; renderHead(); S.steps.forEach(renderStep); renderReview(); }
-    refreshSoon();
+    refreshSoon(); EVENTS.planner();             // an approval or rejection changes the calendar too
   },
+  planner() { dispatchEvent(new Event("reelstudio:planner")); },      // planner.js listens
   review_ready(ev) { toast(`ready for review: ${ev.slug}`); refreshSoon(); },
 };
 function connect(again = false) {

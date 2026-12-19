@@ -240,6 +240,31 @@ LLM choices: any model in your llama.cpp router (its `models.ini`, served by the
 `llama-server` you started in Install step 3, port 8080), or Claude (sonnet/opus/haiku via `claude -p`). Old
 `lmstudio:` names in settings/projects are mapped to the closest llama.cpp model automatically.
 
+## Post planner
+**STUDIO** and **POST PLANNER** are separate tabs in the top bar (the planner's address is
+`http://127.0.0.1:8765/#planner`). The planner shows December 2026 up to 90 days past today, one
+block per month (SUN-SAT columns, one square per day); the window moves forward every day, so there
+are always three months to plan into. Approving a reel puts it on the first free day
+(`planner.per_day` reels a day at `planner.post_time`, in `config/settings.json`).
+
+- **Move a reel:** drag it onto any day from today to the end of the window - or open it and set
+  **Day** (that is the keyboard way).
+- **Open a reel:** click it, or Tab to it and press Enter. It plays in a dialog where you pick its
+  platforms (Instagram Reels, YouTube Shorts, X), day and time. Esc closes it.
+- **Unapprove:** in that dialog, or in STUDIO's review panel. The reel leaves the calendar and
+  `Finished/` and goes back to review; the edit in `Projects/` is kept. Refused once any platform
+  has posted it.
+
+When a reel's day and time arrive, the server sends it to each picked platform (`app/publish.py`,
+checked every 30 s, and right after start-up for anything missed while ReelStudio was closed).
+Until an account is connected the reel shows **WAITING** and nothing is sent - today no account
+can be connected, so **nothing is ever posted**.
+
+The schedule is `Finished/schedule.json`. It is the only record of what was already posted, so if
+it is damaged (a bad hand edit, a power cut) ReelStudio does not replace it: the planner tab says
+so, nothing is posted, and everything else keeps working. Fix the file, or delete it to start the
+calendar again. Rules: `app/planner.py` (FS1, SY1-SY7, MO1-MO3, WI1-WI2, SE1, DU1-DU2, EN1, CF1).
+
 ## Fixing mistakes
 - **In Kdenlive:** "Open in Kdenlive" in the GUI → edit → render from Kdenlive, or save and
   re-run *Render* in ReelStudio (it renders the saved .kdenlive). Re-running any step
@@ -304,6 +329,8 @@ folders. Parts that need a tool this machine lacks (melt, Chromium, bash) are sk
 | `test_pipeline_e2e.py` (`-m e2e`) | **All 15 steps for real** - ffmpeg, OpenCV, headless Chromium, melt - on a generated clip; only WhisperX and the LLM are replaced by canned answers. Also: missing tools, no browser, corrupt footage. |
 | `test_gui.py` (`-m browser`) | The GUI in headless Chromium: review, approve, reject, captions, settings, live errors, the setup banner. |
 | `test_gui_interactions.py` (`-m browser`) | **Every interaction, including when things go wrong**: failed saves, Cancel, double clicks, a late answer for another project, server pushes while typing, hostile text in project files, hand-edited `cuts.json`, keyboard-only use, focus in the live dialog, contrast, 320 px width, no outside hosts. Written to `docs/testing/frontend-test-agent.md`. |
+| `test_planner.py`, `test_planner_api.py` | The **post planner**: its scheduling rules against random schedules, then the routes on the real server - approve, move, platforms, posting when due (with a fake uploader; nothing is ever sent), unapprove; a damaged `schedule.json` is never overwritten and nothing is posted from it; bad requests and settings give a reason, not a 5xx. |
+| `test_gui_planner.py` (`-m browser`) | The POST PLANNER tab in headless Chromium: the calendar, keyboard-only use, drag and drop, failed saves put the control back, hostile text, a calendar that cannot load, contrast, 320 px width, no outside hosts. |
 | `test_server_guard.py` | The server answers only its own page: other sites cannot press buttons or read the live stream, unknown host names are refused, hardening headers on every response, one video = one project. |
 | `test_backend_robustness.py` | **The back end when its inputs are wrong**: every route fuzzed with malformed paths and bodies (no 5xx), a damaged `project.json` is never overwritten and never stops the server, a failed job always ends as "error" with the reason, an interrupted move of raw footage is finished on the next run, odd ffprobe / image-API answers, oversized downloads, one clip made once. Written to `docs/testing/backend-test-agent.md`. |
 | `test_launcher.py`, `test_scripts.py` (`-m scripts`), `test_doctor.py` | Starting and stopping the server; `setup.sh` / `launch.sh` / `stop.sh` / `install_launcher.sh` in a sandbox with stub programs (re-runs, half-finished installs, failed downloads, paths with spaces); every doctor check. |

@@ -101,5 +101,15 @@
     "max_raw": 120,
     "min_score": 6,
     "max_listed": 16
+  },
+  "planner": {
+    "per_day": 1,
+    "post_time": "18:00",
+    "platforms": [
+      "instagram",
+      "youtube",
+      "x"
+    ],
+    "note": "post planner: approved reels fill the next free day (per_day reels a day, posted at post_time)"
   }
 }

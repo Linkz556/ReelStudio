@@ -33,7 +33,8 @@ def isolate(monkeypatch, root: Path) -> SimpleNamespace:
     for mod, names in ((core, {"DATA": ws.root, "INBOX": ws.inbox, "PROJECTS": ws.projects,
                                "FINISHED": ws.finished, "CONFIG": ws.config,
                                "LOCAL_CONFIG": ws.local, "STATE_DIR": ws.state}),
-                       (server, {"INBOX": ws.inbox, "FINISHED": ws.finished}),
+                       (server, {"INBOX": ws.inbox, "FINISHED": ws.finished,
+                                 "SCHEDULE": ws.finished / "schedule.json"}),
                        (clips, {"PROJECTS": ws.projects}),
                        (history, {"STATE_DIR": ws.state, "PATH": ws.state / "history.json"}),
                        (comfy, {"STATE_DIR": ws.state})):

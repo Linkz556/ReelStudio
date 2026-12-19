@@ -290,3 +290,91 @@ button.link:focus-visible { outline: 3px solid var(--red-ink); }
 .proj-head .red { color: #FF7A73; }            /* on the dark page background, not on a panel */
 .arts a { display: inline-flex; align-items: center; min-height: 24px; }      /* WCAG 2.5.8 target size */
 .proj-head .why { color: var(--red-ink); overflow-wrap: anywhere; }
+
+/* ---------- STUDIO / POST PLANNER tabs */
+[hidden] { display: none !important; }
+.tabs { display: flex; align-self: stretch; margin: -10px 0; }
+.tabs a { display: flex; align-items: center; min-height: 44px; color: var(--ink); text-decoration: none; padding: 0 22px;
+  font-weight: 700; letter-spacing: 3px; border-left: 4px solid var(--ink); white-space: nowrap; }
+.tabs a:last-child { border-right: 4px solid var(--ink); }
+.tabs a:hover { background: var(--dots); }
+.tabs a.on { background: var(--red); color: #fff; }
+.tabs a:focus-visible { outline-color: var(--ink); outline-offset: -7px; }
+@media (max-width: 900px) {
+  .topbar { flex-wrap: wrap; row-gap: 10px; }
+  .tabs { order: 5; flex: 0 0 calc(100% + 48px); margin: 0 -24px -10px; border-top: 4px solid var(--ink); }
+  .tabs a { flex: 1; justify-content: center; padding: 0 8px; letter-spacing: 1px; border-left: 0; }
+  .tabs a:last-child { border-right: 0; border-left: 4px solid var(--ink); }
+}
+
+/* ---------- post planner (planner.js) */
+.planner { padding: 18px 24px 40px; }
+.plan-head { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 18px; color: var(--on-bg); }
+.plan-head h1 { font-family: var(--display); font-style: italic; font-size: 44px; margin: 0; line-height: 1; }
+.plan-head h1 .red, .plan-hint .red { color: #FF7A73; }           /* on the dark page background, not on a panel */
+.plan-tools { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 16px; }
+.plan-count { color: var(--on-bg-muted); font-weight: 700; }
+.plan-hint { color: var(--on-bg-muted); font-size: 12px; margin: 8px 0 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.plan-hint b { color: var(--on-bg); }
+.plan-problem { background: var(--red); color: #fff; font-weight: 700; padding: 10px 14px; margin: 0 0 16px;
+  border: 4px solid #0A0A0A; overflow-wrap: anywhere; }
+.pyg { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(460px, 100%), 1fr)); gap: 28px; }
+.pm { scroll-margin-top: 84px; min-width: 0; }                  /* TODAY scrolls a month to just under the top bar */
+.pm .win-title b { white-space: nowrap; font-size: 15px; }
+.pg { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); border-top: 3px solid var(--ink); }
+.pw { text-align: center; font-weight: 700; font-size: 11px; letter-spacing: 1px; padding: 5px 0;
+  background: var(--ink); color: var(--panel); }
+.pc { position: relative; aspect-ratio: 1 / 1.1; min-height: 0; overflow: hidden; border-right: 2px solid var(--ink);
+  border-bottom: 2px solid var(--ink); padding: 20px 3px 3px; display: flex; flex-wrap: wrap; gap: 3px;
+  align-content: flex-start; justify-content: center; }
+.pc:nth-child(7n) { border-right: none; }
+.pc.blank { background: var(--dots); }
+.pc.past, .pc.beyond { background: repeating-linear-gradient(45deg, transparent 0 5px, var(--dots) 5px 6px); }
+.pc.today { outline: 4px solid var(--red-ink); outline-offset: -4px; }
+.pc.over { background: var(--red) !important; }
+.pn { position: absolute; top: 3px; left: 5px; font-size: 13px; font-weight: 700; }
+.pt { position: absolute; top: 4px; right: 4px; font-size: 8px; font-weight: 700; letter-spacing: 1px;
+  background: var(--red); color: #fff; padding: 1px 3px; }
+.pr { position: relative; width: 28px; height: 50px; flex: none; border: 2px solid var(--ink); background: #000;
+  cursor: pointer; box-shadow: 2px 2px 0 var(--shadow); }
+.pr[draggable=true] { cursor: grab; }
+.pr img { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
+.pr:hover { outline: 3px solid var(--red-ink); }
+.pr:focus-visible { outline-offset: 1px; }
+.pr.drag { opacity: .35; }
+.pr.posted img { opacity: .55; }
+.pr.due { border-color: var(--red-ink); }
+.pr-tag { position: absolute; bottom: 0; left: 0; right: 0; font-size: 7px; line-height: 1.3; overflow: hidden;
+  background: #0A0A0A; color: #fff; text-align: center; }
+.pr-tag.hot { background: var(--red); }
+
+dialog#planPlayer { border: 0; padding: 0; background: none; color: inherit; width: min(640px, calc(100% - 32px));
+  max-width: none; max-height: 92vh; overflow: visible; }
+dialog#planPlayer::backdrop { background: rgba(0,0,0,.55); }
+.plan-win { max-height: 92vh; display: flex; flex-direction: column; }
+.plan-win .close { min-width: 24px; min-height: 24px; border: 3px solid var(--ink); background: var(--panel); color: var(--ink);
+  font-weight: 700; cursor: pointer; font-family: var(--mono); }
+.pp-cols { display: grid; grid-template-columns: minmax(0, 240px) minmax(0, 1fr); overflow: auto; }
+.pp-cols video { display: block; width: 100%; aspect-ratio: 9 / 16; background: #000; }
+.pp-body { padding: 14px; border-left: 4px solid var(--ink); min-width: 0; }
+.pp-title { font-family: var(--display); font-weight: 400; font-size: 22px; line-height: 1.1; text-transform: uppercase;
+  margin: 0; overflow-wrap: anywhere; }
+.pp-status { font-size: 12px; font-weight: 700; margin: 6px 0 12px; overflow-wrap: anywhere; }
+.pp-status.due { color: var(--red-ink); }
+.pp-set { border: 3px solid var(--ink); margin: 0 0 12px; padding: 8px; min-width: 0; }
+.pp-set legend { font-weight: 700; font-size: 11px; letter-spacing: 1px; padding: 0 4px; }
+.pp-plat { display: flex; flex-direction: column; gap: 6px; }
+.pp-chip { display: flex; align-items: center; gap: 8px; min-height: 24px; font-size: 12px; font-weight: 700; cursor: pointer; }
+.pp-chip input { margin: 0; width: 16px; height: 16px; accent-color: var(--red); }
+.pp-chip.error, .pp-chip.waiting { color: var(--red-ink); }
+.pp-row { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; font-size: 12px; font-weight: 700; }
+.pp-row input { min-height: 28px; min-width: 0; }
+.pp-cap { font-size: 12px; line-height: 1.5; color: var(--muted); margin: 12px 0 0; max-height: 120px; overflow: auto;
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 560px) {
+  .planner { padding: 14px 12px 32px; }
+  .plan-head h1 { font-size: 34px; }
+  .pp-cols { grid-template-columns: 1fr; }
+  .pp-cols video { max-height: 40vh; }
+  .pp-body { border-left: 0; border-top: 4px solid var(--ink); }
+}

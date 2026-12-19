@@ -5,9 +5,8 @@ Run:  .venv/bin/python -m pytest -q tests/test_motion.py
 """
 from __future__ import annotations
 
-import math
 
-from hypothesis import given, settings, strategies as st
+from hypothesis import given, strategies as st
 
 from app.motion_math import (ENTER_STYLES, MONO_ADVANCE, active_frames, capture_box, caption_groups,
                              envelope, fit_font, frame_count, frame_times, pick_enters, term_cols,

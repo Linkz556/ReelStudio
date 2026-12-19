@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import importlib
-import queue
 import threading
 import time
 import traceback
@@ -99,7 +98,7 @@ class Ctx:
 
     def log(self, msg: str) -> None:
         line = f"[{time.strftime('%H:%M:%S')}] {msg}"
-        with self.log_path.open("a") as f:
+        with self.log_path.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
         audit.write("log", msg=str(msg))
         BUS.publish({"type": "log", "slug": self.project.slug, "step": self.name, "line": line})
@@ -140,7 +139,7 @@ class Ctx:
             self._flush()
             if self._call is not None:
                 self._call.update(payload)
-                with (self.dir / "model_io.jsonl").open("a") as f:
+                with (self.dir / "model_io.jsonl").open("a", encoding="utf-8") as f:
                     f.write(_json.dumps(self._call, ensure_ascii=False) + "\n")
                 self._calls = getattr(self, "_calls", 0) + 1
                 audit.write("model", call=self._calls, model=self._call.get("model"),
@@ -240,7 +239,7 @@ def run_project(project: Project, start: str = "ingest", keep: tuple[str, ...] =
         ctx = Ctx(project, i + 1, name)
         think = bool(project_settings_think(name))
         audit.begin(ctx.dir, name, ctx.model if _kind else None, think, ctx.settings)   # archives the last run
-        ctx.log_path.write_text("")
+        ctx.log_path.write_text("", encoding="utf-8")
         llm.set_sink(ctx.model_io)
         llm.set_think(think)
         t_step = time.time()
@@ -252,11 +251,13 @@ def run_project(project: Project, start: str = "ingest", keep: tuple[str, ...] =
             mod = importlib.import_module(f"app.steps.{name}")
             mod.run(ctx)
         except Exception as e:
-            ctx.log("ERROR: " + "".join(traceback.format_exception_only(type(e), e)).strip())
+            from .tools import explain
+            reason = explain(e) or str(e) or e.__class__.__name__
+            ctx.log("ERROR: " + (explain(e) or "".join(traceback.format_exception_only(type(e), e)).strip()))
             ctx.log(traceback.format_exc())
-            project.step_update(name, status="error", error=str(e), ended=time.time())
+            project.step_update(name, status="error", error=reason, ended=time.time())
             project.update(status="error", current_step=name)
-            audit.end("error", time.time() - t_step, str(e))
+            audit.end("error", time.time() - t_step, reason)
             _write_audit_report(project)
             return
         audit.end("done", time.time() - t_step)
@@ -290,31 +291,94 @@ def _write_audit_report(project: Project) -> None:
         traceback.print_exc()
 
 
+def current_slug(slug: str) -> str | None:
+    """The folder a project lives in now: `slug` itself, or the name it was given after
+    Clip & Cut (a queued job can still carry the old name). None when it is gone."""
+    from .core import PROJECTS
+    if (PROJECTS / slug / "project.json").exists():
+        return slug
+    for p in Project.all():
+        if p.state.get("renamed_from") == slug:
+            return p.slug
+    return None
+
+
+def _mark_failed(slug: str, exc: Exception) -> None:
+    """R3: a run that ended for a reason no step caught (settings that cannot be read, a step
+    folder that cannot be made, a full disk) still ends as "error" with the reason on the
+    project and on the step it was at - never left showing "running" with nothing running."""
+    from .tools import explain
+    reason = explain(exc) or str(exc) or type(exc).__name__
+    try:
+        p = Project(current_slug(slug) or slug)
+        step = p.state.get("current_step")
+        if step in STEP_NAMES and p.state["steps"].get(step, {}).get("status") in ("pending", "running"):
+            p.step_update(step, status="error", error=reason, ended=time.time(), activity=None)
+        p.update(status="error", note=reason)
+    except Exception:                       # e.g. project.json itself is damaged: it says so already
+        traceback.print_exc()
+    BUS.publish({"type": "toast", "text": f"{slug} stopped: {reason}"})
+
+
 class JobQueue:
-    """One job at a time - the GPU can't share 16 GB between steps anyway."""
+    """One job at a time - the GPU can't share 16 GB between steps anyway.
+    Invariants (tests/test_state_and_queue.py):
+      Q1  a project is in the waiting list at most once
+      Q2  submitting a project that already waits keeps the EARLIER start step (nothing it
+          was going to redo is skipped)
+      Q3  jobs run one at a time, in submission order
+      Q4  a job whose project no longer exists is dropped, never re-created"""
 
     def __init__(self) -> None:
-        self.q: "queue.Queue[tuple[str, str]]" = queue.Queue()
+        self._cv = threading.Condition()
+        self._waiting: list[tuple[str, str]] = []
         self.current: str | None = None
         threading.Thread(target=self._worker, daemon=True).start()
 
-    def submit(self, slug: str, start: str = "ingest") -> None:
-        Project(slug).update(status="queued")
-        self.q.put((slug, start))
+    def submit(self, slug: str, start: str = "ingest") -> bool:
+        """Queue `slug` from step `start`. Returns False when the project does not exist."""
+        slug = current_slug(slug) or ""
+        if not slug:
+            return False
+        with self._cv:
+            for i, (s, st) in enumerate(self._waiting):
+                if s == slug:                                             # Q1, Q2
+                    if STEP_NAMES.index(start) < STEP_NAMES.index(st):
+                        self._waiting[i] = (slug, start)
+                    break
+            else:
+                self._waiting.append((slug, start))
+            if slug != self.current:
+                Project(slug).update(status="queued")
+            self._cv.notify()
+        return True
 
     def pending(self) -> list[str]:
-        return [s for s, _ in list(self.q.queue)]
+        with self._cv:
+            return [s for s, _ in self._waiting]
+
+    def busy(self, slug: str) -> bool:
+        """True while `slug` is running or waiting."""
+        with self._cv:
+            return slug == self.current or any(s == slug for s, _ in self._waiting)
 
     def _worker(self) -> None:
         while True:
-            slug, start = self.q.get()
-            self.current = slug
+            with self._cv:
+                while not self._waiting:
+                    self._cv.wait()
+                slug, start = self._waiting.pop(0)
+                slug = current_slug(slug) or ""
+                self.current = slug or None
             try:
-                run_project(Project(slug), start)
-            except Exception:
+                if slug:                                                  # Q4
+                    run_project(Project(slug), start)
+            except Exception as e:
                 traceback.print_exc()
+                _mark_failed(slug, e)
             finally:
-                self.current = None
+                with self._cv:
+                    self.current = None
 
 
 JOBS: Any = None

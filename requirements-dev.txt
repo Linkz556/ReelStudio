@@ -1,3 +1,7 @@
 # test-only dependencies:  uv pip install --python .venv/bin/python -r requirements-dev.txt
 pytest
 hypothesis
+httpx
+pytest-timeout
+playwright>=1.49        # the GUI tests use websocket mocking and aria snapshots
+shellcheck-py

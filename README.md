@@ -10,15 +10,33 @@ Projects/   one folder per video, renamed to <date>_<topic> after Clip & Cut:
 Finished/   approved reels: <slug>.mp4 + caption.md, ready to post manually
 ```
 
+## Which machines it runs on
+| Machine | Status |
+|---|---|
+| **Ubuntu 22.04 / 24.04 + NVIDIA GPU with 16 GB VRAM** | The machine it is built on. Everything works. |
+| **Other Linux (Fedora, Arch, ...) + NVIDIA GPU** | Same install; package names differ (`./setup.sh` and `./launch.sh --doctor` print the right command for `apt`, `dnf` or `pacman`). |
+| **Smaller GPU, or no NVIDIA GPU at all** | Works with fewer local models - see [Without an NVIDIA GPU](#without-an-nvidia-gpu-or-with-less-than-16-gb). |
+| **Windows** | Through **WSL2** (Ubuntu inside Windows) - see [Windows](#windows). |
+| **macOS** | Experimental - see [macOS](#macos). The installer and the pipeline (with transcription and the LLM faked) are checked on a clean Mac on every push; real WhisperX / FLUX / LLM runs are not. |
+
+Every push is tested automatically on Ubuntu 22.04 and 24.04, macOS and Windows (the `tests`
+workflow under the repository's **Actions** tab), and the real installer is run on clean Ubuntu
+and macOS machines (`fresh install`). Those machines have no GPU, so WhisperX quality, FLUX
+images and the vision check are only ever tested on a real GPU machine.
+
 ## Requirements
-- **Linux** (built and tested on Ubuntu + GNOME; macOS/Windows are not supported - the scripts use
-  `setsid`, `xdg-open`, systemd and CUDA).
-- An **NVIDIA GPU with 16 GB VRAM** and a working driver (`nvidia-smi` must work), ~60 GB free disk.
-- System packages: `git`, `curl`, `ffmpeg`, `python3`, `fontconfig` and **Kdenlive** (it provides
-  `melt`, used for the final render). On Ubuntu:
-  `sudo apt install git curl ffmpeg python3 fontconfig kdenlive`
-- A **llama.cpp `llama-server`** on 127.0.0.1:8080 (step 3 below) - or switch every LLM step to
-  Claude (`claude -p`, needs Claude Code installed and logged in) in the GUI.
+- ~60 GB free disk for the full install (8 GB without FLUX images).
+- System packages: `git`, `curl`, `ffmpeg`, `fontconfig`, **Kdenlive**, `melt` (the final render)
+  and **`frei0r-plugins`** (without it melt cannot layer the overlays). On Ubuntu:
+  `sudo apt install git curl ffmpeg fontconfig kdenlive melt frei0r-plugins`
+  Fedora: `sudo dnf install git curl ffmpeg fontconfig kdenlive mlt frei0r-plugins` ·
+  Arch: `sudo pacman -S git curl ffmpeg fontconfig kdenlive mlt frei0r-plugins`
+  `melt` and `kdenlive` must be on your `PATH`: a Flatpak, Snap or AppImage Kdenlive does not
+  provide them, so install the distro packages. (Python itself is not needed: the installer
+  fetches its own 3.11 / 3.12 with `uv`.)
+- For the default all-local setup: an **NVIDIA GPU with 16 GB VRAM** and a working driver
+  (`nvidia-smi` must work), and a **llama.cpp `llama-server`** on 127.0.0.1:8080 (step 3 below).
+  Without them: see the next section.
 
 ## Install (first time, in this order)
 1. **Get the code**
@@ -26,10 +44,22 @@ Finished/   approved reels: <slug>.mp4 + caption.md, ready to post manually
    git clone https://github.com/Linkz556/ReelStudio.git ~/ReelStudio
    cd ~/ReelStudio
    ```
-2. **Run the installer** - `./setup.sh` (30-60 min, ~20 GB of downloads; safe to re-run if it
-   stops). It installs the Python env (uv), WhisperX, ComfyUI + FLUX.1-schnell, the voice model
-   and headless Chromium. It must end with `==> done.` - if it stopped on an error, fix that
-   error and run it again. **`./launch.sh` cannot work until setup has finished.**
+2. **Run the installer** - `./setup.sh` (30-60 min, ~20 GB of downloads with a GPU; safe to
+   re-run - it skips what is there and repairs what a stopped run left half-done).
+   It first checks the machine (missing tools, free disk, GPU) and then installs the Python env
+   (uv), WhisperX, ComfyUI + FLUX.1-schnell, the voice model and headless Chromium. It picks the
+   PyTorch build for your machine (CUDA 12.8 with an NVIDIA GPU, CPU builds without one) and
+   skips ComfyUI + FLUX when there is no GPU to run them. It ends by running the **doctor**
+   (below) and must print `==> done.` - if it stopped on an error, fix that error and run it again.
+   - Not everything is downloaded here: the Whisper model (~3 GB) and its alignment model are
+     fetched the first time **Transcribe** runs, so that first run needs internet too.
+   - **Do not copy the ReelStudio folder to another computer** (clone and run `./setup.sh`
+     there instead): the Python environments inside it are tied to the machine. If
+     `./launch.sh` says the environment "does not run", delete `.venv` and
+     `vendor/ComfyUI/.venv` and run `./setup.sh` again.
+   - Options: `WITH_COMFYUI=1 ./setup.sh` (install FLUX even without an NVIDIA GPU),
+     `WITH_COMFYUI=0` (never), `TORCH_INDEX=<url>` (another PyTorch build, e.g.
+     `https://download.pytorch.org/whl/cu124` for an older driver), `SKIP_MODELS=1` (no weights).
 3. **Start a llama.cpp server** (the LLM for planning, cutting and the overlay check):
    - Download a CUDA build of llama.cpp for Linux from
      <https://github.com/ggml-org/llama.cpp/releases> (`llama-bNNNN-bin-ubuntu-cuda-*-x64.tar.gz`)
@@ -37,8 +67,8 @@ Finished/   approved reels: <slug>.mp4 + caption.md, ready to post manually
    - Download a vision-capable GGUF model **and its `mmproj` file** from Hugging Face. The
      default is Gemma 4 26B-A4B-it QAT (`gemma-4-26B-A4B-it-QAT-Q4_0.gguf` +
      `mmproj-gemma-4-26B-A4B-it-QAT-BF16.gguf`).
-   - Create `~/models/llama.cpp/models.ini`. The section name (`[gemma-4]`) must match the
-     model name in `config/settings.json` (`"llamacpp:gemma-4"`):
+   - Create `~/models/llama.cpp/models.ini`. The section name (`[gemma-4]`) should match the
+     model name ReelStudio asks for (`llamacpp:gemma-4`, see Settings):
      ```ini
      version = 1
      [*]
@@ -59,31 +89,111 @@ Finished/   approved reels: <slug>.mp4 + caption.md, ready to post manually
    - Optional: to have it start on boot, make it a systemd service named `llama-server`
      (`/etc/systemd/system/llama-server.service` with that command as `ExecStart`, your user as
      `User`, then `sudo systemctl enable --now llama-server`).
-   - No GPU for this? Skip it, and choose a Claude model for every LLM step in the GUI.
-4. **Start ReelStudio** - `./launch.sh` opens http://127.0.0.1:8765 in your browser.
+   - Router mode (`--models-preset`) is recommended: it lets ReelStudio unload the LLM to free
+     VRAM for WhisperX and FLUX. A plain `llama-server -m model.gguf` also works - its one model
+     answers every step - but it keeps its VRAM, so on a 16 GB card the GPU steps may run out.
+4. **Check the machine** - `./launch.sh --doctor` lists everything ReelStudio needs as OK / WARN /
+   FAIL, with the command that fixes each problem. Fix the FAIL lines.
+5. **Start ReelStudio** - `./launch.sh` opens http://127.0.0.1:8765 in your browser.
    Drop a video into `Inbox/` and press **RUN ALL** (or `./launch.sh --process-inbox`).
-5. Optional: `./install_launcher.sh` adds a **ReelStudio** icon to the desktop and app grid.
-   Optional: a free Pexels API key in `config/settings.json` (`keys.pexels`) for more photos.
+   Problems the doctor finds are also shown in a banner at the top of the page.
+6. Optional: `./install_launcher.sh` adds a **ReelStudio** icon to the desktop and app grid (GNOME).
+   Optional: a free Pexels API key (`{"keys": {"pexels": "..."}}` in `config/settings.local.json`).
+
+## Without an NVIDIA GPU (or with less than 16 GB)
+`./setup.sh` notices the missing GPU, installs CPU builds and skips ComfyUI + FLUX. Then, in the
+GUI (each step card has a model picker):
+- **Find Clips, Clip & Cut, Hooks, Overlay Plan, Post Caption:** pick a Claude model (needs
+  [Claude Code](https://claude.com/claude-code) installed and logged in: `claude` on your PATH) -
+  or any llama.cpp model that fits your machine, including one on another computer
+  (`{"llamacpp": {"base_url": "http://other-pc:8080"}}` in `config/settings.local.json`).
+- **Overlay Check:** `none` (the vision check only works with a local llama.cpp vision model).
+- **Overlays:** `none` (FLUX needs the GPU). Reels then use web photos, terminal inserts and diagrams.
+- **Transcribe** still runs WhisperX; without CUDA it uses the CPU (much slower - pick
+  `whisperx:small` or `medium`).
+
+With an 8-12 GB card: use a smaller GGUF model in `models.ini`, and `whisperx:medium`.
+Motion graphics, captions, reframing and the final render need no GPU.
+
+## Windows
+Use **WSL2**: in PowerShell run `wsl --install`, restart, open **Ubuntu**, then follow *Install*
+above inside it (WSL2 passes an NVIDIA GPU through; install the normal Windows NVIDIA driver).
+Keep the ReelStudio folder inside the Linux home (`~/ReelStudio`), not under `/mnt/c`. Open
+http://127.0.0.1:8765 in your Windows browser; your footage folders are reachable from Explorer
+under `\\wsl$\Ubuntu\home\<you>\ReelStudio`. "Open folder" buttons show the path instead of
+opening a window.
+Native Windows (no WSL): the server and GUI start with `launch.bat` / `stop.bat` once a `.venv`
+exists (`py -3.11 -m venv .venv` then `.venv\Scripts\pip install -r requirements.txt`), and
+the tests pass there, but there is no Windows installer for WhisperX/ComfyUI/melt - not a
+supported way to make reels.
+
+## macOS
+Experimental. `brew install git ffmpeg fontconfig && brew install --cask kdenlive`, then
+`./setup.sh` (it installs the default PyTorch build, which uses Metal for ComfyUI; WhisperX runs
+on the CPU), `./launch.sh --doctor`, `./launch.sh`. Use Claude or a llama.cpp server for the LLM
+steps as in the section above.
+
+Install **Kdenlive**, not Homebrew's `mlt`: the Homebrew build of melt has no frei0r and no
+subtitle filter, so it cannot render a reel. ReelStudio uses the melt inside `Kdenlive.app`
+automatically, and `./launch.sh --doctor` says which melt it found and whether it can render.
+
+What is verified on every push, on a clean Mac: `./setup.sh`, the server, the GUI, the launcher,
+and a complete reel from footage to rendered MP4 with real ffmpeg, Chromium and Kdenlive's melt
+(transcription and the LLM are replaced by fakes there). Not yet verified on a Mac: WhisperX
+transcription quality and speed, FLUX images, and a real LLM.
 
 ## Run it (after install)
 - **Desktop/app grid:** click **ReelStudio** (after `./install_launcher.sh`).
-- **Terminal:** `./launch.sh` (GUI) · `./launch.sh --process-inbox` (queue Inbox too) · `./stop.sh`
+- **Terminal:** `./launch.sh` (GUI) · `./launch.sh --process-inbox` (queue Inbox too) ·
+  `./launch.sh --no-browser` · `./launch.sh --doctor` (check the machine) · `./stop.sh`
 - **Claude Code:** the `reel` skill (copy `skill/reel` to `~/.claude/skills/reel`).
+- **Another data folder:** `REELSTUDIO_HOME=/big/disk/reels ./launch.sh` keeps `Inbox/`,
+  `Projects/`, `Finished/`, logs and your settings there instead of inside the code folder.
 
 ## Troubleshooting
+**Start with `./launch.sh --doctor`** - it checks Python, the packages, settings, disk, the port,
+ffmpeg, melt + frei0r, Kdenlive, fonts, Chromium, the GPU, WhisperX, ComfyUI's model files and
+the llama.cpp server and models, and prints the fix for each problem.
+
 - **Where are the logs?** In the hidden folder `.reelstudio/` *inside the ReelStudio folder*
   (e.g. `~/ReelStudio/.reelstudio/server.log`). Hidden folders don't show in `ls` (use `ls -a`)
-  or in Files (press Ctrl+H). `server.log` = the app, `comfyui.log` = image generation.
-  Each step also writes `Projects/<video>/steps/NN_<step>/log.txt` (shown in the GUI's step card).
-- **"ReelStudio is not installed yet" / `setsid: failed to execute .venv/bin/uvicorn`:**
-  `./setup.sh` has not finished - run it again and read the first error it prints.
+  or in Files (press Ctrl+H). `server.log` = the app, `comfyui.log` = image generation,
+  `installed-versions.txt` = exactly what `./setup.sh` installed (compare it with a machine
+  that works). Each step also writes `Projects/<video>/steps/NN_<step>/log.txt` (shown in the
+  GUI's step card).
+- **"ReelStudio is not installed yet":** `./setup.sh` has not finished - run it again and read
+  the first error it prints.
+- **"The Python environment in .venv does not run":** the folder was copied from another
+  computer - `rm -rf .venv vendor/ComfyUI/.venv && ./setup.sh`.
 - **The desktop icon does nothing:** it runs without a terminal, so errors are invisible. Run
   `./launch.sh` in a terminal once to see the message.
-- **"llama.cpp server is not answering at http://127.0.0.1:8080":** step 3 above isn't running.
-- **"llama.cpp has no model 'gemma-4'":** the `[section]` name in `models.ini` doesn't match
-  `config/settings.json` - rename one of them, then restart `llama-server`.
-- **"ComfyUI not installed":** `./setup.sh` stopped before the ComfyUI part - re-run it.
-- **Port 8765 already in use:** change `server.port` in `config/settings.json`.
+- **"llama.cpp server is not answering at http://127.0.0.1:8080":** Install step 3 isn't
+  running - or pick Claude models (see *Without an NVIDIA GPU*).
+- **"llama.cpp has no model 'gemma-4' - the server offers: ...":** the `[section]` names in
+  `models.ini` are different from the model the step asks for. Pick one of the offered models
+  in the step's model picker, or rename the section and restart `llama-server`. (A *similar*
+  name, e.g. `gemma-4-26b-qat` for `gemma-4`, is used automatically; the step log says so.)
+- **"melt cannot render this project: it lacks frei0r.cairoblend":** install `frei0r-plugins`
+  (the message prints the command), then **RE-RUN FROM HERE** on *Render*.
+- **"melt / ffmpeg / ffprobe is not installed, or not on PATH":** install the package the
+  message names. Flatpak/Snap/AppImage Kdenlive does not provide `melt`.
+- **"motion graphics skipped - headless Chromium could not start":** the reel is still made,
+  with still overlays and plain subtitles. To get the animations:
+  `.venv/bin/python -m playwright install --with-deps chromium`.
+- **"ComfyUI is not installed":** `./setup.sh` stopped before (or skipped) the ComfyUI part -
+  re-run it, or set the **Overlays** model to `none`.
+- **"Port 8765 is already in use":** put `{"server": {"port": 8766}}` in
+  `config/settings.local.json`.
+- **Every model load waits for "the GPU to free up":** other programs hold VRAM. ReelStudio
+  stops waiting after a few seconds once nothing is being released; raise
+  `llamacpp.desktop_reserve_mb` (default 1200) to skip the wait entirely.
+- **`git pull` refuses because `config/settings.json` changed** (installs made before the
+  settings were split): `git checkout config/settings.json`, pull, then set your models again
+  in the GUI - they are now saved in `config/settings.local.json`, which git ignores.
+- **Still stuck on a new machine?** Compare `.reelstudio/installed-versions.txt` with the one
+  from a machine that works. To make every machine install exactly the versions that work for
+  you: on the working machine run `uv pip freeze --python .venv/bin/python > constraints.txt`
+  and commit that file - `./setup.sh` uses it when it is there.
 
 ## Pipeline (each step = one card in the GUI, with model picker + live log + re-run)
 | # | Step | Model | Writes (in `steps/NN_name/`) |
@@ -127,7 +237,7 @@ each prompt sent, the model's thinking and its reply streaming token by token, p
 `model_io.jsonl`.
 
 LLM choices: any model in your llama.cpp router (its `models.ini`, served by the
-`llama-server` system service on port 8080), or Claude (sonnet/opus/haiku via `claude -p`). Old
+`llama-server` you started in Install step 3, port 8080), or Claude (sonnet/opus/haiku via `claude -p`). Old
 `lmstudio:` names in settings/projects are mapped to the closest llama.cpp model automatically.
 
 ## Fixing mistakes
@@ -138,7 +248,13 @@ LLM choices: any model in your llama.cpp router (its `models.ini`, served by the
   `crop_track.json` (`"locked": true`) or `overlay_plan.json`, then "Re-run from here" on
   the next step.
 
-## Settings — `config/settings.json`
+## Settings
+`config/settings.json` holds the **defaults** and is never written by the app. Your own changes
+- the model and THINK choices you make in the GUI, and anything you write by hand - go in
+**`config/settings.local.json`** (created on first change, ignored by git), which only needs
+the keys you change, e.g. `{"target_seconds": 45, "captions": {"y": 1300}}`. Delete it to go
+back to the defaults.
+
 `target_seconds` (60), `cutting.max_pause`, filler list, overlay spacing (2-5 s), max
 full-screen cutaways, `keys.pexels` (optional free key for more photos), `llamacpp.base_url`
 (http://127.0.0.1:8080). To add a model: add a `[name]` section to models.ini (model + mmproj for vision)
@@ -150,23 +266,64 @@ and restart `llama-server`.
   inserts per video.
 - `motion`: `enabled` (animated clips on/off — off = still PNGs + `.ass` subtitles as before),
   `overlays`, `captions` (animate each part separately).
+- `fps` (30), `server.port`, `comfyui.base_url` / `comfyui.autostart`, `split` (long videos:
+  `min_seconds` before a video is split, `max_clips`, clip length `min_raw`-`max_raw`).
+- `server.host` (127.0.0.1 = this computer only) and `server.allowed_hosts`. ReelStudio has no
+  login, so it only answers its own page: requests from other websites, and requests that reach
+  it under a host name it does not know, are refused. To use it from another device, set
+  `server.host` to `0.0.0.0` and open it by IP address (`http://192.168.x.x:8765`); to open it by
+  a name (`http://studio.lan:8765`), list the name: `"allowed_hosts": ["studio.lan"]`. Anyone on
+  that network can then use it - only do this on a network you trust.
+- `llamacpp.unload_before_gpu_steps` (free VRAM before WhisperX / FLUX),
+  `llamacpp.desktop_reserve_mb` (1200: how much VRAM other programs may hold for the GPU to
+  count as free), `llamacpp.min_gpu_share` (0.6: a model that got less of the GPU than this
+  *while other programs were holding VRAM* is reloaded once), `llamacpp.max_tokens`.
 
-## Invariants & tests (math first)
+## Tests
+```
+uv pip install --python .venv/bin/python -r requirements-dev.txt   # once
+.venv/bin/python -m pytest                 # everything, about 3 minutes
+.venv/bin/python -m pytest -m "not e2e and not browser"    # the fast part, under a minute
+```
+No GPU, no network and no full install are needed. On a machine without `./setup.sh`:
+```
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-core.txt -r requirements-dev.txt
+.venv/bin/python -m playwright install chromium      # for the GUI and motion tests
+.venv/bin/python -m pytest
+```
+The tests never touch your `Inbox/`, `Projects/`, `Finished/` or settings: they run on throwaway
+folders. Parts that need a tool this machine lacks (melt, Chromium, bash) are skipped with the reason.
+
+| File | What it proves |
+|---|---|
+| `test_invariants.py`, `test_motion.py`, `test_speaker.py`, `test_split.py`, `test_overlay_*.py`, `test_sweeps.py`, `test_audit.py`, `test_llm.py` | The timing / geometry / text **math**: every invariant in the docstrings, against hundreds of random inputs (Hypothesis). |
+| `test_server_api.py` | Every HTTP call the browser makes, on the real server: missing folders, bad input, path traversal, no desktop, no GPU, a broken settings file. |
+| `test_state_and_queue.py`, `test_settings.py` | Project files under concurrent writes; the job queue (one job at a time, no duplicates, renames); defaults + your local settings. |
+| `test_llm_server.py` | The LLM layer against a fake llama.cpp server: no `nvidia-smi`, a plain server, other model names, a busy GPU, streaming. |
+| `test_pipeline_e2e.py` (`-m e2e`) | **All 15 steps for real** - ffmpeg, OpenCV, headless Chromium, melt - on a generated clip; only WhisperX and the LLM are replaced by canned answers. Also: missing tools, no browser, corrupt footage. |
+| `test_gui.py` (`-m browser`) | The GUI in headless Chromium: review, approve, reject, captions, settings, live errors, the setup banner. |
+| `test_gui_interactions.py` (`-m browser`) | **Every interaction, including when things go wrong**: failed saves, Cancel, double clicks, a late answer for another project, server pushes while typing, hostile text in project files, hand-edited `cuts.json`, keyboard-only use, focus in the live dialog, contrast, 320 px width, no outside hosts. Written to `docs/testing/frontend-test-agent.md`. |
+| `test_server_guard.py` | The server answers only its own page: other sites cannot press buttons or read the live stream, unknown host names are refused, hardening headers on every response, one video = one project. |
+| `test_backend_robustness.py` | **The back end when its inputs are wrong**: every route fuzzed with malformed paths and bodies (no 5xx), a damaged `project.json` is never overwritten and never stops the server, a failed job always ends as "error" with the reason, an interrupted move of raw footage is finished on the next run, odd ffprobe / image-API answers, oversized downloads, one clip made once. Written to `docs/testing/backend-test-agent.md`. |
+| `test_launcher.py`, `test_scripts.py` (`-m scripts`), `test_doctor.py` | Starting and stopping the server; `setup.sh` / `launch.sh` / `stop.sh` / `install_launcher.sh` in a sandbox with stub programs (re-runs, half-finished installs, failed downloads, paths with spaces); every doctor check. |
+
+**What the tests cannot cover** (no GPU in CI): WhisperX transcription quality, FLUX image
+generation, the vision check, and the VRAM hand-over between llama.cpp, WhisperX and ComfyUI.
+After changing those, run one real video through on the GPU machine.
+
+### Math first
 All timing/geometry math lives in pure functions (`app/timing.py`, `app/motion_math.py`, `graphics.place`, `graphics._fit`),
 each with its invariants written in the docstring, e.g. *E1: end_i <= start_(i+1) - one caption on
 screen at a time*, *G2: if any position clears the face, the window clears the face*. Steps only call
-these functions. `tests/test_invariants.py` checks every invariant against hundreds of random inputs
-(Hypothesis), and `tests/test_motion.py` does the same for the motion invariants (frame grid FG, capture
-boxes CB, enter/exit EN, one caption group at a time CG, terminal wrap TW / typing TS-TY) - no GPU, no network:
-```
-uv pip install --python .venv/bin/python -r requirements-dev.txt   # once
-.venv/bin/python -m pytest
-```
-New features: write the invariant first, then the property test, then the code.
+these functions. New features: write the invariant first, then the property test, then the code.
 
 ## Known limits (draft)
-- Built for one machine: paths/models assume a local llama.cpp router, ComfyUI in `vendor/`
-  (installed by `setup.sh`), Kdenlive/melt and an NVIDIA GPU.
+- Built on one machine (Ubuntu, NVIDIA 16 GB). Other setups are covered by automatic tests
+  without a GPU (see *Which machines it runs on*), not by real GPU runs.
+- No pinned dependency versions yet: a fresh install gets today's WhisperX / PyTorch / ComfyUI.
+  The weekly `fresh install` check catches breakage; commit a `constraints.txt` from a working
+  machine to pin them (see Troubleshooting).
 - Two-person footage: the VOICE decides who is talking (`app/voices.py`: sentences grouped by
   speaker embedding, pyannote WeSpeaker, local), and each voice is linked to the face whose mouth
   moves most against its own motion during silences (`app/speaker.py`: voice_face_scores,

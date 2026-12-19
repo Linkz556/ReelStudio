@@ -1,7 +1,7 @@
 """Invariants for the llama.cpp model routing in app/llm.py (pure parts only)."""
 from hypothesis import given, strategies as st
 
-from app.llm import loaded_models, normalize_spec
+from app.llm import _tokens, loaded_models, normalize_spec
 
 IDS = ["gemma-4", "qwen3.8-27b-abliterated", "qwen4-35b", "qwen4-35b-uncensored"]
 name = st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789-./_", min_size=1, max_size=30)
@@ -17,7 +17,10 @@ def test_normalize_N1_to_N4(p, model, ids):
         assert out == spec                                           # N1 others untouched
     else:
         assert out.startswith("llamacpp:")                           # N1
-        assert out.split(":", 1)[1] in ids                           # N3
+        got = out.split(":", 1)[1]
+        assert got in ids or got == model                            # N3
+        if got not in ids:                                           # ...only with nothing in common
+            assert not any(_tokens(model) & _tokens(i) for i in ids)
         if p == "llamacpp" and model in ids:
             assert out == spec                                       # N2
     assert normalize_spec(out, ids) == out                           # N4
@@ -102,3 +105,48 @@ def test_vram_real_cases():
     assert not vram_ready(5526, 16303)            # ComfyUI + half-loaded model
     assert placement_ok(15085, 16303)             # the good load this morning
     assert not placement_ok(4720, 16303)          # the slow, mostly-on-CPU load
+
+
+# --------------------------------------------------------------------------- other machines
+from app.llm import is_router, should_reload  # noqa: E402
+
+
+def test_an_unrelated_model_is_never_substituted():
+    assert normalize_spec("llamacpp:gemma-4", ["qwen3-coder", "nomic"]) == "llamacpp:gemma-4"
+    assert normalize_spec("llamacpp:gemma-4", ["gemma-3-12b", "nomic"]) == "llamacpp:gemma-3-12b"
+
+
+@given(st.booleans(), st.integers(0, 48000), st.integers(2000, 48000))
+def test_reload_V3_V4(was_free, used, total):
+    used = min(used, total)
+    r = should_reload(was_free, used, total)
+    if placement_ok(used, total):
+        assert not r                                                 # V4
+    if was_free and total - used >= 0.1 * total:
+        assert not r                                                 # V3
+
+
+def test_small_model_or_big_card_is_not_reloaded():
+    assert not should_reload(True, 900, 16000)        # 1 GB model, free 16 GB card
+    assert not should_reload(True, 9000, 32000)       # 9 GB model, 32 GB card
+    assert should_reload(False, 3000, 16000)          # GPU was busy at load: worth one retry
+    assert not should_reload(False, 14000, 16000)     # ...but not when it got its share anyway
+
+
+@given(st.integers(0, 48000), st.integers(0, 48000), st.integers(1000, 48000))
+def test_vram_V1_monotone(a, b, total):
+    lo, hi = sorted((a, b))
+    if vram_ready(hi, total):
+        assert vram_ready(lo, total)
+
+
+def test_gpu_csv_parsing_takes_the_first_gpu_of_several():
+    assert parse_gpu_mb("812, 16303\n") == (812, 16303)
+    assert parse_gpu_mb("812, 16303\n10, 24564\n") == (812, 16303)
+    assert parse_gpu_mb(" 5.0, 8192 ") == (5, 8192)
+
+
+def test_router_is_told_apart_from_a_plain_server():
+    assert is_router({"data": [{"id": "gemma-4", "status": {"value": "unloaded"}}]})
+    assert not is_router({"data": [{"id": "gemma-4-Q4_0.gguf"}]})
+    assert not is_router({"data": []}) and not is_router({})

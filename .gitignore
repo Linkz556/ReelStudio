@@ -25,3 +25,6 @@ samples/
 
 # Vendored third-party installs (setup.sh fetches them)
 vendor/ComfyUI/
+
+# Your own settings (written by the GUI; config/settings.json holds the defaults)
+config/settings.local.json

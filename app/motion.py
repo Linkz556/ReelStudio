@@ -97,9 +97,13 @@ class Stage:
     def __enter__(self) -> "Stage":
         from playwright.sync_api import sync_playwright
         self._pw = sync_playwright().start()
-        self._browser = self._pw.chromium.launch(args=["--force-color-profile=srgb",
-                                                       "--font-render-hinting=none",
-                                                       "--allow-file-access-from-files"])
+        try:
+            self._browser = self._pw.chromium.launch(args=["--force-color-profile=srgb",
+                                                           "--font-render-hinting=none",
+                                                           "--allow-file-access-from-files"])
+        except Exception:
+            self._pw.stop()              # do not leave the driver process behind
+            raise
         self.page = self._browser.new_page(viewport={"width": W, "height": H}, device_scale_factor=1)
         return self
 

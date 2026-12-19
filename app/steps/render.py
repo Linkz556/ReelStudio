@@ -3,6 +3,7 @@ import re
 import subprocess
 
 from ..core import read_json
+from ..tools import MissingTool, install_hint, melt_missing_plugins, need
 
 PCT = re.compile(r"percentage:\s*(\d+)")
 
@@ -13,7 +14,13 @@ def run(ctx) -> None:
     out_dir = proj.dir / "render"
     out_dir.mkdir(exist_ok=True)
     out = out_dir / f"{proj.slug}.mp4"
-    cmd = ["melt", str(kd), "-progress", "-consumer", f"avformat:{out}",
+    melt = need("melt")
+    lacking = melt_missing_plugins(melt)
+    if lacking:
+        raise MissingTool("melt cannot render this project: it lacks " + ", ".join(lacking)
+                          + ". The video would come out black behind the captions. Install it with:  "
+                          + install_hint("melt") + "  then RE-RUN FROM HERE")
+    cmd = [melt, str(kd), "-progress", "-consumer", f"avformat:{out}",
            "vcodec=libx264", "preset=medium", "crf=19", "pix_fmt=yuv420p", "g=60",
            "acodec=aac", "ab=192k", "ar=48000", "channels=2", "movflags=+faststart",
            "real_time=-4"]

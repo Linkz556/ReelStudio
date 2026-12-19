@@ -1,0 +1,7 @@
+# Shell scripts must keep LF line endings even when cloned on Windows (WSL / Git Bash)
+*.sh text eol=lf
+*.bat text eol=crlf
+*.py text eol=lf
+*.json text eol=lf
+*.ttf binary
+*.onnx binary

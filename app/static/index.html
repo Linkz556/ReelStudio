@@ -5,21 +5,18 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ReelStudio</title>
 <link rel="icon" href="icon.svg">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Anton&family=JetBrains+Mono:wght@400;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <header class="topbar">
   <div class="brand">REELSTUDIO</div>
-  <nav class="menu"><span>File</span><span>Edit</span><span>Help</span></nav>
   <div class="gpu" id="gpu" title="GPU memory">GPU —</div>
   <div class="clock" id="clock"></div>
 </header>
 
 <main class="layout">
   <!-- left: inbox + projects -->
-  <aside class="col left">
+  <aside class="col left" aria-label="Inbox and projects">
     <section class="win">
       <div class="win-title"><i></i><b>INBOX</b><i></i></div>
       <div class="win-body">
@@ -38,14 +35,14 @@
   </aside>
 
   <!-- middle: pipeline -->
-  <section class="col mid">
+  <section class="col mid" aria-label="Pipeline">
     <div id="projHead" class="proj-head"><h1>NO PROJECT<span class="red">?</span></h1>
       <p class="mono">&gt; pick a project or press RUN ALL _</p></div>
     <div id="pipeline" class="pipeline"></div>
   </section>
 
   <!-- right: review -->
-  <aside class="col right">
+  <aside class="col right" aria-label="Review">
     <section class="win" id="review">
       <div class="win-title"><i></i><b>REVIEW</b><i></i></div>
       <div class="win-body" id="reviewBody"><p class="hint">&gt; the finished reel shows up here _</p></div>
@@ -55,30 +52,30 @@
 
 <template id="stepTpl">
   <article class="step">
-    <div class="step-title" title="click to watch this step live">
+    <button class="step-title" data-act="live" title="watch this step live">
       <span class="num"></span><span class="name"></span>
       <span class="status"></span>
-    </div>
+    </button>
     <div class="step-summary">
       <div class="bar"><div></div></div>
       <div class="activity"></div>
     </div>
     <div class="step-body">
       <div class="controls">
-        <select class="model" title="model for this step"></select>
+        <select class="model"></select>
         <label class="think" title="let the model reason before answering (slower, sometimes better)"><input type="checkbox"> THINK</label>
-        <button class="btn small rerun">RE-RUN FROM HERE</button>
-        <button class="btn small toggle">LOG</button>
-        <button class="btn small red live-btn">LIVE ▸</button>
+        <button class="btn small rerun" data-act="rerun">RE-RUN FROM HERE</button>
+        <button class="btn small toggle" data-act="log">LOG</button>
+        <button class="btn small red live-btn" data-act="live">LIVE ▸</button>
       </div>
       <div class="arts"></div>
       <pre class="log"></pre>
     </div>
-    <button class="fold" aria-label="show / hide details"><span></span></button>
+    <button class="fold" data-act="fold" aria-expanded="false"><span></span></button>
   </article>
 </template>
 
-<div id="live" class="modal hidden" role="dialog" aria-modal="true">
+<dialog id="live" aria-labelledby="liveTitle">
   <section class="win live-win">
     <div class="win-title"><i></i><b id="liveTitle">LIVE</b><i></i><button class="close" id="liveClose" aria-label="close">✕</button></div>
     <div class="win-body">
@@ -87,7 +84,9 @@
       <p class="hint">&gt; every model call this step makes: prompt · thinking · reply, streamed live. Saved in the step folder as model_io.jsonl _</p>
     </div>
   </section>
-</div>
+</dialog>
+
+<div id="toasts" role="status" aria-live="polite"></div>
 
 <script src="app.js"></script>
 </body>

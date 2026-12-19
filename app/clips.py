@@ -7,6 +7,7 @@ normal pipeline from Ingest. The source project keeps the list (steps/NN_split/s
 """
 from __future__ import annotations
 
+import shutil
 import time
 from pathlib import Path
 
@@ -28,6 +29,8 @@ def _child_slug(parent: Project, n: int, title: str) -> str:
 def make_child(parent: Project, split_dir: Path, ingest_dir: Path, transcript: dict, clip: dict,
                n: int, fps: int, log=print) -> str:
     """Create, stitch and register child project #n for `clip`. Returns its slug (not queued)."""
+    if not isinstance(clip.get("pieces"), list) or not isinstance(clip.get("ids"), list):
+        raise ValueError(f"clip {n + 1} in split.json has no pieces/ids lists")
     segs = transcript["segments"]
     norm = ingest_dir / "normalized.mp4"
     frames = to_frames(pad_pieces(clip["pieces"], PAD, transcript["duration"]), fps)   # PD, FR
@@ -35,33 +38,37 @@ def make_child(parent: Project, split_dir: Path, ingest_dir: Path, transcript: d
         raise ValueError(f"clip {n + 1} has no footage")
     slug = _child_slug(parent, n, clip.get("title", ""))
     child = Project(slug)
-    (child.dir / "source").mkdir(parents=True)
-    out = child.dir / "source" / f"{slug}.mp4"
+    try:
+        (child.dir / "source").mkdir(parents=True)
+        out = child.dir / "source" / f"{slug}.mp4"
 
-    # one input per piece (accurate seek), then concat - frame-exact because the source is CFR
-    args: list[str] = []
-    for fs, fe in frames:
-        args += ["-ss", f"{fs / fps:.6f}", "-t", f"{(fe - fs) / fps:.6f}", "-i", str(norm)]
-    k = len(frames)
-    graph = "".join(f"[{i}:v:0]setpts=PTS-STARTPTS[v{i}];[{i}:a:0]asetpts=PTS-STARTPTS[a{i}];" for i in range(k))
-    graph += "".join(f"[v{i}][a{i}]" for i in range(k)) + f"concat=n={k}:v=1:a=1[v][a]"
-    run_ffmpeg(args + ["-filter_complex", graph, "-map", "[v]", "-map", "[a]",
-                       "-r", str(fps), "-c:v", "libx264", "-preset", "fast", "-crf", "16",
-                       "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
-                       "-movflags", "+faststart", str(out)], log=log)
+        # one input per piece (accurate seek), then concat - frame-exact because the source is CFR
+        args: list[str] = []
+        for fs, fe in frames:
+            args += ["-ss", f"{fs / fps:.6f}", "-t", f"{(fe - fs) / fps:.6f}", "-i", str(norm)]
+        k = len(frames)
+        graph = "".join(f"[{i}:v:0]setpts=PTS-STARTPTS[v{i}];[{i}:a:0]asetpts=PTS-STARTPTS[a{i}];" for i in range(k))
+        graph += "".join(f"[v{i}][a{i}]" for i in range(k)) + f"concat=n={k}:v=1:a=1[v][a]"
+        run_ffmpeg(args + ["-filter_complex", graph, "-map", "[v]", "-map", "[a]",
+                           "-r", str(fps), "-c:v", "libx264", "-preset", "fast", "-crf", "16",
+                           "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+                           "-movflags", "+faststart", str(out)], log=log)
 
-    positions = [i for i, s in enumerate(segs) if s["id"] in set(clip["ids"])]
-    new_segs, dur = remap_segments(segs, positions, frames, fps)                       # RM1-RM4
-    write_json(child.dir / "source" / "transcript.json",
-               {"language": transcript.get("language", "en"), "duration": dur, "segments": new_segs,
-                "from_source": parent.slug, "source_frames": frames})
-    child.update(slug=slug, source_name=f"{parent.state.get('source_name', parent.slug)} · clip {n + 1}",
-                 source_path=str(out), status="queued", created=time.time(), steps={},
-                 selected_hook=None, notes=[], parent=parent.slug, clip_index=n,
-                 title=clip.get("title", ""), transcript_from="source/transcript.json",
-                 clip_ids=list(clip["ids"]))
-    log(f"clip {n + 1} '{clip.get('title', '')}': {len(frames)} piece(s), {dur:.1f}s raw -> {slug}")
-    _link(parent, split_dir, n, slug)
+        positions = [i for i, s in enumerate(segs) if s["id"] in set(clip["ids"])]
+        new_segs, dur = remap_segments(segs, positions, frames, fps)                       # RM1-RM4
+        write_json(child.dir / "source" / "transcript.json",
+                   {"language": transcript.get("language", "en"), "duration": dur, "segments": new_segs,
+                    "from_source": parent.slug, "source_frames": frames})
+        child.update(slug=slug, source_name=f"{parent.state.get('source_name', parent.slug)} · clip {n + 1}",
+                     source_path=str(out), status="queued", created=time.time(), steps={},
+                     selected_hook=None, notes=[], parent=parent.slug, clip_index=n,
+                     title=clip.get("title", ""), transcript_from="source/transcript.json",
+                     clip_ids=list(clip["ids"]))
+        log(f"clip {n + 1} '{clip.get('title', '')}': {len(frames)} piece(s), {dur:.1f}s raw -> {slug}")
+        _link(parent, split_dir, n, slug)
+    except BaseException:
+        shutil.rmtree(child.dir, ignore_errors=True)      # no half-made project is left behind (R6)
+        raise
     return slug
 
 

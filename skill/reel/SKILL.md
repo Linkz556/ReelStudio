@@ -16,7 +16,10 @@ to start it, queue footage, watch, and report — not to edit videos by hand.
    one-topic videos there and stop.
 2. Start + queue + open the GUI:
    `"${REELSTUDIO:-$HOME/ReelStudio}/launch.sh" --process-inbox`
-   It prints `{"started": [...slugs]}` and opens http://127.0.0.1:8765.
+   It prints `queued N video(s) from Inbox/: <slugs>` and `ReelStudio running at <URL>`
+   (normally http://127.0.0.1:8765 - use the URL it prints), and opens the GUI.
+   If it prints an error instead, run `"${REELSTUDIO:-$HOME/ReelStudio}/launch.sh" --doctor`
+   and tell the user which lines say FAIL and the fix printed under each.
 3. Tell the user the GUI is open and which projects were queued. They can watch every step
    live there and change the model for any step.
 4. If asked to follow progress, poll every ~60 s (not faster):

@@ -10,6 +10,7 @@ import uuid
 import requests
 from PIL import Image
 
+from . import procs
 from .core import ROOT, STATE_DIR, load_settings
 
 COMFY_DIR = ROOT / "vendor" / "ComfyUI"
@@ -26,25 +27,49 @@ def alive() -> bool:
         return False
 
 
+def _pid_file():
+    return STATE_DIR / "comfyui.pid"
+
+
 def ensure_running(log=print) -> None:
     if alive():
         return
     if not load_settings()["comfyui"].get("autostart", True):
-        raise RuntimeError("ComfyUI is not running and autostart is off")
-    py = COMFY_DIR / ".venv" / "bin" / "python"
+        raise RuntimeError(f"ComfyUI is not running at {_base()} and comfyui.autostart is off - start it "
+                           "yourself, or set this step's model to 'none'")
+    py = procs.venv_python(COMFY_DIR / ".venv")
     if not py.exists():
-        raise RuntimeError("ComfyUI not installed - run ./setup.sh")
+        raise RuntimeError("ComfyUI is not installed (image generation) - run ./setup.sh again, or set "
+                           "the Overlays model to 'none' in the GUI to make reels without AI images")
     port = _base().rsplit(":", 1)[-1]
     log("starting ComfyUI…")
-    subprocess.Popen([str(py), "main.py", "--listen", "127.0.0.1", "--port", port],
-                     cwd=COMFY_DIR, stdout=open(STATE_DIR / "comfyui.log", "a"),
-                     stderr=subprocess.STDOUT, start_new_session=True)
+    proc = procs.spawn_detached([str(py), "main.py", "--listen", "127.0.0.1", "--port", port],
+                                COMFY_DIR, STATE_DIR / "comfyui.log")
+    procs.write_pid(_pid_file(), proc.pid)
     for _ in range(180):
         if alive():
             log("ComfyUI ready")
             return
+        if proc.poll() is not None:           # it died: do not wait three minutes to say so
+            break
         time.sleep(1)
     raise RuntimeError(f"ComfyUI did not start - see {STATE_DIR / 'comfyui.log'}")
+
+
+def _our_pids(port: str) -> list[int]:
+    """The ComfyUI we started (pid file), or - for one started by an older ReelStudio - the
+    process running this checkout's ComfyUI on our port."""
+    pid = procs.read_pid(_pid_file())
+    if pid and procs.alive(pid):
+        return [pid]
+    if procs.WINDOWS:
+        return []
+    try:
+        out = subprocess.run(["pgrep", "-f", f"ComfyUI/.venv/bin/python main.py.*--port {port}"],
+                             capture_output=True, text=True).stdout.split()
+    except OSError:
+        return []
+    return [int(x) for x in out if x.isdigit()]
 
 
 def free(log=print, timeout: float = 30) -> None:
@@ -55,16 +80,10 @@ def free(log=print, timeout: float = 30) -> None:
         requests.post(f"{_base()}/free", json={"unload_models": True, "free_memory": True}, timeout=10)
     except Exception:
         pass
-    port = _base().rsplit(":", 1)[-1]
-    pids = subprocess.run(["pgrep", "-f", f"ComfyUI/.venv/bin/python main.py.*--port {port}"],
-                          capture_output=True, text=True).stdout.split()
+    pids = _our_pids(_base().rsplit(":", 1)[-1])
     for pid in pids:
-        subprocess.run(["kill", pid], capture_output=True)
-    t0 = time.time()
-    while pids and alive() and time.time() - t0 < timeout:
-        time.sleep(0.5)
-    for pid in pids:                                   # still there? force it
-        subprocess.run(["kill", "-9", pid], capture_output=True)
+        procs.terminate(pid, timeout)
+    _pid_file().unlink(missing_ok=True)
     if pids:
         log("ComfyUI stopped (VRAM fully released)")
 

@@ -1,149 +1,217 @@
+"use strict";
+/* ReelStudio GUI. Four rules keep the rest simple:
+     1. html`...` escapes every ${value}; nothing reaches innerHTML any other way.
+     2. Every user action runs through act(): one at a time per control, and a failure is
+        always shown as a toast - never an unhandled rejection, never a silent no-op.
+     3. Clicks and changes are handled by one listener per panel (data-act="..."), so a
+        re-render never has to re-attach handlers.
+     4. DOM is only written when it changed (setHtml), so focus, scroll and typing survive
+        the background refresh and the live event stream. */
+
+// ---------------------------------------------------------------- helpers
 const $ = (s, el = document) => el.querySelector(s);
-const api = async (path, body) => {
-  const r = await fetch(path, body === undefined ? {} : {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  });
-  if (!r.ok) throw new Error((await r.text()) || r.statusText);
-  return r.json();
-};
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-const fileUrl = (slug, p) => `/api/projects/${slug}/file?path=${encodeURIComponent(p)}`;
-const toast = (msg) => {
-  const t = document.createElement("div"); t.className = "toast"; t.textContent = msg;
-  document.body.append(t); setTimeout(() => t.remove(), 2600);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+class Markup { constructor(s) { this.raw = String(s); } }     // only html`` and raw() make one; data never can
+const raw = (s) => new Markup(s);
+const html = (strings, ...vals) => raw(strings.reduce((out, s, i) => out + s + (i < vals.length
+  ? [vals[i]].flat().map((v) => (v === false ? "" : v instanceof Markup ? v.raw : esc(v))).join("") : ""), ""));
+const setHtml = (el, h) => { if (el._html !== h.raw) el.innerHTML = el._html = h.raw; };
+const num = (x, fallback = 0) => (typeof x === "number" && Number.isFinite(x) ? x : fallback);
+const fileUrl = (slug, p) => `/api/projects/${encodeURIComponent(slug)}/file?path=${encodeURIComponent(p)}`;
+
+async function api(path, body) {
+  let r;
+  try {
+    r = await fetch(path, body === undefined ? {} : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+  } catch { throw new Error("ReelStudio is not answering - is it still running?"); }
+  const text = await r.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch { /* not JSON */ }
+  if (!r.ok) {
+    const d = data?.detail;
+    throw new Error(typeof d === "string" ? d : d ? JSON.stringify(d) : text || r.statusText);
+  }
+  return data;
+}
+
+function toast(msg, error = false) {
+  const t = document.createElement("div");
+  t.className = error ? "toast error" : "toast"; t.textContent = msg;
+  $("#toasts").append(t); setTimeout(() => t.remove(), error ? 7000 : 2600);
+}
+
+const inFlight = new WeakSet();
+async function act(control, fn) {
+  if (inFlight.has(control)) return;            // a double click is one action
+  inFlight.add(control);
+  try { await fn(); } catch (e) { toast(e.message || String(e), true); } finally { inFlight.delete(control); }
+}
+const openIn = async (path, body) => {          // where there is no desktop opener, show the path instead
+  const r = await api(path, body);
+  if (r.ok === false) toast(`open it yourself: ${r.path}`);
 };
 
+// ---------------------------------------------------------------- state
 let S = { steps: [], projects: [], inbox: [], settings: {} };
 let MODELS = { llm: [], transcribe: [], image: [] };
 let selected = null;
-let detail = null;           // {state, logs, caption}
-let reviewFor = null;        // slug+updated the review panel was built for
+let detail = null;           // {state, logs, caption} of the selected project
+let reviewFor = null;        // what the review panel currently shows (see reviewKey)
+let captionBase = "";        // the caption as last loaded or saved: anything else in the box is a draft
+const BUSY = ["running", "queued"];
+const label = (status) => String(status || "").replace("_", " ");
 
-// ---------------------------------------------------------------- data
 async function loadState() {
   S = await api("/api/state");
-  if (!selected && S.projects.length) selected = S.projects[0].slug;
-  renderInbox(); renderProjects();
-  if (selected) await loadDetail();
-}
-async function loadModels() {
-  MODELS = await api("/api/models");
-  renderPipeline();
+  if (!S.projects.some((p) => p.slug === selected)) selected = S.projects[0]?.slug ?? null;
+  buildSteps(); renderLists();
+  await loadDetail();
 }
 async function loadDetail() {
-  if (!selected) return;
-  detail = await api(`/api/projects/${selected}`);
-  renderPipeline(); renderReview();
+  const slug = selected;
+  const d = slug ? await api(`/api/projects/${encodeURIComponent(slug)}`) : null;
+  if (slug !== selected) return;                // the user moved on while we waited
+  detail = d;
+  renderHead(); S.steps.forEach(renderStep); await renderReview();
+}
+function select(slug) {
+  if (slug === selected) return;
+  selected = slug; detail = null; reviewFor = null;
+  renderLists();
+  return loadDetail();
 }
 
 // ---------------------------------------------------------------- left column
-function renderInbox() {
-  const ul = $("#inbox");
-  ul.innerHTML = S.inbox.length ? S.inbox.map((f) => `<li><span title="${esc(f)}">${esc(f)}</span>
-     <button class="btn small" data-run="${esc(f)}">RUN</button></li>`).join("")
-    : `<li class="empty"><span class="hint">empty — record something</span></li>`;
-}
-function renderProjects() {
-  const ul = $("#projects");
-  ul.innerHTML = S.projects.length ? S.projects.map((p) => `<li data-slug="${esc(p.slug)}" class="${p.slug === selected ? "sel" : ""}">
-      <span title="${esc(p.slug)}">${p.parent ? `<small class="kid">↳ CLIP ${(p.clip_index ?? 0) + 1}</small>` : ""}${esc(projTitle(p))}<small class="t">${p.kind === "source" ? "LONG VIDEO · " : ""}${esc(projDate(p))}</small></span><em class="chip ${esc(p.status)}">${esc((p.status || "").replace("_", " ").toUpperCase())}</em></li>`).join("")
-    : `<li class="empty"><span class="hint">no projects yet</span></li>`;
-}
-
 function projTitle(st) {
   if (st.title) return st.title.split(":").pop().trim() || st.title;
-  return st.slug.replace(/^\d{4}-\d{2}-\d{2}[-_]/, "").replace(/-/g, " ");
+  return String(st.slug).replace(/^\d{4}-\d{2}-\d{2}[-_]/, "").replace(/-/g, " ");
 }
 function projDate(st) {
-  const d = new Date((st.created || 0) * 1000);
-  return isNaN(d) ? "" : d.toLocaleDateString([], { weekday: "short", year: "numeric", month: "short", day: "numeric" }).toUpperCase();
+  const d = new Date(num(st.created) * 1000);
+  return d.toLocaleDateString([], { weekday: "short", year: "numeric", month: "short", day: "numeric" }).toUpperCase();
+}
+function renderLists() {
+  setHtml($("#inbox"), S.inbox.length ? html`${S.inbox.map((f) => html`<li><span title="${f}">${f}</span>
+      <button class="btn small" data-run="${f}" aria-label="Run ${f}">RUN</button></li>`)}`
+    : html`<li class="empty"><span class="hint">empty — record something</span></li>`);
+  setHtml($("#projects"), S.projects.length ? html`${S.projects.map((p) => html`<li>
+      <button class="proj ${p.slug === selected && "sel"}" data-slug="${p.slug}" aria-current="${p.slug === selected}" title="${p.slug}">
+        <span>${p.parent && html`<small class="kid">↳ CLIP ${num(p.clip_index) + 1}</small>`}${projTitle(p)}<small class="t">${p.kind === "source" && "LONG VIDEO · "}${projDate(p)}</small></span>
+        <em class="chip ${p.status}">${label(p.status).toUpperCase()}</em></button></li>`)}`
+    : html`<li class="empty"><span class="hint">no projects yet</span></li>`);
 }
 
 // ---------------------------------------------------------------- pipeline
-function modelOptions(kind, current) {
-  const list = (MODELS[kind] || []).slice();
-  if (current && !list.includes(current)) list.unshift(current);
-  return list.map((m) => `<option value="${esc(m)}" ${m === current ? "selected" : ""}>${esc(m.replace("llamacpp:", "llama.cpp · ").replace("lmstudio:", "llama.cpp · ").replace("claude:", "Claude · "))}${MODELS[kind]?.includes(m) ? "" : " (offline)"}</option>`).join("");
+const THINK_DEFAULT = { split: false, cut: true, hooks: false, overlay_plan: true, overlay_check: false, post_caption: false };
+const thinkOf = (step) => (S.settings.think || {})[step] ?? THINK_DEFAULT[step] ?? true;
+const card = (step) => document.querySelector(`#pipeline .step[data-step="${CSS.escape(step)}"]`);
+const modelName = (m) => m.replace("llamacpp:", "llama.cpp · ").replace("claude:", "Claude · ");
+
+function renderHead() {
+  const st = detail?.state, head = $("#projHead");
+  head.dataset.slug = st?.slug ?? "";
+  if (!st) return setHtml(head, html`<h1>NO PROJECT<span class="red">?</span></h1><p class="mono">&gt; pick a project or press RUN ALL _</p>`);
+  setHtml(head, html`<h1>${projTitle(st)}<span class="red">${st.status === "awaiting_review" ? "!" : st.status === "error" ? "?" : "."}</span></h1>
+    <p class="date">${projDate(st)}</p>
+    <p class="mono">&gt; ${st.source_name} · ${label(st.status)}${st.current_step && ` · ${st.current_step}`} _
+      <button class="btn small fold-all" data-act="fold-all">${openSet().size ? "COLLAPSE ALL ▲" : "EXPAND ALL ▼"}</button></p>
+    ${st.status === "error" && st.note && html`<p class="mono why">&gt; stopped: ${st.note}</p>`}`);
 }
 
-function renderPipeline() {
-  const st = detail?.state;
-  const head = $("#projHead");
-  if (st) {
-    head.innerHTML = `<h1>${esc(projTitle(st))}<span class="red">${st.status === "awaiting_review" ? "!" : st.status === "error" ? "?" : "."}</span></h1>
-      <p class="date">${esc(projDate(st))}</p>
-      <p class="mono">&gt; ${esc(st.source_name)} · ${esc((st.status || "").replace("_", " "))}${st.current_step ? " · " + esc(st.current_step) : ""} _
-        <button id="foldAll" class="btn small fold-all"></button></p>`;
-    $("#foldAll").onclick = toggleAll; updateFoldAll();
-  }
+function buildSteps() {                          // the cards are built once; renderStep only updates them
   const box = $("#pipeline");
-  const tpl = $("#stepTpl");
-  if (box.children.length !== S.steps.length) {
-    box.innerHTML = "";
-    S.steps.forEach((s, i) => {
-      const el = tpl.content.firstElementChild.cloneNode(true);
-      el.dataset.step = s.name;
-      $(".num", el).textContent = String(i + 1).padStart(2, "0");
-      $(".name", el).textContent = s.title.toUpperCase();
-      const sel = $(".model", el);
-      if (!s.kind) sel.remove();
-      $(".toggle", el).onclick = () => { const l = $(".log", el); l.classList.toggle("collapsed"); l.dataset.touched = 1; };
-      el.classList.toggle("folded", !isOpen(s.name));
-      $(".fold", el).onclick = (e) => { e.stopPropagation(); setOpen(s.name, el.classList.contains("folded")); };
-      const th = $(".think", el);
-      if (s.kind !== "llm" && s.kind !== "vision") th.remove();
-      else $("input", th).onchange = async (e) => {
-        await api("/api/settings/think", { step: s.name, think: e.target.checked });
-        (S.settings.think ||= {})[s.name] = e.target.checked;
-        toast(`${s.title}: thinking ${e.target.checked ? "on" : "off"}`);
-      };
-      $(".live-btn", el).onclick = () => openLive(s.name);
-      $(".step-title", el).onclick = () => openLive(s.name);
-      box.append(el);
-    });
-  }
-  S.steps.forEach((s) => {
-    const el = box.querySelector(`[data-step="${s.name}"]`);
-    const d = st?.steps?.[s.name] || {};
-    let status = d.status || "pending";
-    // a step can only be running while its project is running (stale state after a stop/crash)
-    if (status === "running" && st?.status !== "running") status = "error";
-    el.className = `step ${status}${isOpen(s.name) ? "" : " folded"}`;
-    el.dataset.started = d.started || "";
-    el.dataset.ended = d.ended || "";
-    $(".status", el).textContent = statusText(status, d);
-    const act = $(".activity", el);
-    if (status !== "running") act.textContent = status === "error" ? (d.error || "") : "";
-    else if (!act.textContent) act.textContent = d.activity || "";
-    $(".bar > div", el).style.width = `${Math.round((status === "done" ? 1 : d.progress || 0) * 100)}%`;
-    $(".bar", el).classList.toggle("busy", status === "running" && !(d.progress > 0.01));
-    const thk = $(".think input", el);
-    if (thk) thk.checked = (S.settings.think || {})[s.name] ?? THINK_DEFAULT[s.name] ?? true;
-    const sel = $(".model", el);
-    if (sel && document.activeElement !== sel) {
-      sel.innerHTML = modelOptions(s.kind, S.settings.steps?.[s.name]);
-      sel.onchange = async () => {
-        await api("/api/settings/step", { step: s.name, model: sel.value });
-        S.settings.steps[s.name] = sel.value; toast(`${s.title}: ${sel.value}`);
-      };
-    }
-    const rr = $(".rerun", el);
-    rr.disabled = !st || ["running", "queued"].includes(st.status);
-    rr.onclick = async () => { await api(`/api/projects/${st.slug}/rerun`, { step: s.name }); toast(`re-running from ${s.title}`); };
-    const arts = $(".arts", el);
-    arts.innerHTML = (d.artifacts || []).map((a) => /\.(png|jpe?g)$/i.test(a.path)
-      ? `<a href="${fileUrl(st.slug, a.path)}" target="_blank" title="${esc(a.label)}"><img loading="lazy" src="${fileUrl(st.slug, a.path)}&t=${d.ended || ""}" alt="${esc(a.label)}"></a>`
-      : `<a href="${fileUrl(st.slug, a.path)}" target="_blank">${esc(a.label)}</a>`).join("");
-    const log = $(".log", el);
-    const text = detail?.logs?.[s.name] || "";
-    if (log.textContent !== text) { log.textContent = text; log.scrollTop = log.scrollHeight; }
-    if (status === "running" || status === "error") log.classList.remove("collapsed");
-    else if (!log.dataset.touched) log.classList.add("collapsed");
-  });
+  if (box.children.length === S.steps.length) return;
+  box.replaceChildren(...S.steps.map((s, i) => {
+    const el = $("#stepTpl").content.firstElementChild.cloneNode(true);
+    el.dataset.step = s.name;
+    $(".num", el).textContent = String(i + 1).padStart(2, "0");
+    $(".name", el).textContent = s.title.toUpperCase();
+    $(".fold", el).setAttribute("aria-label", `${s.title}: show or hide details`);
+    $(".model", el).setAttribute("aria-label", `${s.title}: model`);
+    if (!s.kind) $(".model", el).remove();
+    if (s.kind !== "llm" && s.kind !== "vision") $(".think", el).remove();
+    return el;
+  }));
 }
+
+function renderStep(s) {
+  const el = card(s.name);
+  if (!el) return;
+  const st = detail?.state, d = st?.steps?.[s.name] || {};
+  let status = d.status || "pending";
+  // a step can only be running while its project is running (stale state after a stop/crash)
+  if (status === "running" && st?.status !== "running") status = "error";
+  const open = isOpen(s.name);
+  el.className = `step ${status}${open ? "" : " folded"}`;
+  $(".fold", el).setAttribute("aria-expanded", String(open));
+  el.dataset.started = d.started || "";
+  $(".status", el).textContent = statusText(status, d);
+  const activity = $(".activity", el);
+  if (status !== "running") activity.textContent = status === "error" ? (d.error || "") : "";
+  else if (!activity.textContent) activity.textContent = d.activity || "";
+  $(".bar > div", el).style.width = `${Math.round((status === "done" ? 1 : num(d.progress)) * 100)}%`;
+  $(".bar", el).classList.toggle("busy", status === "running" && !(d.progress > 0.01));
+  const think = $(".think input", el);
+  if (think) think.checked = thinkOf(s.name);
+  const sel = $(".model", el);
+  if (sel && document.activeElement !== sel) {
+    const current = S.settings.steps?.[s.name], known = MODELS[s.kind] || [];
+    const list = current && !known.includes(current) ? [current, ...known] : known;
+    setHtml(sel, html`${list.map((m) => html`<option value="${m}">${modelName(m)}${!known.includes(m) && " (offline)"}</option>`)}`);
+    sel.value = current ?? "";
+  }
+  $(".rerun", el).disabled = !st || BUSY.includes(st.status);
+  setHtml($(".arts", el), html`${(st ? d.artifacts || [] : []).map((a) => {
+    const url = fileUrl(st.slug, a.path);
+    return /\.(png|jpe?g)$/i.test(a.path)
+      ? html`<a href="${url}" target="_blank" rel="noopener" title="${a.label}"><img loading="lazy" src="${url}&t=${d.ended || ""}" alt="${a.label}"></a>`
+      : html`<a href="${url}" target="_blank" rel="noopener">${a.label}</a>`;
+  })}`);
+  const log = $(".log", el), text = detail?.logs?.[s.name] || "";
+  if (log.textContent !== text) { log.textContent = text; log.scrollTop = log.scrollHeight; }
+  if (status === "running" || status === "error") log.classList.remove("collapsed");
+  else if (!log.dataset.touched) log.classList.add("collapsed");
+}
+
+function appendLog(step, line) {                 // a log line touches its own <pre> and nothing else
+  detail.logs[step] = (detail.logs[step] || "") + line + "\n";
+  const log = card(step)?.querySelector(".log");
+  if (!log) return;
+  if (log.firstChild) log.firstChild.appendData(line + "\n"); else log.textContent = line + "\n";
+  log.scrollTop = log.scrollHeight;
+}
+
+$("#pipeline").addEventListener("click", (e) => {
+  const ctl = e.target.closest("[data-act]"), el = e.target.closest(".step");
+  if (!ctl || !el) return;
+  const step = el.dataset.step, title = S.steps.find((x) => x.name === step)?.title || step;
+  if (ctl.dataset.act === "fold") setOpen(step, el.classList.contains("folded"));
+  if (ctl.dataset.act === "log") { const l = $(".log", el); l.classList.toggle("collapsed"); l.dataset.touched = "1"; }
+  if (ctl.dataset.act === "live") act(ctl, () => openLive(step));
+  if (ctl.dataset.act === "rerun") act(ctl, async () => {
+    await api(`/api/projects/${encodeURIComponent(selected)}/rerun`, { step }); toast(`re-running from ${title}`);
+  });
+});
+$("#pipeline").addEventListener("change", (e) => {
+  const el = e.target.closest(".step"), step = el?.dataset.step;
+  const s = S.steps.find((x) => x.name === step);
+  if (!s) return;
+  if (e.target.matches(".model")) act(e.target, async () => {
+    const model = e.target.value;
+    try { await api("/api/settings/step", { step, model }); } catch (err) { e.target.value = S.settings.steps?.[step] ?? ""; throw err; }
+    (S.settings.steps ||= {})[step] = model; toast(`${s.title}: ${model}`);
+  });
+  if (e.target.matches(".think input")) act(e.target, async () => {
+    const think = e.target.checked;
+    try { await api("/api/settings/think", { step, think }); } catch (err) { e.target.checked = thinkOf(step); throw err; }
+    (S.settings.think ||= {})[step] = think; toast(`${s.title}: thinking ${think ? "on" : "off"}`);
+  });
+});
+$("#projHead").addEventListener("click", (e) => { if (e.target.closest("[data-act=fold-all]")) toggleAll(); });
 
 // ---------------------------------------------------------------- step timers + folding
-const THINK_DEFAULT = { split: false, cut: true, hooks: false, overlay_plan: true, overlay_check: false, post_caption: false };
 function fmtSecs(t) { t = Math.max(0, Math.round(t)); return t < 60 ? `${t}s` : `${Math.floor(t / 60)}m ${String(t % 60).padStart(2, "0")}s`; }
 function statusText(status, d) {
   if (status === "running" && d.started) return `RUNNING ${fmtSecs(Date.now() / 1000 - d.started)}`;
@@ -156,268 +224,328 @@ setInterval(() => {   // tick the clock on running steps every second
   });
 }, 1000);
 const FOLD_KEY = "reelstudio.open";
-function openSet() { try { return new Set(JSON.parse(localStorage.getItem(FOLD_KEY) || "[]")); } catch { return new Set(); } }
-function isOpen(name) { return openSet().has(name); }
-function setOpen(name, open) {
-  const s = openSet(); open ? s.add(name) : s.delete(name);
-  localStorage.setItem(FOLD_KEY, JSON.stringify([...s]));
-  document.querySelector(`[data-step="${name}"]`)?.classList.toggle("folded", !open);
-  updateFoldAll();
+function openSet() {                             // whatever is in storage, only known step names count
+  let v = null;
+  try { v = JSON.parse(localStorage.getItem(FOLD_KEY) || "[]"); } catch { /* corrupt: start folded */ }
+  const known = new Set(S.steps.map((x) => x.name));
+  return new Set(Array.isArray(v) ? v.filter((x) => known.has(x)) : []);
 }
-function updateFoldAll() {
-  const b = $("#foldAll"); if (!b) return;
-  b.textContent = openSet().size ? "COLLAPSE ALL ▲" : "EXPAND ALL ▼";
+function saveOpen(names) {
+  try { localStorage.setItem(FOLD_KEY, JSON.stringify([...names])); } catch { /* storage full or blocked */ }
+  S.steps.forEach((s) => {
+    const el = card(s.name), open = names.has(s.name);
+    el?.classList.toggle("folded", !open);
+    el?.querySelector(".fold").setAttribute("aria-expanded", String(open));
+  });
+  renderHead();
 }
-function toggleAll() {
-  const open = openSet().size === 0;
-  localStorage.setItem(FOLD_KEY, JSON.stringify(open ? S.steps.map((x) => x.name) : []));
-  document.querySelectorAll("#pipeline .step").forEach((el) => el.classList.toggle("folded", !open));
-  updateFoldAll();
-}
-const ioCount = {};   // live "thinking 12.3k chars" counter on the card
+const isOpen = (name) => openSet().has(name);
+function setOpen(name, open) { const s = openSet(); if (open) s.add(name); else s.delete(name); saveOpen(s); }
+function toggleAll() { saveOpen(new Set(openSet().size ? [] : S.steps.map((x) => x.name))); }
 
 // ---------------------------------------------------------------- review
+const artifact = (st, step, file) => (st.steps?.[step]?.artifacts || []).find((x) => String(x.path).endsWith(file))?.path;
+/* undefined = the step has not produced the file yet; null = it is there but unreadable */
+async function loadJson(st, step, file) {
+  const path = artifact(st, step, file);
+  if (!path) return undefined;
+  try { return await api(fileUrl(st.slug, path)); } catch { return null; }
+}
+const KINDS = ["content", "filler", "pause"];
+function readCuts(c) {                           // cuts.json is edited by hand: trust nothing in it
+  if (!c || !Array.isArray(c.removed) || typeof c.source_duration !== "number" || typeof c.kept_duration !== "number") return null;
+  const removed = c.removed.filter((r) => r && typeof r.start === "number" && typeof r.end === "number")
+    .map((r) => ({ ...r, kind: KINDS.includes(r.kind) ? r.kind : "content" }));
+  return removed.length === c.removed.length ? { D: c.source_duration || 1, kept: c.kept_duration, removed } : null;
+}
+const reviewKey = (st) => [st.slug, st.status, st.steps?.render?.ended, st.selected_hook,
+  JSON.stringify(st.children || {}), st.steps?.split?.ended, st.steps?.cut?.ended, st.steps?.hooks?.ended].join(":");
+
 async function renderReview() {
-  const st = detail?.state;
-  const body = $("#reviewBody");
-  if (!st) return;
-  const key = `${st.slug}:${st.status}:${st.steps?.render?.ended}:${st.selected_hook}:${JSON.stringify(st.children || {})}:${st.steps?.split?.ended}`;
+  const st = detail?.state, body = $("#reviewBody");
+  if (!st) { reviewFor = null; body.className = "win-body"; return setHtml(body, html`<p class="hint">&gt; the finished reel shows up here _</p>`); }
+  const key = reviewKey(st);
   if (key === reviewFor) return;
   reviewFor = key;
-  if (st.kind === "source") return renderClips(st, body);
+  const files = st.kind === "source" ? [loadJson(st, "split", "split.json")]
+    : [loadJson(st, "cut", "cuts.json"), loadJson(st, "hooks", "hooks.json")];
+  const [a, b] = await Promise.all(files);
+  if (reviewFor !== key) return;                 // a newer project or state took over while we waited
+  body.className = "win-body review";
+  if (st.kind === "source") return setHtml(body, clipsHtml(st, a));
+  // text typed into the caption box and not saved yet survives the rebuild
+  const box = $("#caption", body), mine = body.firstElementChild?.dataset.for === st.slug;
+  const draft = box && mine && box.value !== captionBase ? box.value : null;
+  const focused = box && document.activeElement === box;
+  setHtml(body, reviewHtml(st, a, b));
+  captionBase = detail.caption ?? "";
+  $("#caption", body).value = draft ?? captionBase;
+  if (focused) $("#caption", body).focus();
+}
+
+function reviewHtml(st, cutsJson, hooksJson) {
   const rendered = st.steps?.render?.status === "done";
-  let cuts = null, hooks = null;
-  try { cuts = await (await fetch(fileUrl(st.slug, artPath(st, "cut", "cuts.json")))).json(); } catch {}
-  try { hooks = (await (await fetch(fileUrl(st.slug, artPath(st, "hooks", "hooks.json")))).json()).options; } catch {}
-
-  const video = rendered ? `<video controls playsinline src="${fileUrl(st.slug, `render/${st.slug}.mp4`)}&t=${st.steps.render.ended}"></video>`
-    : `<p class="hint">&gt; not rendered yet — watch the pipeline _</p>`;
-
-  let cutHtml = "";
-  if (cuts) {
-    const D = cuts.source_duration || 1;
-    const spans = cuts.removed.map((r) => `<span class="${r.kind}" style="left:${(r.start / D) * 100}%;width:${Math.max(((r.end - r.start) / D) * 100, 0.25)}%" title="${esc(`${r.start.toFixed(1)}–${r.end.toFixed(1)}s · ${r.reason}${r.text ? " · “" + r.text + "”" : ""}`)}"></span>`).join("");
-    const content = cuts.removed.filter((r) => r.kind === "content");
-    cutHtml = `<h3>Cuts <span class="red">${D.toFixed(0)}s → ${cuts.kept_duration.toFixed(0)}s</span></h3>
-      <div class="cutbar" style="background:var(--panel)">${spans}</div>
-      <div class="legend"><span><b style="background:var(--red)"></b>content</span><span><b class="filler" style="background:repeating-linear-gradient(45deg,var(--red) 0 3px,#fff 3px 6px)"></b>filler</span><span><b style="background:#BDBDBD"></b>pause</span><span>hover for reasons</span></div>
-      <ul class="cutlist">${content.map((r) => `<li><b>${r.start.toFixed(1)}s</b> ${esc(r.reason)}<br><span class="hint">“${esc(r.text)}”</span></li>`).join("") || "<li class='hint'>no content cuts</li>"}</ul>
-      <p class="hint">&gt; to override: edit <code>steps/04_cut/cuts.json</code> (force_keep / llm_removed, set locked:true) and re-run from CLIP &amp; CUT _</p>`;
-  }
-  const hookHtml = hooks ? `<h3>Hook</h3><div class="hooks">${hooks.map((h) => `
-      <label class="hook ${h.id === st.selected_hook ? "sel" : ""}"><input type="radio" name="hook" value="${h.id}" ${h.id === st.selected_hook ? "checked" : ""}>
-      <div><div class="t">${esc(h.card_text)}</div>
-      <div class="m">${esc(h.angle)}${h.spoken_text ? ` · opens with “${esc(h.spoken_text)}”` : " · natural opening"}</div>
-      <div class="m">${esc(h.why)}</div></div></label>`).join("")}</div>
-      <p class="hint">&gt; picking a different hook re-runs from ASSEMBLE _</p>` : "";
-
-  body.className = "win-body review";
-  body.innerHTML = `${video}
+  const cuts = readCuts(cutsJson);
+  const hooks = Array.isArray(hooksJson?.options) ? hooksJson.options.filter((h) => h && Number.isInteger(h.id)) : null;
+  const secs = (t) => num(t).toFixed(1);
+  return html`<div data-for="${st.slug}">
+    ${rendered ? html`<video controls playsinline src="${fileUrl(st.slug, `render/${st.slug}.mp4`)}&t=${st.steps.render.ended}"></video>`
+      : html`<p class="hint">&gt; not rendered yet — watch the pipeline _</p>`}
     <div class="row">
-      <button class="btn red" id="approve" ${rendered ? "" : "disabled"}>APPROVE ✓</button>
-      <button class="btn ghost" id="reject">REJECT</button>
-      <button class="btn" id="openKd">OPEN IN KDENLIVE</button>
-      <button class="btn" id="openFolder">OPEN FOLDER</button>
+      <button class="btn red" id="approve" data-act="approve" ${raw(rendered && !BUSY.includes(st.status) ? "" : "disabled")}>APPROVE ✓</button>
+      <button class="btn ghost" id="reject" data-act="reject">REJECT</button>
+      <button class="btn" id="openKd" data-act="open" data-what="kdenlive">OPEN IN KDENLIVE</button>
+      <button class="btn" id="openFolder" data-act="open" data-what="project_folder">OPEN FOLDER</button>
     </div>
-    ${hookHtml}
-    <h3>Caption</h3>
-    <textarea id="caption" spellcheck="true">${esc(detail.caption)}</textarea>
-    <div class="row"><button class="btn small" id="saveCap">SAVE</button><button class="btn small" id="copyCap">COPY CAPTION</button></div>
-    ${cutHtml}`;
-
-  body.querySelectorAll("input[name=hook]").forEach((r) => r.onchange = async () => {
-    await api(`/api/projects/${st.slug}/hook`, { hook_id: +r.value }); toast("hook changed — re-assembling");
-  });
-  $("#approve").onclick = async () => {
-    await api(`/api/projects/${st.slug}/caption`, { text: $("#caption").value });
-    const r = await api(`/api/projects/${st.slug}/approve`, {});
-    toast("approved → Finished/"); api(`/api/projects/${st.slug}/open`, { what: "finished_folder" });
-  };
-  $("#reject").onclick = async () => {
-    const note = prompt("What's wrong? (saved to the project notes)") ?? "";
-    await api(`/api/projects/${st.slug}/reject`, { note }); toast("rejected");
-  };
-  $("#openKd").onclick = () => api(`/api/projects/${st.slug}/open`, { what: "kdenlive" });
-  $("#openFolder").onclick = () => api(`/api/projects/${st.slug}/open`, { what: "project_folder" });
-  $("#saveCap").onclick = async () => { await api(`/api/projects/${st.slug}/caption`, { text: $("#caption").value }); toast("caption saved"); };
-  $("#copyCap").onclick = async () => { await navigator.clipboard.writeText($("#caption").value); toast("caption copied"); };
+    ${hooks && html`<h2>Hook</h2><div class="hooks">${hooks.map((h) => html`
+      <label class="hook ${h.id === st.selected_hook && "sel"}"><input type="radio" name="hook" value="${h.id}" ${raw(h.id === st.selected_hook ? "checked" : "")}>
+      <div><div class="t">${h.card_text}</div>
+      <div class="m">${h.angle}${h.spoken_text ? ` · opens with “${h.spoken_text}”` : " · natural opening"}</div>
+      <div class="m">${h.why}</div></div></label>`)}</div>
+      <p class="hint">&gt; picking a different hook re-runs from ASSEMBLE _</p>`}
+    <h2><label for="caption">Caption</label></h2>
+    <textarea id="caption" spellcheck="true"></textarea>
+    <div class="row"><button class="btn small" id="saveCap" data-act="save-caption">SAVE</button><button class="btn small" id="copyCap" data-act="copy-caption">COPY CAPTION</button></div>
+    ${cuts ? html`<h2>Cuts <span class="red">${cuts.D.toFixed(0)}s → ${cuts.kept.toFixed(0)}s</span></h2>
+      <div class="cutbar">${cuts.removed.map((r) => html`<span class="${r.kind}" style="left:${(r.start / cuts.D) * 100}%;width:${Math.max(((r.end - r.start) / cuts.D) * 100, 0.25)}%" title="${secs(r.start)}–${secs(r.end)}s · ${r.reason}${r.text && ` · “${r.text}”`}"></span>`)}</div>
+      <div class="legend"><span><b class="content"></b>content</span><span><b class="filler"></b>filler</span><span><b class="pause"></b>pause</span><span>hover for reasons</span></div>
+      <ul class="cutlist">${cuts.removed.filter((r) => r.kind === "content").map((r) => html`<li><b>${secs(r.start)}s</b> ${r.reason}<br><span class="hint">“${r.text}”</span></li>`)}</ul>
+      <p class="hint">&gt; to override: edit <code>steps/05_cut/cuts.json</code> (force_keep / llm_removed, set locked:true) and re-run from CLIP &amp; CUT _</p>`
+      : cutsJson !== undefined && html`<p class="hint">&gt; <code>steps/05_cut/cuts.json</code> could not be read — fix the file or re-run from CLIP &amp; CUT _</p>`}
+  </div>`;
 }
-// ---------------------------------------------------------------- long video: clip list
-const mmss = (t) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
-async function renderClips(st, body) {
-  let data = null;
-  try { data = await (await fetch(fileUrl(st.slug, artPath(st, "split", "split.json")))).json(); } catch {}
-  body.className = "win-body review";
-  if (!data || !data.clips) { body.innerHTML = `<p class="hint">&gt; finding clips… _</p>`; return; }
-  const norm = artPath(st, "ingest", "normalized.mp4");
-  const byslug = Object.fromEntries(S.projects.map((p) => [p.slug, p]));
-  const rows = data.clips.map((c) => {
-    const kid = c.slug && byslug[c.slug];
-    const where = c.pieces.map(([s, e]) => `<a href="${fileUrl(st.slug, norm)}#t=${s.toFixed(1)},${e.toFixed(1)}" target="_blank" title="preview this part">${mmss(s)}–${mmss(e)}</a>`).join(" + ");
-    return `<li class="clip ${c.slug ? "made" : ""}">
-      <label><input type="checkbox" value="${c.index}" ${c.slug ? "checked disabled" : ""}>
-        <span class="score">${Math.round(c.score)}</span></label>
-      <div><div class="t">${esc(c.title)}</div>
-        <div class="m">${Math.round(c.raw)}s raw · ${where}</div>
-        <div class="m">${esc(c.reason)}</div>
-        ${c.slug ? `<div class="m"><a href="#" data-goto="${esc(c.slug)}">→ ${esc(kid ? projTitle(kid) : c.slug)}</a> <em class="chip ${esc(kid?.status || "")}">${esc((kid?.status || "missing").replace("_", " ").toUpperCase())}</em></div>` : ""}
+
+// long video: the list of clips found in it
+const mmss = (t) => `${Math.floor(num(t) / 60)}:${String(Math.floor(num(t) % 60)).padStart(2, "0")}`;
+function clipsHtml(st, data) {
+  if (!data || !Array.isArray(data.clips)) return html`<div data-for="${st.slug}"><p class="hint">&gt; finding clips… _</p></div>`;
+  const norm = fileUrl(st.slug, artifact(st, "ingest", "normalized.mp4") || "missing/normalized.mp4");
+  const bySlug = Object.fromEntries(S.projects.map((p) => [p.slug, p]));
+  const rows = data.clips.filter((c) => c && Array.isArray(c.pieces)).map((c) => {
+    const kid = c.slug && bySlug[c.slug];
+    return html`<li class="clip ${c.slug && "made"}">
+      <label><input type="checkbox" value="${num(c.index)}" aria-label="make clip: ${c.title}" ${raw(c.slug ? "checked disabled" : "")}>
+        <span class="score">${Math.round(num(c.score))}</span></label>
+      <div><div class="t">${c.title}</div>
+        <div class="m">${Math.round(num(c.raw))}s raw · ${c.pieces.map(([s, e], i) => html`${i > 0 && " + "}<a href="${norm}#t=${num(s).toFixed(1)},${num(e).toFixed(1)}" target="_blank" rel="noopener" title="preview this part">${mmss(s)}–${mmss(e)}</a>`)}</div>
+        <div class="m">${c.reason}</div>
+        ${c.slug && html`<div class="m"><button class="link" data-act="goto" data-slug="${c.slug}">→ ${kid ? projTitle(kid) : c.slug}</button> <em class="chip ${kid?.status}">${label(kid?.status || "missing").toUpperCase()}</em></div>`}
       </div></li>`;
-  }).join("");
-  body.innerHTML = `<h3>Clips <span class="red">${data.clips.length} topics in ${mmss(data.duration)}</span></h3>
-    <p class="hint">&gt; the best ${data.auto.length} were made automatically. Tick more and press MAKE _</p>
-    <ul class="cliplist">${rows || "<li class='hint'>no topic long enough for a reel</li>"}</ul>
-    <div class="row"><button class="btn red" id="makeClips">MAKE SELECTED</button>
-      <button class="btn" id="openFolder">OPEN FOLDER</button></div>
-    <p class="hint">&gt; to change the list: edit <code>split.json</code> or re-run FIND CLIPS (clips already made are kept) _</p>`;
-  $("#makeClips").onclick = async () => {
-    const idx = [...body.querySelectorAll(".cliplist input:checked:not(:disabled)")].map((x) => +x.value);
-    if (!idx.length) return toast("tick at least one clip");
-    await api(`/api/projects/${st.slug}/clips`, { indices: idx }); toast(`making ${idx.length} clip(s)`);
-  };
-  $("#openFolder").onclick = () => api(`/api/projects/${st.slug}/open`, { what: "project_folder" });
-  body.querySelectorAll("[data-goto]").forEach((a) => a.onclick = (e) => {
-    e.preventDefault(); selected = a.dataset.goto; reviewFor = null; renderProjects(); loadDetail();
   });
+  return html`<div data-for="${st.slug}"><h2>Clips <span class="red">${data.clips.length} topics in ${mmss(data.duration)}</span></h2>
+    <p class="hint">&gt; the best ${num(data.auto?.length)} were made automatically. Tick more and press MAKE _</p>
+    <ul class="cliplist">${rows.length ? rows : html`<li class="hint">no topic long enough for a reel</li>`}</ul>
+    <div class="row"><button class="btn red" data-act="make-clips">MAKE SELECTED</button>
+      <button class="btn" id="openFolder" data-act="open" data-what="project_folder">OPEN FOLDER</button></div>
+    <p class="hint">&gt; to change the list: edit <code>split.json</code> or re-run FIND CLIPS (clips already made are kept) _</p></div>`;
 }
 
-function artPath(st, step, file) {
-  const a = (st.steps?.[step]?.artifacts || []).find((x) => x.path.endsWith(file));
-  return a ? a.path : `missing/${file}`;
-}
-
-// ---------------------------------------------------------------- events
-document.addEventListener("click", async (e) => {
-  const run = e.target.closest("[data-run]");
-  if (run) { const r = await api("/api/run", { files: [run.dataset.run] }); selected = r.started[0] || selected; toast("queued"); loadState(); return; }
-  const li = e.target.closest("#projects li[data-slug]");
-  if (li) { selected = li.dataset.slug; reviewFor = null; renderProjects(); loadDetail(); }
-  const tog = e.target.closest(".toggle");
-  if (tog) tog.closest(".step").querySelector(".log").dataset.touched = "1";
+const REVIEW_ACTIONS = {
+  async approve(slug, body) {
+    await REVIEW_ACTIONS["save-caption"](slug, body, true);
+    await api(`/api/projects/${slug}/approve`, {});
+    toast("approved → Finished/");
+    await openIn(`/api/projects/${slug}/open`, { what: "finished_folder" });
+  },
+  async reject(slug) {
+    const note = prompt("What's wrong? (saved to the project notes)");
+    if (note === null) return;                   // Cancel means cancel
+    await api(`/api/projects/${slug}/reject`, { note }); toast("rejected");
+  },
+  open: (slug, _body, ctl) => openIn(`/api/projects/${slug}/open`, { what: ctl.dataset.what }),
+  async "save-caption"(slug, body, quiet) {
+    const text = $("#caption", body).value;
+    await api(`/api/projects/${slug}/caption`, { text });
+    captionBase = text; if (detail?.state.slug === decodeURIComponent(slug)) detail.caption = text;
+    if (quiet !== true) toast("caption saved");
+  },
+  async "copy-caption"(_slug, body) {
+    const box = $("#caption", body);
+    if (navigator.clipboard) await navigator.clipboard.writeText(box.value);
+    else { box.select(); document.execCommand("copy"); }      // plain http on a LAN address has no clipboard API
+    toast("caption copied");
+  },
+  async "make-clips"(slug, body) {
+    const indices = [...body.querySelectorAll(".cliplist input:checked:not(:disabled)")].map((x) => +x.value);
+    if (!indices.length) return toast("tick at least one clip");
+    await api(`/api/projects/${slug}/clips`, { indices }); toast(`making ${indices.length} clip(s)`);
+  },
+  goto: (_slug, _body, ctl) => select(ctl.dataset.slug),
+};
+$("#reviewBody").addEventListener("click", (e) => {
+  const ctl = e.target.closest("[data-act]"), body = e.currentTarget;
+  const slug = body.firstElementChild?.dataset.for;      // the project this panel was drawn for
+  if (ctl && slug) act(ctl, () => REVIEW_ACTIONS[ctl.dataset.act](encodeURIComponent(slug), body, ctl));
 });
-$("#runAll").onclick = async () => {
+$("#reviewBody").addEventListener("change", (e) => {
+  const slug = e.currentTarget.firstElementChild?.dataset.for;
+  if (!e.target.matches("input[name=hook]") || !slug) return;
+  act(e.target, async () => {
+    try { await api(`/api/projects/${encodeURIComponent(slug)}/hook`, { hook_id: +e.target.value }); }
+    catch (err) { reviewFor = null; await renderReview(); throw err; }      // back to the saved choice
+    toast("hook changed — re-assembling");
+  });
+});
+
+// ---------------------------------------------------------------- left column actions
+$("#inbox").addEventListener("click", (e) => {
+  const ctl = e.target.closest("[data-run]");
+  if (ctl) act(ctl, async () => {
+    const r = await api("/api/run", { files: [ctl.dataset.run] });
+    if (!r.started.length) toast("already queued"); else { selected = r.started[0]; toast("queued"); }
+    await loadState();
+  });
+});
+$("#projects").addEventListener("click", (e) => {
+  const ctl = e.target.closest("[data-slug]");
+  if (ctl) act(ctl, () => select(ctl.dataset.slug));
+});
+$("#runAll").addEventListener("click", (e) => act(e.currentTarget, async () => {
   const r = await api("/api/run", {});
   if (!r.started.length) return toast("inbox is empty");
-  selected = r.started[0]; toast(`queued ${r.started.length} video(s)`); loadState();
-};
-$("#openInbox").onclick = () => api("/api/open_inbox", {});
+  selected = r.started[0]; toast(`queued ${r.started.length} video(s)`); await loadState();
+}));
+$("#openInbox").addEventListener("click", (e) => act(e.currentTarget, () => openIn("/api/open_inbox", {})));
 
-let detailTimer = null;
-function connect() {
-  const ws = new WebSocket(`ws://${location.host}/ws`);
+// ---------------------------------------------------------------- live events from the server
+let refreshTimer = null;
+const refreshSoon = () => { clearTimeout(refreshTimer); refreshTimer = setTimeout(() => loadState().catch(() => {}), 400); };
+const mine = (ev) => ev.slug && ev.slug === selected && detail;
+const EVENTS = {
+  gpu: drawGpu,
+  io: onIo,
+  toast: (ev) => toast(ev.text),
+  renamed(ev) {
+    if (selected === ev.old) { selected = ev.new; detail = null; }
+    if (liveSlug === ev.old) liveSlug = ev.new;
+    toast(`renamed: ${ev.title}`); reviewFor = null; refreshSoon();
+  },
+  split_done(ev) { toast(`${ev.children?.length ?? 0} clip(s) queued`); reviewFor = null; refreshSoon(); },
+  log(ev) { if (mine(ev)) appendLog(ev.step, ev.line); },
+  step(ev) {
+    if (!mine(ev)) return;
+    (detail.state.steps ||= {})[ev.step] = ev.data || {};
+    const s = S.steps.find((x) => x.name === ev.step);
+    if (s) renderStep(s);
+  },
+  project(ev) {
+    if (mine(ev) && ev.state) { detail.state = ev.state; renderHead(); S.steps.forEach(renderStep); renderReview(); }
+    refreshSoon();
+  },
+  review_ready(ev) { toast(`ready for review: ${ev.slug}`); refreshSoon(); },
+};
+function connect(again = false) {
+  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+  ws.onopen = () => { if (again) refreshSoon(); };            // catch up on what we missed while away
   ws.onmessage = (m) => {
-    const ev = JSON.parse(m.data);
-    if (ev.type === "gpu") return drawGpu(ev);
-    if (ev.type === "renamed") {
-      if (selected === ev.old) selected = ev.new;
-      if (liveSlug === ev.old) liveSlug = ev.new;
-      toast(`renamed: ${ev.title}`);
-      reviewFor = null; loadState(); return;
-    }
-    if (ev.type === "io") return onIo(ev);
-    if (ev.type === "toast") return toast(ev.text);
-    if (ev.type === "split_done") { toast(`${ev.children.length} clip(s) queued`); reviewFor = null; loadState(); return; }
-    if (ev.slug && ev.slug === selected && detail) {
-      if (ev.type === "log") {
-        detail.logs[ev.step] = (detail.logs[ev.step] || "") + ev.line + "\n";
-        renderPipeline();
-        return;
-      }
-      if (ev.type === "step") { detail.state.steps[ev.step] = ev.data; renderPipeline(); }
-      if (ev.type === "project") { detail.state = ev.state; renderPipeline(); }
-    }
-    if (ev.type === "project" || ev.type === "review_ready") {
-      clearTimeout(detailTimer);
-      detailTimer = setTimeout(loadState, 400);
-      if (ev.type === "review_ready") toast(`ready for review: ${ev.slug}`);
-    }
+    let ev = null;
+    try { ev = JSON.parse(m.data); } catch { return; }
+    EVENTS[ev?.type]?.(ev);
   };
-  ws.onclose = () => setTimeout(connect, 1500);
+  ws.onclose = () => setTimeout(() => connect(true), 1500);
 }
 
 function drawGpu(g) {
-  if (!g.total) return;
-  const pct = g.used / g.total;
-  let el = $("#gpu .meter");
-  if (!el) {
-    $("#gpu").innerHTML = `VRAM <span class="meter"><div></div></span> <span class="num"></span> <span class="util"></span>`;
-    el = $("#gpu .meter");
-  }
-  el.classList.toggle("hot", pct > 0.85);
-  $("div", el).style.width = `${pct * 100}%`;
-  $("#gpu .num").textContent = `${(g.used / 1024).toFixed(1)}/${(g.total / 1024).toFixed(0)}GB`;
-  $("#gpu .util").textContent = `· ${g.util}%`;
+  if (!(g?.total > 0)) return;
+  const pct = num(g.used) / g.total;
+  setHtml($("#gpu"), html`VRAM <span class="meter"><div></div></span> <span class="num"></span> <span class="util"></span>`);
+  $("#gpu .meter").classList.toggle("hot", pct > 0.85);
+  $("#gpu .meter div").style.width = `${Math.min(pct, 1) * 100}%`;
+  $("#gpu .num").textContent = `${(num(g.used) / 1024).toFixed(1)}/${(g.total / 1024).toFixed(0)}GB`;
+  $("#gpu .util").textContent = typeof g.util === "number" ? `· ${g.util}%` : "";
 }
-async function gpu() { try { drawGpu(await api("/api/gpu")); } catch {} }
 function clock() {
   $("#clock").textContent = new Date().toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
 }
 
-loadState().then(loadModels);
-connect();
-gpu(); setInterval(gpu, 15000);   // live updates arrive over the websocket every second
-clock(); setInterval(clock, 15000);
-setInterval(() => api("/api/state").then((s) => { S = s; renderInbox(); renderProjects(); }).catch(() => {}), 5000);
-
-// ---------------------------------------------------------------- live view
+// ---------------------------------------------------------------- live view (a native <dialog>:
+// the browser moves focus in, keeps it in, closes on Escape and gives focus back to the opener)
 let liveSlug = null, liveStep = null, liveCalls = [];
+const ioCount = {};   // live "thinking 12.3k chars" counter on the card
+const live = $("#live");
 async function openLive(step) {
   if (!selected) return;
-  liveSlug = selected; liveStep = step;
-  const meta = S.steps.find((x) => x.name === step);
-  $("#liveTitle").textContent = `LIVE · ${(meta?.title || step).toUpperCase()}`;
-  $("#live").classList.remove("hidden");
-  const r = await api(`/api/projects/${liveSlug}/io/${step}`);
-  liveCalls = r.calls.map((c) => ({ ...c, done: true }));
+  liveSlug = selected; liveStep = step; liveCalls = [];
+  $("#liveTitle").textContent = `LIVE · ${(S.steps.find((x) => x.name === step)?.title || step).toUpperCase()}`;
+  $("#liveActivity").textContent = "…"; drawCalls();
+  if (!live.open) live.showModal();
+  const r = await api(`/api/projects/${encodeURIComponent(liveSlug)}/io/${encodeURIComponent(step)}`);
+  if (liveStep !== step) return;
+  liveCalls = (r.calls || []).map((c) => ({ ...c, done: true }));
   const st = detail?.state?.steps?.[step] || {};
   $("#liveActivity").textContent = r.activity || (st.status === "running" ? "working" : st.status || "idle");
   drawCalls();
 }
-function closeLive() { $("#live").classList.add("hidden"); liveStep = null; }
-$("#liveClose").onclick = closeLive;
-$("#live").onclick = (e) => { if (e.target.id === "live") closeLive(); };
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeLive(); });
+live.addEventListener("close", () => { liveStep = null; });
+live.addEventListener("click", (e) => { if (e.target === live) live.close(); });       // the backdrop
+$("#liveClose").addEventListener("click", () => live.close());
 
 function callHtml(c, i) {
-  const secs = c.seconds != null ? `${c.seconds.toFixed(1)}s` : "";
-  const img = c.image && liveSlug ? `<img src="${fileUrl(liveSlug, c.image.split(`/${liveSlug}/`).pop())}" alt="image sent to the model">` : "";
-  return `<article class="call" data-i="${i}">
-    <div class="call-head"><span>#${i + 1}</span><span>${esc(c.model || "")}</span>${c.think === false ? "<span>no-think</span>" : ""}
-      <span style="margin-left:auto" class="${c.done ? "" : "spin"}">${c.error ? "ERROR " + esc(c.error) : c.done ? secs : "streaming…"}</span></div>
-    ${img}
-    <details><summary>prompt (${(c.prompt || "").length.toLocaleString()} chars)</summary><pre>${esc(c.prompt || "")}</pre></details>
-    <pre class="think">${esc(c.think_text || "")}</pre>
-    <pre class="output">${esc(c.output || "")}</pre></article>`;
+  const image = c.image && liveSlug ? String(c.image).split(`/${liveSlug}/`).pop() : null;
+  return html`<article class="call" data-i="${i}">
+    <div class="call-head"><span>#${i + 1}</span><span>${c.model}</span>${c.think === false && html`<span>no-think</span>`}
+      <span class="when ${!c.done && "spin"}">${c.error ? `ERROR ${c.error}` : c.done ? (typeof c.seconds === "number" ? `${c.seconds.toFixed(1)}s` : "") : "streaming…"}</span></div>
+    ${image && html`<img src="${fileUrl(liveSlug, image)}" alt="image sent to the model">`}
+    <details><summary>prompt (${String(c.prompt || "").length.toLocaleString()} chars)</summary><pre>${c.prompt}</pre></details>
+    <pre class="think">${c.think_text}</pre>
+    <pre class="output">${c.output}</pre></article>`;
 }
 function drawCalls() {
   const box = $("#liveCalls");
-  box.innerHTML = liveCalls.length ? liveCalls.map(callHtml).join("") : `<p class="hint">&gt; no model calls in this step (yet) _</p>`;
-  const last = box.lastElementChild;
-  if (last) last.scrollIntoView({ block: "end" });
+  setHtml(box, liveCalls.length ? html`${liveCalls.map(callHtml)}` : html`<p class="hint">&gt; no model calls in this step (yet) _</p>`);
+  box.lastElementChild?.scrollIntoView({ block: "end" });
 }
 function onIo(ev) {
   // keep the step card's activity line fresh even when the live view is closed
-  const card = ev.slug === selected ? document.querySelector(`[data-step="${ev.step}"] .activity`) : null;
-  if (card) {
+  const line = ev.slug === selected ? card(ev.step)?.querySelector(".activity") : null;
+  const text = String(ev.text ?? "");
+  if (line) {
     const k = `${ev.slug}:${ev.step}`;
-    if (ev.kind === "status") card.textContent = ev.text;
-    if (ev.kind === "call_start") { ioCount[k] = { think: 0, output: 0, model: (ev.call.model || "").split(/[:/]/).pop() }; }
+    if (ev.kind === "status") line.textContent = text;
+    if (ev.kind === "call_start") ioCount[k] = { think: 0, output: 0, model: String(ev.call?.model || "").split(/[:/]/).pop() };
     if ((ev.kind === "think" || ev.kind === "output") && ioCount[k]) {
-      const c = ioCount[k]; c[ev.kind] += ev.text.length;
-      const kc = (n) => n >= 1000 ? `${(n / 1000).toFixed(1)}k` : n;
-      card.textContent = c.output ? `${c.model} writing answer · ${kc(c.output)} chars` + (c.think ? ` (after ${kc(c.think)} chars of thinking)` : "")
-                                  : `${c.model} thinking · ${kc(c.think)} chars`;
+      const c = ioCount[k]; c[ev.kind] += text.length;
+      const kc = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : n);
+      line.textContent = c.output ? `${c.model} writing answer · ${kc(c.output)} chars` + (c.think ? ` (after ${kc(c.think)} chars of thinking)` : "")
+        : `${c.model} thinking · ${kc(c.think)} chars`;
     }
   }
   if (ev.slug !== liveSlug || ev.step !== liveStep) return;
-  if (ev.kind === "status") { $("#liveActivity").textContent = ev.text; return; }
+  if (ev.kind === "status") { $("#liveActivity").textContent = text; return; }
   if (ev.kind === "call_start") { liveCalls.push({ ...ev.call, think_text: "", output: "", done: false }); liveCalls = liveCalls.slice(-60); drawCalls(); return; }
   const c = liveCalls[liveCalls.length - 1];
   if (!c) return;
   if (ev.kind === "think" || ev.kind === "output") {
     const key = ev.kind === "think" ? "think_text" : "output";
-    c[key] += ev.text;
-    const el = document.querySelector(`#liveCalls .call[data-i="${liveCalls.length - 1}"] .${ev.kind === "think" ? "think" : "output"}`);
+    c[key] += text;
+    const el = document.querySelector(`#liveCalls .call[data-i="${liveCalls.length - 1}"] .${ev.kind}`);
     if (el) { el.textContent = c[key]; el.scrollTop = el.scrollHeight; }
   }
   if (ev.kind === "call_end") { Object.assign(c, ev.info, { done: true }); drawCalls(); }
 }
+
+// ---------------------------------------------------------------- setup problems banner
+// What is missing on this machine (GET /api/doctor) - shown once at start, with the fix.
+function showProblems(fails) {
+  document.getElementById("doctor")?.remove();
+  if (!fails.length) return;
+  const el = document.createElement("div");
+  el.id = "doctor"; el.className = "doctor"; el.setAttribute("role", "alert");
+  setHtml(el, html`<b>SETUP: ${fails.length} PROBLEM${fails.length > 1 && "S"}</b>
+    <button class="close" aria-label="hide setup problems">✕</button>
+    <ul>${fails.map((c) => html`<li><b>${c.name}</b> — ${c.detail}${c.fix && html`<br><span class="fix">fix: ${c.fix}</span>`}</li>`)}</ul>
+    <p class="hint">&gt; full check in a terminal: ./launch.sh --doctor _</p>`);
+  $(".close", el).addEventListener("click", () => el.remove());
+  document.body.prepend(el);
+}
+
+// ---------------------------------------------------------------- start
+window.addEventListener("unhandledrejection", (e) => { e.preventDefault(); toast(e.reason?.message || String(e.reason), true); });
+loadState()
+  .then(async () => { MODELS = await api("/api/models"); S.steps.forEach(renderStep); })
+  .catch((e) => showProblems([{ name: "ReelStudio", detail: e.message, fix: "" }]));
+api("/api/doctor").then((d) => showProblems(d.checks.filter((c) => c.level === "fail"))).catch(() => {});
+connect();
+api("/api/gpu").then(drawGpu).catch(() => {});   // after this, live updates arrive over the websocket
+clock(); setInterval(clock, 15000);
+setInterval(() => api("/api/state").then((s) => { S = s; renderLists(); }).catch(() => {}), 5000);

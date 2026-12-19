@@ -1,0 +1,51 @@
+# Runs the REAL installer on a clean machine (CPU builds, no model weights), then starts and
+# stops ReelStudio. This is the test that notices when a new release of WhisperX, PyTorch or
+# another dependency breaks a fresh install - the usual reason "it works on my machine only".
+name: fresh install
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"          # every Monday
+  push:
+    paths: ["setup.sh", "launch.sh", "stop.sh", "requirements*.txt", "constraints.txt", ".github/workflows/install.yml"]
+
+jobs:
+  install:
+    name: setup.sh on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages (Ubuntu, as in the README)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg melt frei0r-plugins fontconfig curl git
+      - name: System packages (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install ffmpeg
+          brew install --cask kdenlive
+          ls /Applications | grep -i kdenlive
+      - name: ./setup.sh
+        run: WITH_COMFYUI=0 SKIP_MODELS=1 ./setup.sh
+      - name: The heavy packages import
+        run: .venv/bin/python -c "import torch, whisperx, cv2, fastapi, playwright; print('torch', torch.__version__)"
+      - name: ./launch.sh, ping, ./stop.sh
+        run: |
+          ./launch.sh --no-browser
+          curl -sf http://127.0.0.1:8765/api/ping
+          curl -sf http://127.0.0.1:8765/api/doctor
+          ./stop.sh
+      - name: Tests inside the real install
+        run: |
+          uv pip install --python .venv/bin/python -r requirements-dev.txt
+          .venv/bin/python -m pytest -ra -m "not browser"
+      - name: Installed versions (compare with a machine that works)
+        if: always()
+        run: cat .reelstudio/installed-versions.txt || true

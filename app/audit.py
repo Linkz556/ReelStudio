@@ -124,7 +124,7 @@ def write(kind: str, **fields: Any) -> None:
             return
         rec = {"t": round(time.time(), 3), "kind": kind, "run": rid, **_jsonable(fields)}
         try:
-            with (d / "audit.jsonl").open("a") as f:
+            with (d / "audit.jsonl").open("a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except OSError:
             pass

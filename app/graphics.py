@@ -226,7 +226,7 @@ def _clip(line: str, f, max_w: int) -> str:
     return line + "…" if f.getlength(line + "…") <= max_w else ""
 
 
-def _text_block(d, xy, text, font_fn, max_w, max_lines, start, fill, center=False, slant=False,
+def _text_block(d, xy, text, font_fn, max_w, max_lines, start, fill, center=False,
                 max_h=None, vcenter=False):
     """Draw wrapped text inside (x, y, max_w, max_h); returns the y below the text."""
     f, lines = _fit(text, font_fn, max_w, max_lines, start, max_h=max_h)

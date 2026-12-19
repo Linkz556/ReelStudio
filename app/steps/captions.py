@@ -82,7 +82,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         ctx.log(f"{n_words - len(events)} caption frame(s) skipped because word timings overlapped")
 
     out = ctx.dir / "captions.ass"
-    out.write_text(header + "\n".join(lines) + "\n")
+    out.write_text(header + "\n".join(lines) + "\n", encoding="utf-8")
     # same pages / sizes / events for the animated captions (Motion Graphics step)
     write_json(ctx.dir / "captions.json", {
         "y": y,

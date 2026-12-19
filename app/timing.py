@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from typing import Callable, Sequence
 
-Interval = list  # [start, end]
 
 
 # --------------------------------------------------------------------------- intervals

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 
-from .core import STATE_DIR, read_json, write_json
+from .core import STATE_DIR, file_lock, read_json, write_json
 
 PATH = STATE_DIR / "history.json"
 
@@ -15,11 +15,12 @@ def recent(exclude_slug: str, n: int) -> list[dict]:
 
 
 def record(slug: str, entry: dict) -> None:
-    data = read_json(PATH, {}) or {}
-    vids = [v for v in data.get("videos", []) if v["slug"] != slug]
-    vids.append({"slug": slug, "ts": time.time(), **entry})
-    data["videos"] = vids[-50:]
-    write_json(PATH, data)
+    with file_lock(PATH):
+        data = read_json(PATH, {}) or {}
+        vids = [v for v in data.get("videos", []) if v["slug"] != slug]
+        vids.append({"slug": slug, "ts": time.time(), **entry})
+        data["videos"] = vids[-50:]
+        write_json(PATH, data)
 
 
 def hamming(a: str, b: str) -> int:

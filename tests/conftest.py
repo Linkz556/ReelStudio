@@ -1,0 +1,110 @@
+"""Shared fixtures: an isolated workspace so tests never touch the real Inbox/Projects/Finished
+or config/settings.json, and a FastAPI client that runs the real server against it."""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+
+# Before any `app` import: keep even un-fixtured code away from the real Inbox/Projects/settings.
+if "REELSTUDIO_HOME" not in os.environ:
+    import tempfile
+    os.environ["REELSTUDIO_HOME"] = tempfile.mkdtemp(prefix="reelstudio-tests-")
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    """Point every module's workspace paths at tmp_path (the code binds them at import time)."""
+    from app import clips, comfy, core, history, server
+
+    ws = SimpleNamespace(root=tmp_path, inbox=tmp_path / "Inbox", projects=tmp_path / "Projects",
+                         finished=tmp_path / "Finished", state=tmp_path / ".reelstudio",
+                         config=tmp_path / "defaults" / "settings.json",
+                         local=tmp_path / "config" / "settings.local.json")
+    for d in (ws.inbox, ws.projects, ws.finished, ws.state, ws.config.parent, ws.local.parent):
+        d.mkdir(parents=True)
+    shutil.copy2(REPO / "config" / "settings.json", ws.config)     # a copy tests may break
+
+    for mod, names in ((core, {"DATA": ws.root, "INBOX": ws.inbox, "PROJECTS": ws.projects,
+                               "FINISHED": ws.finished, "CONFIG": ws.config,
+                               "LOCAL_CONFIG": ws.local, "STATE_DIR": ws.state}),
+                       (server, {"INBOX": ws.inbox, "FINISHED": ws.finished}),
+                       (clips, {"PROJECTS": ws.projects}),
+                       (history, {"STATE_DIR": ws.state, "PATH": ws.state / "history.json"}),
+                       (comfy, {"STATE_DIR": ws.state})):
+        for name, value in names.items():
+            assert hasattr(mod, name), f"{mod.__name__}.{name} is gone - update this fixture"
+            monkeypatch.setattr(mod, name, value)
+    ws.settings = core.load_settings
+    return ws
+
+
+@pytest.fixture
+def no_jobs(monkeypatch):
+    """Replace the background job queue with a recorder, so API tests never run the pipeline."""
+    from app import pipeline, server
+
+    class Recorder:
+        current = None
+
+        def __init__(self):
+            self.submitted: list[tuple[str, str]] = []
+            self.busy_slugs: set[str] = set()
+
+        def submit(self, slug, start="ingest"):
+            from app.core import Project
+            Project(slug).update(status="queued")
+            self.submitted.append((slug, start))
+            return True
+
+        def pending(self):
+            return [s for s, _ in self.submitted]
+
+        def busy(self, slug):
+            return slug in self.busy_slugs
+
+    rec = Recorder()
+    monkeypatch.setattr(pipeline, "JOBS", rec)
+    monkeypatch.setattr(pipeline, "jobs", lambda: rec)
+    monkeypatch.setattr(server, "jobs", lambda: rec)
+    return rec
+
+
+@pytest.fixture
+def client(workspace, no_jobs, monkeypatch):
+    """The real FastAPI app on the isolated workspace, with no LLM server and no desktop."""
+    from fastapi.testclient import TestClient
+
+    from app import llm, server
+
+    monkeypatch.setattr(llm, "ensure_server", lambda *a, **k: None)
+    opened: list[list[str]] = []
+    monkeypatch.setattr(server.subprocess, "Popen",
+                        lambda cmd, **k: opened.append(list(cmd)) or SimpleNamespace(pid=0))
+    with TestClient(server.app) as c:
+        c.opened = opened
+        yield c
+
+
+def make_video(path: Path, seconds: float = 2.0, size: str = "320x240", audio: bool = True,
+               fps: int = 30) -> Path:
+    """A tiny real video (test pattern + tone) made with ffmpeg."""
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+           f"testsrc=size={size}:rate={fps}:duration={seconds}"]
+    if audio:
+        cmd += ["-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}"]
+    cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p"]
+    if audio:
+        cmd += ["-c:a", "aac", "-shortest"]
+    subprocess.run(cmd + [str(path)], check=True)
+    return path
+
+
+needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+                                  reason="ffmpeg/ffprobe not installed")

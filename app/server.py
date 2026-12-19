@@ -2,25 +2,31 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from .core import (BUS, FINISHED, INBOX, ROOT, VIDEO_EXT, Project, load_settings,
-                   save_settings)
+from fastapi.responses import JSONResponse
+
+from . import core
+
+from .core import (BUS, FINISHED, INBOX, ROOT, VIDEO_EXT, Project, SettingsError, file_lock,
+                   load_settings, save_settings)
 from .llm import available_models
 from .pipeline import STEP_NAMES, STEPS, jobs, step_path
 
-app = FastAPI(title="ReelStudio")
 STATIC = ROOT / "app" / "static"
 
 
-@app.on_event("startup")
-async def _startup() -> None:
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
     BUS.attach(asyncio.get_running_loop())
     jobs()
     import threading
@@ -35,7 +41,18 @@ async def _startup() -> None:
                                   ended=p.state.get("updated") or s.get("started"), activity=None)
             p.update(status="error", current_step=None,
                      note="interrupted (server stopped) - use Re-run")
-    asyncio.create_task(_gpu_pusher())
+    pusher = asyncio.create_task(_gpu_pusher())
+    yield
+    pusher.cancel()
+
+
+app = FastAPI(title="ReelStudio", lifespan=_lifespan)
+
+
+@app.exception_handler(SettingsError)
+async def _settings_error(_request, exc: SettingsError):
+    """A broken settings file is the user's to fix: say which file and how, not a bare 500."""
+    return JSONResponse({"detail": str(exc), "kind": "settings"}, status_code=500)
 
 
 def _try(fn) -> None:
@@ -62,6 +79,37 @@ def _project(slug: str) -> Project:
     return p
 
 
+def _not_busy(slug: str) -> None:
+    """Re-running a project that is running or waiting would run it twice, on top of itself."""
+    if jobs().busy(slug):
+        raise HTTPException(409, "this project is already running or queued - wait for it to finish")
+
+
+def _inbox_videos() -> list[str]:
+    INBOX.mkdir(parents=True, exist_ok=True)       # the user may have deleted the folder
+    return sorted(p.name for p in INBOX.iterdir()
+                  if p.suffix.lower() in VIDEO_EXT and not p.name.startswith("."))
+
+
+def _open_path(path: Path, app_cmd: str | None = None) -> dict:
+    """Open a folder/file with the desktop (or `app_cmd`). Never raises: on a machine with no
+    desktop opener the browser gets {"ok": False, "path": ...} and shows the path instead."""
+    if app_cmd:
+        cmd = [app_cmd, str(path)]
+    elif sys.platform == "darwin":
+        cmd = ["open", str(path)]
+    elif os.name == "nt":
+        cmd = ["explorer", str(path)]
+    else:
+        cmd = ["xdg-open", str(path)]
+    try:
+        subprocess.Popen(cmd, start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        return {"ok": False, "path": str(path), "error": f"could not run {cmd[0]}: {e}"}
+    return {"ok": True, "path": str(path)}
+
+
 # ------------------------------------------------------------------ state
 
 @app.get("/api/ping")
@@ -75,7 +123,7 @@ def state():
     return {
         "steps": [{"name": n, "title": t, "kind": k} for n, t, k in STEPS],
         "settings": load_settings(),
-        "inbox": sorted(p.name for p in INBOX.iterdir() if p.suffix.lower() in VIDEO_EXT),
+        "inbox": _inbox_videos(),
         "projects": [p.state for p in Project.all()],
         "current": j.current, "queue": j.pending(),
     }
@@ -97,41 +145,61 @@ def gpu():
         return {}
 
 
+def _change_settings(change) -> dict:
+    """Read-modify-write of the settings as one step (two GUI clicks must not lose one)."""
+    with file_lock(core.LOCAL_CONFIG):
+        s = load_settings()
+        change(s)
+        save_settings(s)
+        return s
+
+
 @app.post("/api/settings/step")
 def set_step_model(step: str = Body(...), model: str = Body(...)):
-    s = load_settings()
-    s["steps"][step] = model
-    save_settings(s)
+    if step not in STEP_NAMES:
+        raise HTTPException(400, "unknown step")
+    if not model.strip() or len(model) > 200:
+        raise HTTPException(400, "model must be a model name")
+    _change_settings(lambda s: s.setdefault("steps", {}).__setitem__(step, model))
     return {"ok": True}
 
 
 @app.post("/api/settings/think")
 def set_step_think(step: str = Body(...), think: bool = Body(...)):
-    s = load_settings()
-    s.setdefault("think", {})[step] = think
-    save_settings(s)
+    if step not in STEP_NAMES:
+        raise HTTPException(400, "unknown step")
+    _change_settings(lambda s: s.setdefault("think", {}).__setitem__(step, think))
     return {"ok": True}
 
 
 @app.post("/api/settings")
 def set_settings(patch: dict = Body(...)):
-    s = load_settings()
-    for k in ("target_seconds", "keys"):
-        if k in patch:
-            s[k] = patch[k] if k != "keys" else {**s["keys"], **patch["keys"]}
-    save_settings(s)
-    return s
+    if "target_seconds" in patch:
+        t = patch["target_seconds"]
+        if isinstance(t, bool) or not isinstance(t, (int, float)) or not 10 <= t <= 600:
+            raise HTTPException(400, "target_seconds must be a number of seconds from 10 to 600")
+    if "keys" in patch:
+        k = patch["keys"]
+        if not isinstance(k, dict) or not all(isinstance(v, str) for v in k.values()):
+            raise HTTPException(400, "keys must be an object of name -> text")
+
+    def change(s: dict) -> None:
+        if "target_seconds" in patch:
+            s["target_seconds"] = patch["target_seconds"]
+        if "keys" in patch:
+            s["keys"] = {**s.get("keys", {}), **patch["keys"]}
+    return _change_settings(change)
 
 
 # ------------------------------------------------------------------ run
 
 @app.post("/api/run")
 def run(files: list[str] | None = Body(None, embed=True)):
-    names = files or sorted(p.name for p in INBOX.iterdir() if p.suffix.lower() in VIDEO_EXT)
+    names = files or _inbox_videos()
     started = []
     for name in names:
         src = INBOX / Path(name).name
-        if not src.exists():
+        if not src.is_file() or src.suffix.lower() not in VIDEO_EXT:
             continue
         p = Project.create(src)
         jobs().submit(p.slug)
@@ -145,10 +213,10 @@ def project(slug: str):
     logs = {}
     for name in STEP_NAMES:
         try:
-            logs[name] = (step_path(p, name) / "log.txt").read_text()[-20000:]
+            logs[name] = (step_path(p, name) / "log.txt").read_text(encoding="utf-8")[-20000:]
         except Exception:
             logs[name] = ""
-    caption = (p.dir / "caption.md").read_text() if (p.dir / "caption.md").exists() else ""
+    caption = (p.dir / "caption.md").read_text(encoding="utf-8") if (p.dir / "caption.md").exists() else ""
     return {"state": p.state, "logs": logs, "caption": caption}
 
 
@@ -156,7 +224,7 @@ def project(slug: str):
 def project_file(slug: str, path: str):
     p = _project(slug)
     f = (p.dir / path).resolve()
-    if not str(f).startswith(str(p.dir.resolve())) or not f.is_file():
+    if not f.is_relative_to(p.dir.resolve()) or not f.is_file():
         raise HTTPException(404)
     return FileResponse(f)
 
@@ -168,7 +236,7 @@ def model_io(slug: str, step: str):
     p = _project(slug)
     try:
         f = step_path(p, step) / "model_io.jsonl"
-        calls = [_json.loads(l) for l in f.read_text().splitlines() if l.strip()]
+        calls = [_json.loads(l) for l in f.read_text(encoding="utf-8").splitlines() if l.strip()]
     except Exception:
         calls = []
     return {"calls": calls[-60:], "activity": p.state.get("steps", {}).get(step, {}).get("activity")}
@@ -180,7 +248,7 @@ def audit_report(slug: str):
     from fastapi.responses import PlainTextResponse
     from .audit_report import write_report
     p = _project(slug)
-    return PlainTextResponse(write_report(p.dir).read_text(), media_type="text/markdown; charset=utf-8")
+    return PlainTextResponse(write_report(p.dir).read_text(encoding="utf-8"), media_type="text/markdown; charset=utf-8")
 
 
 @app.get("/api/projects/{slug}/audit/{step}")
@@ -204,6 +272,7 @@ def rerun(slug: str, step: str = Body(..., embed=True)):
     if step not in STEP_NAMES:
         raise HTTPException(400, "unknown step")
     _project(slug)
+    _not_busy(slug)
     jobs().submit(slug, step)
     return {"ok": True}
 
@@ -211,6 +280,13 @@ def rerun(slug: str, step: str = Body(..., embed=True)):
 @app.post("/api/projects/{slug}/hook")
 def choose_hook(slug: str, hook_id: int = Body(..., embed=True)):
     p = _project(slug)
+    try:
+        options = (core.read_json(step_path(p, "hooks") / "hooks.json") or {}).get("options", [])
+    except FileNotFoundError:
+        options = []
+    if hook_id not in [h.get("id") for h in options]:
+        raise HTTPException(400, "no such hook for this project")
+    _not_busy(slug)
     p.update(selected_hook=hook_id)
     jobs().submit(slug, "assemble")
     return {"ok": True}
@@ -249,7 +325,7 @@ def make_clips(slug: str, indices: list[int] = Body(..., embed=True)):
 @app.post("/api/projects/{slug}/caption")
 def save_caption(slug: str, text: str = Body(..., embed=True)):
     p = _project(slug)
-    (p.dir / "caption.md").write_text(text)
+    (p.dir / "caption.md").write_text(text, encoding="utf-8")
     return {"ok": True}
 
 
@@ -279,21 +355,19 @@ def reject(slug: str, note: str = Body("", embed=True)):
 def open_in(slug: str, what: str = Body(..., embed=True)):
     p = _project(slug)
     targets = {
-        "kdenlive": ["kdenlive", str(p.dir / f"{slug}.kdenlive")],
-        "project_folder": ["xdg-open", str(p.dir)],
-        "finished_folder": ["xdg-open", str(FINISHED / slug if (FINISHED / slug).exists() else FINISHED)],
+        "kdenlive": (p.dir / f"{slug}.kdenlive", "kdenlive"),
+        "project_folder": (p.dir, None),
+        "finished_folder": (FINISHED / slug if (FINISHED / slug).exists() else FINISHED, None),
     }
     if what not in targets:
-        raise HTTPException(400)
-    subprocess.Popen(targets[what], start_new_session=True,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return {"ok": True}
+        raise HTTPException(400, "unknown target")
+    return _open_path(*targets[what])
 
 
 @app.post("/api/open_inbox")
 def open_inbox():
-    subprocess.Popen(["xdg-open", str(INBOX)], start_new_session=True)
-    return {"ok": True}
+    INBOX.mkdir(parents=True, exist_ok=True)
+    return _open_path(INBOX)
 
 
 # ------------------------------------------------------------------ live stream

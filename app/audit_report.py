@@ -124,7 +124,7 @@ def build_report(project_dir: Path) -> str:
     state = {}
     if (project_dir / "project.json").exists():
         try:
-            state = json.loads((project_dir / "project.json").read_text())
+            state = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
         except ValueError:
             pass
     head = [f"# Audit: {project_dir.name}", "",
@@ -147,7 +147,7 @@ def build_report(project_dir: Path) -> str:
 
 def write_report(project_dir: Path) -> Path:
     out = Path(project_dir) / "AUDIT.md"
-    out.write_text(build_report(Path(project_dir)))
+    out.write_text(build_report(Path(project_dir)), encoding="utf-8")
     return out
 
 

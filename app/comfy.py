@@ -37,7 +37,7 @@ def ensure_running(log=print) -> None:
     port = _base().rsplit(":", 1)[-1]
     log("starting ComfyUI…")
     subprocess.Popen([str(py), "main.py", "--listen", "127.0.0.1", "--port", port],
-                     cwd=COMFY_DIR, stdout=open(STATE_DIR / "comfyui.log", "a"),
+                     cwd=COMFY_DIR, stdout=open(STATE_DIR / "comfyui.log", "a", encoding="utf-8"),
                      stderr=subprocess.STDOUT, start_new_session=True)
     for _ in range(180):
         if alive():

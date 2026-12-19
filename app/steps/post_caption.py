@@ -28,7 +28,7 @@ def run(ctx) -> None:
     if credits:
         text += "\n\nImages: " + "; ".join(dict.fromkeys(credits))
     out = ctx.project.dir / "caption.md"
-    out.write_text(text.strip() + "\n")
+    out.write_text(text.strip() + "\n", encoding="utf-8")
     ctx.log(text[:300])
     audit.decision("post caption", text[:200], "written by the model from the final transcript (see model call)")
     ctx.artifact(out, "post caption")

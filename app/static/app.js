@@ -6,6 +6,11 @@ const api = async (path, body) => {
   if (!r.ok) throw new Error((await r.text()) || r.statusText);
   return r.json();
 };
+// open a folder/app on the desktop; where there is no desktop opener, show the path instead
+const openIn = async (path, body) => {
+  try { const r = await api(path, body); if (r.ok === false) toast(`open it yourself: ${r.path}`); }
+  catch (e) { toast(`could not open: ${e.message}`); }
+};
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const fileUrl = (slug, p) => `/api/projects/${slug}/file?path=${encodeURIComponent(p)}`;
 const toast = (msg) => {
@@ -231,14 +236,14 @@ async function renderReview() {
   $("#approve").onclick = async () => {
     await api(`/api/projects/${st.slug}/caption`, { text: $("#caption").value });
     const r = await api(`/api/projects/${st.slug}/approve`, {});
-    toast("approved → Finished/"); api(`/api/projects/${st.slug}/open`, { what: "finished_folder" });
+    toast("approved → Finished/"); openIn(`/api/projects/${st.slug}/open`, { what: "finished_folder" });
   };
   $("#reject").onclick = async () => {
     const note = prompt("What's wrong? (saved to the project notes)") ?? "";
     await api(`/api/projects/${st.slug}/reject`, { note }); toast("rejected");
   };
-  $("#openKd").onclick = () => api(`/api/projects/${st.slug}/open`, { what: "kdenlive" });
-  $("#openFolder").onclick = () => api(`/api/projects/${st.slug}/open`, { what: "project_folder" });
+  $("#openKd").onclick = () => openIn(`/api/projects/${st.slug}/open`, { what: "kdenlive" });
+  $("#openFolder").onclick = () => openIn(`/api/projects/${st.slug}/open`, { what: "project_folder" });
   $("#saveCap").onclick = async () => { await api(`/api/projects/${st.slug}/caption`, { text: $("#caption").value }); toast("caption saved"); };
   $("#copyCap").onclick = async () => { await navigator.clipboard.writeText($("#caption").value); toast("caption copied"); };
 }
@@ -274,7 +279,7 @@ async function renderClips(st, body) {
     if (!idx.length) return toast("tick at least one clip");
     await api(`/api/projects/${st.slug}/clips`, { indices: idx }); toast(`making ${idx.length} clip(s)`);
   };
-  $("#openFolder").onclick = () => api(`/api/projects/${st.slug}/open`, { what: "project_folder" });
+  $("#openFolder").onclick = () => openIn(`/api/projects/${st.slug}/open`, { what: "project_folder" });
   body.querySelectorAll("[data-goto]").forEach((a) => a.onclick = (e) => {
     e.preventDefault(); selected = a.dataset.goto; reviewFor = null; renderProjects(); loadDetail();
   });
@@ -299,7 +304,7 @@ $("#runAll").onclick = async () => {
   if (!r.started.length) return toast("inbox is empty");
   selected = r.started[0]; toast(`queued ${r.started.length} video(s)`); loadState();
 };
-$("#openInbox").onclick = () => api("/api/open_inbox", {});
+$("#openInbox").onclick = () => openIn("/api/open_inbox", {});
 
 let detailTimer = null;
 function connect() {

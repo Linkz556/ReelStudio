@@ -38,7 +38,7 @@ for t in git curl; do
 done
 MISSING=""
 have ffmpeg || MISSING="$MISSING ffmpeg"
-have melt || [ -x /Applications/kdenlive.app/Contents/MacOS/melt ] || MISSING="$MISSING melt"
+have melt || { [ "$OS" = Darwin ] && [ -x /Applications/kdenlive.app/Contents/MacOS/melt ]; } || MISSING="$MISSING melt"
 if [ -n "$MISSING" ]; then
   if [ "$OS" = Darwin ]; then HINT="brew install ffmpeg && brew install --cask kdenlive"
   else HINT="$(install_cmd ffmpeg fontconfig kdenlive melt frei0r-plugins)"; fi

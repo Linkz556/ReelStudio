@@ -68,13 +68,17 @@ def test_readers_never_see_a_half_written_file(tmp_path):
             data = read_json(path, "MISSING")
             if not isinstance(data, dict) or len(data["pad"]) != 20000:
                 bad.append(data)
-    readers = [threading.Thread(target=read) for _ in range(4)]
+            time.sleep(0.001)           # the GUI polls; it does not hold the file open non-stop
+    readers = [threading.Thread(target=read, daemon=True) for _ in range(4)]
     for r in readers:
         r.start()
-    assert _hammer(4, lambda i: [write_json(path, {"n": k, "pad": "x" * 20000}) for k in range(60)]) == []
-    stop.set()
-    for r in readers:
-        r.join()
+    try:
+        errors = _hammer(4, lambda i: [write_json(path, {"n": k, "pad": "x" * 20000}) for k in range(60)])
+    finally:                            # a failure here must not leave readers spinning forever
+        stop.set()
+        for r in readers:
+            r.join()
+    assert errors == []
     assert bad == [] and list(tmp_path.glob("*.tmp")) == []
 
 

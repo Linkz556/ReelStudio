@@ -49,26 +49,29 @@ def write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    for attempt in range(20):
+    deadline = time.monotonic() + 5.0
+    while True:
         try:
             tmp.replace(path)
             return
         except PermissionError:          # Windows: a reader has the target open right now
-            if attempt == 19:
+            if time.monotonic() > deadline:
                 tmp.unlink(missing_ok=True)
                 raise
-            time.sleep(0.01)
+            time.sleep(0.005)
 
 
 def read_json(path: Path, default: Any = None) -> Any:
-    for attempt in range(20):
+    deadline = time.monotonic() + 5.0
+    while True:
         try:
             return json.loads(path.read_text(encoding="utf-8"))
         except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
             return default
         except PermissionError:          # Windows: a writer is replacing it right now
-            time.sleep(0.01)
-    return default
+            if time.monotonic() > deadline:
+                raise                    # never report a file that exists as "missing"
+            time.sleep(0.005)
 
 
 # --------------------------------------------------------------------------- settings

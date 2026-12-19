@@ -17,7 +17,7 @@ Finished/   approved reels: <slug>.mp4 + caption.md, ready to post manually
 | **Other Linux (Fedora, Arch, ...) + NVIDIA GPU** | Same install; package names differ (`./setup.sh` and `./launch.sh --doctor` print the right command for `apt`, `dnf` or `pacman`). |
 | **Smaller GPU, or no NVIDIA GPU at all** | Works with fewer local models - see [Without an NVIDIA GPU](#without-an-nvidia-gpu-or-with-less-than-16-gb). |
 | **Windows** | Through **WSL2** (Ubuntu inside Windows) - see [Windows](#windows). |
-| **macOS** | Experimental - see [macOS](#macos). The server, GUI and tests are checked on macOS on every push; the full pipeline has not been run on a real Mac yet. |
+| **macOS** | Experimental - see [macOS](#macos). The installer and the pipeline (with transcription and the LLM faked) are checked on a clean Mac on every push; real WhisperX / FLUX / LLM runs are not. |
 
 Every push is tested automatically on Ubuntu 22.04 and 24.04, macOS and Windows (the `tests`
 workflow under the repository's **Actions** tab), and the real installer is run on clean Ubuntu
@@ -128,11 +128,19 @@ the tests pass there, but there is no Windows installer for WhisperX/ComfyUI/mel
 supported way to make reels.
 
 ## macOS
-Experimental. `brew install git ffmpeg mlt fontconfig && brew install --cask kdenlive`, then
+Experimental. `brew install git ffmpeg fontconfig && brew install --cask kdenlive`, then
 `./setup.sh` (it installs the default PyTorch build, which uses Metal for ComfyUI; WhisperX runs
 on the CPU), `./launch.sh --doctor`, `./launch.sh`. Use Claude or a llama.cpp server for the LLM
-steps as in the section above. What is verified on every push: the server, the GUI, the
-launcher and the test suite. Not yet verified on a real Mac: a complete reel from footage to render.
+steps as in the section above.
+
+Install **Kdenlive**, not Homebrew's `mlt`: the Homebrew build of melt has no frei0r and no
+subtitle filter, so it cannot render a reel. ReelStudio uses the melt inside `Kdenlive.app`
+automatically, and `./launch.sh --doctor` says which melt it found and whether it can render.
+
+What is verified on every push, on a clean Mac: `./setup.sh`, the server, the GUI, the launcher,
+and a complete reel from footage to rendered MP4 with real ffmpeg, Chromium and Kdenlive's melt
+(transcription and the LLM are replaced by fakes there). Not yet verified on a Mac: WhisperX
+transcription quality and speed, FLUX images, and a real LLM.
 
 ## Run it (after install)
 - **Desktop/app grid:** click **ReelStudio** (after `./install_launcher.sh`).

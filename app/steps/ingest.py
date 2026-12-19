@@ -4,6 +4,7 @@ Phone footage is often variable-frame-rate and rotated via metadata; every later
 step assumes constant fps and upright pixels, so we transcode once here.
 Outputs: source/<original>, steps/01_ingest/normalized.mp4, probe.json
 """
+import os
 import shutil
 from pathlib import Path
 
@@ -13,14 +14,28 @@ from ..media import run_ffmpeg, video_info
 
 def run(ctx) -> None:
     st = ctx.project.state
+    if not isinstance(st.get("source_path"), str) or not st["source_path"]:
+        raise FileNotFoundError("this project does not say where its raw footage is (source_path in project.json)")
     src = Path(st["source_path"])
     keep_dir = ctx.project.dir / "source"
     keep_dir.mkdir(exist_ok=True)
     kept = keep_dir / src.name
-    if src.exists() and not kept.exists():
-        shutil.move(str(src), kept)            # Inbox -> project (raw is never modified)
+    # Inbox -> project (raw is never modified). The move may be a copy across disks and may be
+    # interrupted, so it lands under a .part name and only a COMPLETE file is ever called `kept`:
+    #   kept exists                -> done earlier
+    #   src exists                 -> (re)do the move; a .part beside it is a broken copy
+    #   only .part exists          -> the move finished (src is deleted last); just rename
+    part = kept.with_name(kept.name + ".part")
+    if kept.exists():
+        pass
+    elif src.exists():
+        part.unlink(missing_ok=True)
+        shutil.move(str(src), part)
+        os.replace(part, kept)
         ctx.log(f"moved raw footage into project: source/{src.name}")
-    elif not kept.exists():
+    elif part.exists():
+        os.replace(part, kept)
+    else:
         raise FileNotFoundError(f"raw footage not found: {src}")
     ctx.project.update(source_path=str(kept))
 

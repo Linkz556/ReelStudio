@@ -77,6 +77,10 @@ class Sandbox:
             self.stub(name, STUBS[name])
         # the same answers on every machine that runs these tests (a Mac would say Darwin)
         self.stub("uname", f'#!/usr/bin/env bash\necho {system}\n')
+        # ... and whatever disk the test folder is on (a 16 GB RAM disk for /tmp is "too full" for
+        # the 30 GB GPU install): 500 GB free, unless a test says otherwise
+        self.stub("df", '#!/usr/bin/env bash\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
+                        'echo "/dev/x 1048576000 524288000 524288000 50% /"\n')
 
     def stub(self, name: str, text: str) -> None:
         p = self.bin / name

@@ -251,3 +251,13 @@ html, body { background-attachment: fixed !important; }
 .cliplist .t { font-family: var(--display); font-style: italic; font-size: 20px; text-transform: uppercase; line-height: 1.05; }
 .cliplist .m { font-size: 11px; color: var(--muted); margin-top: 3px; }
 .cliplist .m a { color: var(--ink); }
+
+/* setup problems banner (GET /api/doctor) */
+.doctor { position: relative; margin: 0; padding: 10px 44px 10px 16px; background: #0A0A0A; color: #fff;
+  border-bottom: 3px solid var(--red); font-family: "JetBrains Mono", monospace; font-size: 12px; line-height: 1.5; }
+.doctor > b { color: var(--red); letter-spacing: 1px; }
+.doctor ul { margin: 6px 0 0; padding-left: 18px; }
+.doctor li { margin-bottom: 4px; }
+.doctor .fix { color: #BDBDBD; }
+.doctor .hint { margin: 6px 0 0; color: #BDBDBD; }
+.doctor .close { position: absolute; top: 8px; right: 12px; background: none; border: 0; color: #fff; cursor: pointer; font-size: 14px; }

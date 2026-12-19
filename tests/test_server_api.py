@@ -31,7 +31,8 @@ def _rendered(ws, slug="2026-01-01-demo", **state):
 # ------------------------------------------------------------------ basics
 
 def test_ping(client):
-    assert client.get("/api/ping").json() == {"ok": True}
+    p = client.get("/api/ping").json()
+    assert p["ok"] is True and p["app"] == "reelstudio" and p["pid"] > 0 and p["root"]
 
 
 def test_index_and_static_assets_are_served(client):

@@ -207,7 +207,7 @@ async function renderReview() {
       <div class="cutbar" style="background:var(--panel)">${spans}</div>
       <div class="legend"><span><b style="background:var(--red)"></b>content</span><span><b class="filler" style="background:repeating-linear-gradient(45deg,var(--red) 0 3px,#fff 3px 6px)"></b>filler</span><span><b style="background:#BDBDBD"></b>pause</span><span>hover for reasons</span></div>
       <ul class="cutlist">${content.map((r) => `<li><b>${r.start.toFixed(1)}s</b> ${esc(r.reason)}<br><span class="hint">“${esc(r.text)}”</span></li>`).join("") || "<li class='hint'>no content cuts</li>"}</ul>
-      <p class="hint">&gt; to override: edit <code>steps/04_cut/cuts.json</code> (force_keep / llm_removed, set locked:true) and re-run from CLIP &amp; CUT _</p>`;
+      <p class="hint">&gt; to override: edit <code>steps/05_cut/cuts.json</code> (force_keep / llm_removed, set locked:true) and re-run from CLIP &amp; CUT _</p>`;
   }
   const hookHtml = hooks ? `<h3>Hook</h3><div class="hooks">${hooks.map((h) => `
       <label class="hook ${h.id === st.selected_hook ? "sel" : ""}"><input type="radio" name="hook" value="${h.id}" ${h.id === st.selected_hook ? "checked" : ""}>
@@ -357,7 +357,7 @@ function clock() {
   $("#clock").textContent = new Date().toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
 }
 
-loadState().then(loadModels);
+loadState().then(loadModels).catch((e) => showProblems([{ name: "ReelStudio", detail: settingsError(e), fix: "" }]));
 connect();
 gpu(); setInterval(gpu, 15000);   // live updates arrive over the websocket every second
 clock(); setInterval(clock, 15000);
@@ -426,3 +426,23 @@ function onIo(ev) {
   }
   if (ev.kind === "call_end") { Object.assign(c, ev.info, { done: true }); drawCalls(); }
 }
+
+// ---------------------------------------------------------------- setup problems banner
+// What is missing on this machine (GET /api/doctor) - shown once at start, with the fix.
+function settingsError(e) { try { return JSON.parse(e.message).detail || e.message; } catch { return e.message; } }
+function showProblems(fails) {
+  document.getElementById("doctor")?.remove();
+  if (!fails.length) return;
+  const el = document.createElement("div");
+  el.id = "doctor"; el.className = "doctor"; el.setAttribute("role", "alert");
+  el.innerHTML = `<b>SETUP: ${fails.length} PROBLEM${fails.length > 1 ? "S" : ""}</b>
+    <button class="close" aria-label="hide">✕</button>
+    <ul>${fails.map((c) => `<li><b>${esc(c.name)}</b> — ${esc(c.detail)}${c.fix ? `<br><span class="fix">fix: ${esc(c.fix)}</span>` : ""}</li>`).join("")}</ul>
+    <p class="hint">&gt; full check in a terminal: ./launch.sh --doctor _</p>`;
+  $(".close", el).onclick = () => el.remove();
+  document.body.prepend(el);
+}
+async function checkSetup() {
+  try { const d = await api("/api/doctor"); showProblems(d.checks.filter((c) => c.level === "fail")); } catch {}
+}
+checkSetup();

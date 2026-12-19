@@ -2,34 +2,25 @@
 # Start ReelStudio (if not already running) and open it in the browser.
 #   ./launch.sh                  start + open GUI
 #   ./launch.sh --process-inbox  start + queue every video in Inbox/ + open GUI
+#   ./launch.sh --doctor         check this machine: what is installed, what is missing, how to fix it
 #   add --no-browser to skip opening the browser
-cd "$(dirname "$0")"
+# Logs: .reelstudio/server.log   (.reelstudio is a hidden folder - Ctrl+H in Files)
+cd "$(dirname "$0")" || exit 1
 ROOT="$PWD"
-LOG="$ROOT/.reelstudio/server.log"      # .reelstudio is a hidden folder (Ctrl+H in Files)
-mkdir -p .reelstudio
+PY="$ROOT/.venv/bin/python"
 
-if [ ! -x .venv/bin/uvicorn ]; then
+if [ ! -e "$PY" ] && [ ! -L "$PY" ]; then
   echo "ReelStudio is not installed yet (no $ROOT/.venv)."
   echo "Run the installer first:  cd \"$ROOT\" && ./setup.sh"
   exit 1
 fi
-PORT=$(.venv/bin/python -c "import json;print(json.load(open('config/settings.json'))['server']['port'])") \
-  || { echo "could not read the port from $ROOT/config/settings.json"; exit 1; }
-URL="http://127.0.0.1:$PORT"
-
-if ! curl -sf "$URL/api/ping" >/dev/null 2>&1; then
-  setsid -f .venv/bin/uvicorn app.server:app --host 127.0.0.1 --port "$PORT" \
-    >> "$LOG" 2>&1 < /dev/null
-  for _ in $(seq 120); do curl -sf "$URL/api/ping" >/dev/null 2>&1 && break; sleep 0.5; done
-fi
-if ! curl -sf "$URL/api/ping" >/dev/null; then
-  echo "ReelStudio failed to start. Last lines of $LOG:"
-  echo "----"; tail -n 25 "$LOG" 2>/dev/null; echo "----"
+if ! "$PY" -c 'import sys' >/dev/null 2>&1; then
+  echo "The Python environment in $ROOT/.venv does not run."
+  echo "This happens when the ReelStudio folder was moved or copied from another computer."
+  echo "Fix:  cd \"$ROOT\" && rm -rf .venv && ./setup.sh"
   exit 1
 fi
-
 for a in "$@"; do
-  [ "$a" = "--process-inbox" ] && curl -sf -X POST -H 'Content-Type: application/json' -d '{}' "$URL/api/run" && echo
+  if [ "$a" = "--doctor" ]; then exec "$PY" -m app.doctor; fi
 done
-[[ " $* " == *" --no-browser "* ]] || (xdg-open "$URL" >/dev/null 2>&1 &)
-echo "ReelStudio running at $URL"
+exec "$PY" -m app.launcher start "$@"

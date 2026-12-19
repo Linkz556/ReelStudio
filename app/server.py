@@ -119,7 +119,17 @@ def _open_path(path: Path, app_cmd: str | None = None) -> dict:
 
 @app.get("/api/ping")
 def ping():
-    return {"ok": True}
+    """Also tells the launcher WHICH ReelStudio answers on this port (another checkout?)."""
+    return {"ok": True, "app": "reelstudio", "root": str(ROOT), "data": str(core.DATA), "pid": os.getpid()}
+
+
+@app.get("/api/doctor")
+def doctor(full: bool = False):
+    """What is missing on this machine and how to fix it (the GUI shows the FAILs in a banner).
+    full=true also imports torch and launches Chromium (slow) - same as `./launch.sh --doctor`."""
+    from . import doctor as d
+    checks = [c for c in d.run_checks(quick=not full) if c.name != "Server port"]   # it is us
+    return d.as_json(checks)
 
 
 @app.get("/api/state")

@@ -5,7 +5,6 @@ Run just these:  pytest -m browser"""
 from __future__ import annotations
 
 import json
-import time
 from pathlib import Path
 
 import pytest
@@ -167,17 +166,17 @@ def test_step_log_is_shown_when_the_card_is_opened(page):
 
 def test_live_view_opens_and_closes(page):
     page.locator('[data-step="hooks"] .step-title').click()
-    page.wait_for_selector("#live:not(.hidden)")
+    page.wait_for_selector("#live[open]")
     assert "HOOKS" in page.locator("#liveTitle").inner_text()
     page.keyboard.press("Escape")
-    page.wait_for_selector("#live.hidden", state="attached")
+    page.wait_for_selector("#live:not([open])", state="attached")
 
 
 def test_reject_saves_the_note(page, app):
     page.wait_for_selector("#reject")
     page.once("dialog", lambda d: d.accept("audio is clipped"))
     page.click("#reject")
-    page.wait_for_function(f"""() => [...document.querySelectorAll('#projects li')]
+    page.wait_for_function(f"""() => [...document.querySelectorAll('#projects [data-slug]')]
         .some(li => li.dataset.slug === '{SLUG}' && li.querySelector('.chip').textContent === 'REJECTED')""")
     st = _project(app)
     assert st["status"] == "rejected" and st["notes"] == ["audio is clipped"]
@@ -187,7 +186,7 @@ def test_approve_copies_the_reel_and_shows_where_it_went(page, app):
     """No desktop opener in this environment: the GUI must show the folder instead of failing silently."""
     page.wait_for_selector("#approve")
     page.click("#approve")
-    page.wait_for_function(f"""() => [...document.querySelectorAll('#projects li')]
+    page.wait_for_function(f"""() => [...document.querySelectorAll('#projects [data-slug]')]
         .some(li => li.dataset.slug === '{SLUG}' && li.querySelector('.chip').textContent === 'APPROVED')""")
     assert (app.home / "Finished" / SLUG / f"{SLUG}.mp4").stat().st_size > 1000
     assert (app.home / "Finished" / SLUG / "caption.md").exists()

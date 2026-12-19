@@ -268,6 +268,12 @@ and restart `llama-server`.
   `overlays`, `captions` (animate each part separately).
 - `fps` (30), `server.port`, `comfyui.base_url` / `comfyui.autostart`, `split` (long videos:
   `min_seconds` before a video is split, `max_clips`, clip length `min_raw`-`max_raw`).
+- `server.host` (127.0.0.1 = this computer only) and `server.allowed_hosts`. ReelStudio has no
+  login, so it only answers its own page: requests from other websites, and requests that reach
+  it under a host name it does not know, are refused. To use it from another device, set
+  `server.host` to `0.0.0.0` and open it by IP address (`http://192.168.x.x:8765`); to open it by
+  a name (`http://studio.lan:8765`), list the name: `"allowed_hosts": ["studio.lan"]`. Anyone on
+  that network can then use it - only do this on a network you trust.
 - `llamacpp.unload_before_gpu_steps` (free VRAM before WhisperX / FLUX),
   `llamacpp.desktop_reserve_mb` (1200: how much VRAM other programs may hold for the GPU to
   count as free), `llamacpp.min_gpu_share` (0.6: a model that got less of the GPU than this
@@ -297,6 +303,8 @@ folders. Parts that need a tool this machine lacks (melt, Chromium, bash) are sk
 | `test_llm_server.py` | The LLM layer against a fake llama.cpp server: no `nvidia-smi`, a plain server, other model names, a busy GPU, streaming. |
 | `test_pipeline_e2e.py` (`-m e2e`) | **All 15 steps for real** - ffmpeg, OpenCV, headless Chromium, melt - on a generated clip; only WhisperX and the LLM are replaced by canned answers. Also: missing tools, no browser, corrupt footage. |
 | `test_gui.py` (`-m browser`) | The GUI in headless Chromium: review, approve, reject, captions, settings, live errors, the setup banner. |
+| `test_gui_interactions.py` (`-m browser`) | **Every interaction, including when things go wrong**: failed saves, Cancel, double clicks, a late answer for another project, server pushes while typing, hostile text in project files, hand-edited `cuts.json`, keyboard-only use, focus in the live dialog, contrast, 320 px width, no outside hosts. Written to `docs/testing/frontend-test-agent.md`. |
+| `test_server_guard.py` | The server answers only its own page: other sites cannot press buttons or read the live stream, unknown host names are refused, hardening headers on every response, one video = one project. |
 | `test_launcher.py`, `test_scripts.py` (`-m scripts`), `test_doctor.py` | Starting and stopping the server; `setup.sh` / `launch.sh` / `stop.sh` / `install_launcher.sh` in a sandbox with stub programs (re-runs, half-finished installs, failed downloads, paths with spaces); every doctor check. |
 
 **What the tests cannot cover** (no GPU in CI): WhisperX transcription quality, FLUX image

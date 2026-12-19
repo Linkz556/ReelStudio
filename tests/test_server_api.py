@@ -187,13 +187,6 @@ def test_run_ignores_missing_files_and_path_traversal(client, workspace, no_jobs
     assert r.status_code == 200 and r.json()["started"] == [] and no_jobs.submitted == []
 
 
-def test_running_the_same_file_twice_gets_distinct_projects(client, workspace):
-    (workspace.inbox / "a.mp4").write_bytes(b"x")
-    a = client.post("/api/run", json={"files": ["a.mp4"]}).json()["started"]
-    b = client.post("/api/run", json={"files": ["a.mp4"]}).json()["started"]
-    assert len(a) == len(b) == 1 and a != b
-
-
 # ------------------------------------------------------------------ projects
 
 @pytest.mark.parametrize("method,path,body", [
@@ -373,7 +366,7 @@ def test_startup_marks_interrupted_projects_as_stopped(workspace, no_jobs, monke
              steps={"ingest": {"status": "done"}, "cut": {"status": "running", "started": 1.0}})
     _project(workspace, "was-queued", status="queued")
     _project(workspace, "was-done", status="approved")
-    with TestClient(server.app):
+    with TestClient(server.app, base_url="http://127.0.0.1:8765"):
         pass
     run = Project("was-running").state
     assert run["status"] == "error" and run["current_step"] is None
@@ -384,7 +377,7 @@ def test_startup_marks_interrupted_projects_as_stopped(workspace, no_jobs, monke
 
 def test_websocket_receives_project_updates(client, workspace):
     p = _project(workspace)
-    with client.websocket_connect("/ws") as ws:
+    with client.websocket_connect("ws://127.0.0.1:8765/ws") as ws:
         p.update(status="approved")
         for _ in range(20):
             ev = ws.receive_json()

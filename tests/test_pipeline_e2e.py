@@ -7,7 +7,6 @@ parts that use them - each part is skipped with the reason when its tool is miss
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -64,7 +63,7 @@ def reel(tmp_path_factory):
     if not (HAVE_MELT and HAVE_CHROMIUM):
         pytest.skip("the full run needs a melt with frei0r + avfilter and a launchable Chromium "
                     "(./launch.sh --doctor says which is missing)")
-    from app import core, pipeline
+    from app import pipeline
     from app.core import Project
     mp = pytest.MonkeyPatch()
     ws = isolate(mp, tmp_path_factory.mktemp("reel studio"))       # a path with a space, on purpose
@@ -167,7 +166,7 @@ def test_approve_through_the_api_copies_the_reel_to_finished(reel, monkeypatch):
 
     from app import llm, server
     monkeypatch.setattr(llm, "ensure_server", lambda *a, **k: None)
-    with TestClient(server.app) as c:
+    with TestClient(server.app, base_url="http://127.0.0.1:8765") as c:
         assert c.post(f"/api/projects/{reel.slug}/approve", json={}).status_code == 200
         assert c.get(f"/api/projects/{reel.slug}/audit").status_code == 200
     assert (reel.finished / reel.slug / f"{reel.slug}.mp4").stat().st_size > 10_000

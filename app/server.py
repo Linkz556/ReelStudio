@@ -7,18 +7,18 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-
-from fastapi.responses import JSONResponse
 
 from . import core
 
 from .core import (BUS, FINISHED, INBOX, ROOT, VIDEO_EXT, Project, SettingsError, file_lock,
                    load_settings, save_settings)
+from .guard import Guard
 from .llm import available_models
 from .pipeline import STEP_NAMES, STEPS, jobs, step_path
 
@@ -29,7 +29,6 @@ STATIC = ROOT / "app" / "static"
 async def _lifespan(_app: FastAPI):
     BUS.attach(asyncio.get_running_loop())
     jobs()
-    import threading
     from .llm import ensure_server
     threading.Thread(target=lambda: _try(ensure_server), daemon=True).start()
     # anything left "running"/"queued" by a stop, crash or restart is really stopped
@@ -48,6 +47,7 @@ async def _lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="ReelStudio", lifespan=_lifespan)
+app.add_middleware(Guard, extra_hosts=lambda: load_settings().get("server", {}).get("allowed_hosts") or ())
 
 
 @app.exception_handler(SettingsError)
@@ -87,9 +87,14 @@ def _not_busy(slug: str) -> None:
 
 
 def _inbox_videos() -> list[str]:
+    """Videos waiting in Inbox/. A file stays there until its project's ingest step moves it, so
+    one that a queued or running project already owns is not offered (or started) again."""
     INBOX.mkdir(parents=True, exist_ok=True)       # the user may have deleted the folder
+    taken = {Path(p.state.get("source_path", "")) for p in Project.all()
+             if p.state.get("status") in ("queued", "running")}
     return sorted(p.name for p in INBOX.iterdir()
-                  if p.suffix.lower() in VIDEO_EXT and not p.name.startswith("."))
+                  if p.is_file() and p.suffix.lower() in VIDEO_EXT and not p.name.startswith(".")
+                  and p not in taken)
 
 
 def _open_path(path: Path, app_cmd: str | None = None) -> dict:
@@ -137,7 +142,7 @@ def state():
     j = jobs()
     return {
         "steps": [{"name": n, "title": t, "kind": k} for n, t, k in STEPS],
-        "settings": load_settings(),
+        "settings": {k: v for k, v in load_settings().items() if k != "keys"},   # API keys stay on the server
         "inbox": _inbox_videos(),
         "projects": [p.state for p in Project.all()],
         "current": j.current, "queue": j.pending(),
@@ -207,18 +212,19 @@ def set_settings(patch: dict = Body(...)):
 
 
 # ------------------------------------------------------------------ run
+_run_lock = threading.Lock()
 
 @app.post("/api/run")
 def run(files: list[str] | None = Body(None, embed=True)):
-    names = files or _inbox_videos()
     started = []
-    for name in names:
-        src = INBOX / Path(name).name
-        if not src.is_file() or src.suffix.lower() not in VIDEO_EXT:
-            continue
-        p = Project.create(src)
-        jobs().submit(p.slug)
-        started.append(p.slug)
+    with _run_lock:                                # two clicks at once must not both take a file
+        free = _inbox_videos()
+        for name in ([Path(f).name for f in files] if files else free):
+            if name not in free:
+                continue
+            p = Project.create(INBOX / name)
+            jobs().submit(p.slug)
+            started.append(p.slug)
     return {"started": started}
 
 
@@ -310,7 +316,6 @@ def choose_hook(slug: str, hook_id: int = Body(..., embed=True)):
 @app.post("/api/projects/{slug}/clips")
 def make_clips(slug: str, indices: list[int] = Body(..., embed=True)):
     """Make (more) clips of a long source video: cut each in the background, then queue it."""
-    import threading
     from .clips import make_child
     from .core import read_json
     p = _project(slug)
@@ -347,6 +352,7 @@ def save_caption(slug: str, text: str = Body(..., embed=True)):
 @app.post("/api/projects/{slug}/approve")
 def approve(slug: str):
     p = _project(slug)
+    _not_busy(slug)                                # the render on disk is about to be replaced
     video = p.dir / "render" / f"{slug}.mp4"
     if not video.exists():
         raise HTTPException(400, "nothing rendered yet")
@@ -362,6 +368,7 @@ def approve(slug: str):
 @app.post("/api/projects/{slug}/reject")
 def reject(slug: str, note: str = Body("", embed=True)):
     p = _project(slug)
+    _not_busy(slug)                                # the pipeline would overwrite the status
     p.update(status="rejected", notes=p.state.get("notes", []) + [note] if note else p.state.get("notes", []))
     return {"ok": True}
 
@@ -400,4 +407,5 @@ async def ws(sock: WebSocket):
         BUS.unsubscribe(q)
 
 
+app.mount("/fonts", StaticFiles(directory=ROOT / "assets" / "fonts", check_dir=False), name="fonts")
 app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")

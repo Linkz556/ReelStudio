@@ -3,4 +3,5 @@ pytest
 hypothesis
 httpx
 pytest-timeout
+playwright>=1.49        # the GUI tests use websocket mocking and aria snapshots
 shellcheck-py

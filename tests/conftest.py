@@ -91,7 +91,7 @@ def client(workspace, no_jobs, monkeypatch):
     opened: list[list[str]] = []
     monkeypatch.setattr(server.subprocess, "Popen",
                         lambda cmd, **k: opened.append(list(cmd)) or SimpleNamespace(pid=0))
-    with TestClient(server.app) as c:
+    with TestClient(server.app, base_url="http://127.0.0.1:8765") as c:
         c.opened = opened
         yield c
 

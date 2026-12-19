@@ -180,7 +180,10 @@ class EventBus:
                         pass
                 q.put_nowait(event)
 
-        self.loop.call_soon_threadsafe(_push)
+        try:
+            self.loop.call_soon_threadsafe(_push)
+        except RuntimeError:             # the server is shutting down: nobody is listening
+            self.loop = None
 
 
 BUS = EventBus()

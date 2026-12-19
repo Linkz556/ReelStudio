@@ -44,6 +44,7 @@ async def _lifespan(_app: FastAPI):
     pusher = asyncio.create_task(_gpu_pusher())
     yield
     pusher.cancel()
+    BUS.loop = None
 
 
 app = FastAPI(title="ReelStudio", lifespan=_lifespan)
@@ -139,7 +140,7 @@ def gpu():
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total,utilization.gpu",
                               "--format=csv,noheader,nounits"], capture_output=True, text=True,
-                             timeout=3).stdout.strip().split(", ")
+                             timeout=3).stdout.strip().splitlines()[0].split(", ")
         return {"name": out[0], "used": int(out[1]), "total": int(out[2]), "util": int(out[3])}
     except Exception:
         return {}

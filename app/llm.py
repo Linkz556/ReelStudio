@@ -40,7 +40,9 @@ def normalize_spec(spec: str, ids: list[str]) -> str:
     Invariants (tests/test_llm.py):
       N1  'lmstudio:*' becomes 'llamacpp:*'; other providers are untouched
       N2  'llamacpp:<id>' with id in ids is returned unchanged
-      N3  when ids is non-empty, a llamacpp result always names an id in ids
+      N3  a llamacpp result names an id in ids, or the requested model unchanged when no id
+          shares a single name token with it (never an unrelated model: the step then fails
+          with "no model 'x' - the server offers ..." instead of silently running another)
       N4  idempotent: normalize_spec(normalize_spec(s)) == normalize_spec(s)
     Matching: most shared name tokens, ties broken by fewest extra tokens
     ("qwen/qwen4-35b-a3b" -> "qwen4-35b", not "qwen4-35b-uncensored")."""
@@ -51,6 +53,8 @@ def normalize_spec(spec: str, ids: list[str]) -> str:
         return f"{LOCAL}:{model}"
     want = _tokens(model)
     best = max(ids, key=lambda i: (len(want & _tokens(i)), -len(_tokens(i) - want), -len(i)))
+    if not want & _tokens(best):
+        return f"{LOCAL}:{model}"
     return f"{LOCAL}:{best}"
 
 
@@ -100,6 +104,25 @@ def placement_ok(model_mb: int, total_mb: int, min_share: float = 0.6) -> bool:
     return model_mb >= total_mb * min_share
 
 
+def should_reload(was_free: bool, used_mb: int, total_mb: int, min_share: float = 0.6) -> bool:
+    """Reload a freshly loaded model once? Only when it probably landed on the CPU because
+    something else held the GPU - not merely because the model is small or the card is big.
+    Invariants (tests/test_llm.py):
+      V3  never when the GPU was free before the load and still has >= 10% of its memory free
+          (a small model on a big card is fine as it is)
+      V4  never when placement_ok (the model did get its share)"""
+    if placement_ok(used_mb, total_mb, min_share):
+        return False
+    crowded_now = total_mb - used_mb < 0.1 * total_mb
+    return (not was_free) or crowded_now
+
+
+def is_router(listing: dict) -> bool:
+    """A llama.cpp *router* (`--models-preset`) reports a load status per model; a plain
+    `llama-server -m model.gguf` lists its one model with no status and cannot load/unload."""
+    return any("status" in m for m in listing.get("data", []))
+
+
 def token_budget(think: bool, vision: bool = False) -> int:
     """Finite max_tokens for every local call (llama.cpp's default is unlimited)."""
     b = {"think": 8192, "no_think": 2048, "vision": 768, **load_settings().get("llamacpp", {}).get("max_tokens", {})}
@@ -120,13 +143,12 @@ def _listing(timeout: float = 3) -> dict:
 
 
 def ensure_server(log: Callable[[str], None] = print) -> None:
-    """The llama.cpp router runs as a system service; we only check it's answering."""
+    """We never start llama.cpp ourselves; we only check that it is answering."""
     try:
         requests.get(f"{_base()}/health", timeout=3).raise_for_status()
     except Exception:
-        msg = (f"llama.cpp server is not answering at {_base()} - start llama-server "
-               "(`sudo systemctl start llama-server` if you set it up as a service; see README "
-               "'Install', step 3)")
+        msg = (f"llama.cpp server is not answering at {_base()} - start llama-server (README "
+               "'Install', step 3), or pick a Claude model for this step")
         log(msg)
         raise RuntimeError(msg)
 
@@ -145,24 +167,43 @@ def _status(model: str, timeout: float = 3) -> str:
     return "missing"
 
 
-def _gpu() -> tuple[int, int]:
-    out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
-                         capture_output=True, text=True, timeout=5).stdout
-    return parse_gpu_mb(out)
+def _gpu() -> tuple[int, int] | None:
+    """(used, total) MiB of the first NVIDIA GPU, or None when there is no nvidia-smi (AMD /
+    Intel / Apple GPU, CPU-only, llama.cpp on another machine). None switches the VRAM
+    hand-over logic off; the model call itself does not need it."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,memory.total",
+                              "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=5)
+        return parse_gpu_mb(out.stdout) if out.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
 
 
-def _wait_for_vram(log, timeout: float = 90) -> None:
-    """Block until ComfyUI/WhisperX have really let go of the GPU (invariant: load only on a free GPU)."""
+def _wait_for_vram(log, timeout: float = 90, settle: float = 5.0, poll: float = 1.0) -> bool:
+    """Wait until ComfyUI/WhisperX have let go of the GPU. Returns True when the GPU is free
+    (<= desktop_reserve_mb in use). Gives up early once usage has stopped falling for `settle`
+    seconds: then nothing is being released (a browser or game simply holds that memory) and
+    waiting the full timeout before every load would only make each step slower."""
     reserve = int(load_settings().get("llamacpp", {}).get("desktop_reserve_mb", 1200))
     t0 = time.time()
-    while time.time() - t0 < timeout:
-        used, total = _gpu()
+    lowest, since = None, t0
+    while True:
+        g = _gpu()
+        if g is None:
+            return True
+        used, total = g
         if vram_ready(used, total, reserve):
-            return
-        _emit("status", f"waiting for the GPU to free up ({used / 1024:.1f} GB in use)… {time.time() - t0:.0f}s")
-        time.sleep(1)
-    used, total = _gpu()
-    log(f"warning: {used / 1024:.1f} GB of VRAM still in use by something else - the model may load partly on CPU")
+            return True
+        now = time.time()
+        if lowest is None or used < lowest - 50:
+            lowest, since = used, now
+        if now - since >= settle or now - t0 >= timeout:
+            log(f"note: {used / 1024:.1f} GB of VRAM is in use by other programs - loading anyway "
+                "(the model may run partly on the CPU)")
+            return False
+        _emit("status", f"waiting for the GPU to free up ({used / 1024:.1f} GB in use)… {now - t0:.0f}s")
+        time.sleep(poll)
 
 
 def _load_and_wait(model: str, log, timeout: float) -> None:
@@ -187,21 +228,32 @@ def _load_and_wait(model: str, log, timeout: float) -> None:
 
 def ensure_loaded(model: str, log: Callable[[str], None] = print, timeout: float = 900) -> None:
     """Load `model` in the router (it evicts any other model, --models-max 1) and wait until ready.
-    Loads only onto a free GPU, and reloads once if the model still ended up mostly on the CPU."""
+    Loads only onto a free GPU, and reloads once if the model still ended up mostly on the CPU.
+    A plain (non-router) llama-server already has its one model loaded: nothing to do."""
+    listing = _listing()
+    ids = [m["id"] for m in listing.get("data", [])]
+    if not is_router(listing):
+        if ids and model not in ids:
+            log(f"note: this llama-server runs a single model ({', '.join(ids)}) - using it instead of '{model}'")
+        return
     st = _status(model)
     if st == "loaded":
         return
     if st == "missing":
-        raise RuntimeError(f"llama.cpp has no model '{model}' - add it to models.ini")
+        offers = ", ".join(ids) or "no models at all"
+        raise RuntimeError(f"llama.cpp has no model '{model}' - the server offers: {offers}. Pick one of "
+                           "those for this step in the GUI, or add a [" + model + "] section to models.ini "
+                           "and restart llama-server")
+    share = float(load_settings().get("llamacpp", {}).get("min_gpu_share", 0.6))
     for attempt in range(2):
         unload_all(log, force=True)            # also evicts a model another app loaded meanwhile
-        _wait_for_vram(log)
+        was_free = _wait_for_vram(log)
         log(f"loading {model} in llama.cpp…")
         _load_and_wait(model, log, timeout)
-        used, total = _gpu()
-        if placement_ok(used, total):
+        g = _gpu()
+        if g is None or not should_reload(was_free, g[0], g[1], share):
             return
-        log(f"{model} landed mostly on the CPU ({used / 1024:.1f} of {total / 1024:.0f} GB on GPU)"
+        log(f"{model} landed mostly on the CPU ({g[0] / 1024:.1f} of {g[1] / 1024:.0f} GB on GPU)"
             + (" - reloading once" if attempt == 0 else " - continuing (slower)"))
 
 
@@ -222,7 +274,13 @@ def unload_all(log: Callable[[str], None] = print, force: bool = False) -> None:
     if not force and not load_settings().get("llamacpp", {}).get("unload_before_gpu_steps", True):
         return
     try:
-        live = loaded_models(_listing())
+        listing = _listing()
+        if not is_router(listing):
+            if listing.get("data"):
+                log("llama.cpp: a plain llama-server cannot unload its model - if the next GPU step "
+                    "runs out of memory, start it in router mode (README 'Install', step 3)")
+            return
+        live = loaded_models(listing)
         for m in live:
             requests.post(f"{_base()}/models/unload", json={"model": m}, timeout=60)
         t0 = time.time()
@@ -238,7 +296,14 @@ def resolve(spec: str) -> str:
     """normalize_spec against what the router offers right now."""
     if spec.partition(":")[0] not in (LOCAL, "lmstudio"):
         return spec
-    return normalize_spec(spec, [m.split(":", 1)[1] for m in local_models()])
+    try:
+        listing = _listing()
+    except Exception:
+        return normalize_spec(spec, [])
+    ids = [m["id"] for m in listing.get("data", []) if "embed" not in m["id"].lower()]
+    if len(ids) == 1 and not is_router(listing):
+        return f"{LOCAL}:{ids[0]}"             # a plain server answers as its one model
+    return normalize_spec(spec, ids)
 
 
 # --------------------------------------------------------------------------- live I/O
@@ -296,10 +361,20 @@ def _strip_think(text: str) -> str:
     return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
 
 
+def _partial_tag(text: str, tag: str) -> int:
+    """Length of the longest end of `text` that is the start of `tag` (0 if none) - the part
+    to hold back until the next chunk shows whether the tag completes.
+    Invariant T1 (tests/test_llm.py): the answer is the same however the stream is chunked."""
+    for n in range(min(len(tag) - 1, len(text)), 0, -1):
+        if text.endswith(tag[:n]):
+            return n
+    return 0
+
+
 def _stream_local(payload: dict, label: str) -> str:
     """POST a streaming chat completion; forward thinking + answer tokens to the sink."""
     hb = _Heartbeat(label)
-    out, in_think = [], False
+    out, in_think, carry = [], False, ""
     recent, since_check, finish = "", 0, None
     payload = {"max_tokens": token_budget(True), **payload}
     try:
@@ -335,27 +410,23 @@ def _stream_local(payload: dict, label: str) -> str:
                 if not text:
                     continue
                 hb.got_token()
-                # Qwen-style inline <think> ... </think>
+                # Qwen-style inline <think> ... </think>; a tag may arrive split over two chunks
+                text, carry = carry + text, ""
                 while text:
-                    if in_think:
-                        end = text.find("</think>")
-                        if end == -1:
-                            _emit("think", text)
-                            text = ""
-                        else:
-                            _emit("think", text[:end])
-                            text, in_think = text[end + 8:], False
-                    else:
-                        st = text.find("<think>")
-                        if st == -1:
-                            out.append(text)
-                            _emit("output", text)
-                            text = ""
-                        else:
-                            if st:
-                                out.append(text[:st])
-                                _emit("output", text[:st])
-                            text, in_think = text[st + 7:], True
+                    tag = "</think>" if in_think else "<think>"
+                    at = text.find(tag)
+                    if at == -1:
+                        keep = _partial_tag(text, tag)
+                        text, carry = text[:len(text) - keep], text[len(text) - keep:]
+                        if text:
+                            (_emit("think", text) if in_think else (out.append(text), _emit("output", text)))
+                        break
+                    if at:
+                        (_emit("think", text[:at]) if in_think else (out.append(text[:at]), _emit("output", text[:at])))
+                    text, in_think = text[at + len(tag):], not in_think
+            if carry and not in_think:
+                out.append(carry)
+                _emit("output", carry)
     finally:
         hb.stop()
     if finish == "length":
@@ -397,8 +468,10 @@ def _chat_claude(model: str, system: str, user: str) -> str:
 
 def chat(spec: str, system: str, user: str, temperature: float = 0.4,
          log: Callable[[str], None] = print, think: bool = True) -> str:
-    spec = resolve(spec)                      # legacy lmstudio:* ids -> llama.cpp ids
+    asked, spec = spec, resolve(spec)         # legacy lmstudio:* ids -> llama.cpp ids
     provider, _, model = spec.partition(":")
+    if spec != asked and asked.partition(":")[0] == LOCAL:
+        log(f"note: '{asked}' is not on the llama.cpp server - using the closest match '{spec}'")
     think = think and getattr(_tls, "think", True)
     log(f"→ {spec}: prompt {len(system) + len(user):,} chars{'' if think else ' (no thinking)'}")
     if provider == LOCAL:

@@ -12,11 +12,15 @@ Finished/   approved reels: <slug>.mp4 + caption.md, ready to post manually
 
 ## Requirements
 - **Linux** (built and tested on Ubuntu + GNOME; macOS/Windows are not supported - the scripts use
-  `setsid`, `xdg-open`, systemd and CUDA).
+  `setsid` and `xdg-open`, and the installer downloads CUDA builds).
 - An **NVIDIA GPU with 16 GB VRAM** and a working driver (`nvidia-smi` must work), ~60 GB free disk.
-- System packages: `git`, `curl`, `ffmpeg`, `python3`, `fontconfig` and **Kdenlive** (it provides
-  `melt`, used for the final render). On Ubuntu:
-  `sudo apt install git curl ffmpeg python3 fontconfig kdenlive`
+- System packages: `git`, `curl`, `ffmpeg`, `fontconfig`, **Kdenlive**, `melt` (the final render)
+  and **`frei0r-plugins`** (without it the render "succeeds" but the video is black behind the
+  captions). On Ubuntu:
+  `sudo apt install git curl ffmpeg fontconfig kdenlive melt frei0r-plugins`
+  `melt` and `kdenlive` must be on your `PATH`: a Flatpak, Snap or AppImage Kdenlive does not
+  provide them, so install the distro packages. (Python itself is not needed: the installer
+  fetches its own 3.11 / 3.12 with `uv`.)
 - A **llama.cpp `llama-server`** on 127.0.0.1:8080 (step 3 below) - or switch every LLM step to
   Claude (`claude -p`, needs Claude Code installed and logged in) in the GUI.
 
@@ -30,6 +34,11 @@ Finished/   approved reels: <slug>.mp4 + caption.md, ready to post manually
    stops). It installs the Python env (uv), WhisperX, ComfyUI + FLUX.1-schnell, the voice model
    and headless Chromium. It must end with `==> done.` - if it stopped on an error, fix that
    error and run it again. **`./launch.sh` cannot work until setup has finished.**
+   - Not everything is downloaded here: the Whisper model (~3 GB) and its alignment model are
+     fetched the first time **Transcribe** runs, so that first run needs internet too.
+   - **Do not move, rename or copy the ReelStudio folder after setup** (and do not copy it to
+     another machine): the Python environments inside it contain absolute paths. If you have
+     to, delete `.venv` and `vendor/ComfyUI/.venv` and run `./setup.sh` again.
 3. **Start a llama.cpp server** (the LLM for planning, cutting and the overlay check):
    - Download a CUDA build of llama.cpp for Linux from
      <https://github.com/ggml-org/llama.cpp/releases> (`llama-bNNNN-bin-ubuntu-cuda-*-x64.tar.gz`)
@@ -59,7 +68,13 @@ Finished/   approved reels: <slug>.mp4 + caption.md, ready to post manually
    - Optional: to have it start on boot, make it a systemd service named `llama-server`
      (`/etc/systemd/system/llama-server.service` with that command as `ExecStart`, your user as
      `User`, then `sudo systemctl enable --now llama-server`).
-   - No GPU for this? Skip it, and choose a Claude model for every LLM step in the GUI.
+   - No GPU for this? Skip it and, in the GUI, choose a Claude model for **Find Clips, Clip & Cut,
+     Hooks, Overlay Plan and Post Caption**, and set **Overlay Check** to `none` (it only works
+     with a local vision model) and **Overlays** to `none` (FLUX needs the GPU). Transcribe
+     still runs WhisperX; without CUDA it falls back to the CPU, which is much slower.
+   - `llama-server` must run in **router mode** (`--models-preset`, as above). A plain
+     `llama-server -m model.gguf` is not enough: ReelStudio loads and unloads models through
+     the router, and fails with an HTTP 404 on `/models/load` without it.
 4. **Start ReelStudio** - `./launch.sh` opens http://127.0.0.1:8765 in your browser.
    Drop a video into `Inbox/` and press **RUN ALL** (or `./launch.sh --process-inbox`).
 5. Optional: `./install_launcher.sh` adds a **ReelStudio** icon to the desktop and app grid.
@@ -80,10 +95,22 @@ Finished/   approved reels: <slug>.mp4 + caption.md, ready to post manually
 - **The desktop icon does nothing:** it runs without a terminal, so errors are invisible. Run
   `./launch.sh` in a terminal once to see the message.
 - **"llama.cpp server is not answering at http://127.0.0.1:8080":** step 3 above isn't running.
-- **"llama.cpp has no model 'gemma-4'":** the `[section]` name in `models.ini` doesn't match
-  `config/settings.json` - rename one of them, then restart `llama-server`.
+- **A step used a different model than the one you configured:** when the `[section]` name in
+  `models.ini` doesn't match the model name in `config/settings.json`, ReelStudio picks the
+  closest-named model the router offers, without an error (the step's log shows which model
+  ran). Rename one of them, then restart `llama-server`. "llama.cpp has no model '...'" only
+  appears when the router lists no models at all.
+- **The rendered reel is black behind the captions:** `frei0r-plugins` is missing
+  (`sudo apt install frei0r-plugins`), then re-run *Render*.
+- **`[Errno 2] No such file or directory: 'melt'` (or `'ffmpeg'`, `'ffprobe'`):** that system
+  package is not installed or not on `PATH` - see Requirements.
+- **`.venv/bin/uvicorn: cannot execute: required file not found`:** the folder was moved or
+  copied after setup - delete `.venv` and `vendor/ComfyUI/.venv` and run `./setup.sh` again.
 - **"ComfyUI not installed":** `./setup.sh` stopped before the ComfyUI part - re-run it.
-- **Port 8765 already in use:** change `server.port` in `config/settings.json`.
+- **Port 8765 already in use:** `./launch.sh` waits about a minute and then prints "address
+  already in use" from the log. Change `server.port` in `config/settings.json`.
+- **`git pull` refuses because `config/settings.json` changed:** the GUI saves your model and
+  THINK choices into that tracked file. `git stash`, pull, then `git stash pop`.
 
 ## Pipeline (each step = one card in the GUI, with model picker + live log + re-run)
 | # | Step | Model | Writes (in `steps/NN_name/`) |
@@ -127,7 +154,7 @@ each prompt sent, the model's thinking and its reply streaming token by token, p
 `model_io.jsonl`.
 
 LLM choices: any model in your llama.cpp router (its `models.ini`, served by the
-`llama-server` system service on port 8080), or Claude (sonnet/opus/haiku via `claude -p`). Old
+`llama-server` you started in Install step 3, port 8080), or Claude (sonnet/opus/haiku via `claude -p`). Old
 `lmstudio:` names in settings/projects are mapped to the closest llama.cpp model automatically.
 
 ## Fixing mistakes
@@ -141,7 +168,8 @@ LLM choices: any model in your llama.cpp router (its `models.ini`, served by the
 ## Settings — `config/settings.json`
 `target_seconds` (60), `cutting.max_pause`, filler list, overlay spacing (2-5 s), max
 full-screen cutaways, `keys.pexels` (optional free key for more photos), `llamacpp.base_url`
-(http://127.0.0.1:8080). To add a model: add a `[name]` section to models.ini (model + mmproj for vision)
+(http://127.0.0.1:8080). The GUI writes your per-step model and THINK choices into this same
+file (`steps`, `think`). To add a model: add a `[name]` section to models.ini (model + mmproj for vision)
 and restart `llama-server`.
 - `captions`: `y` (vertical centre, 1400 of 1920), `font_size`, `max_words` / `max_chars`
   per line. No bar or box behind the words (black outline only). Captions never move.
@@ -150,6 +178,11 @@ and restart `llama-server`.
   inserts per video.
 - `motion`: `enabled` (animated clips on/off — off = still PNGs + `.ass` subtitles as before),
   `overlays`, `captions` (animate each part separately).
+- `fps` (30), `server.port`, `comfyui.base_url` / `comfyui.autostart`, `split` (long videos:
+  `min_seconds` before a video is split, `max_clips`, clip length `min_raw`-`max_raw`).
+- `llamacpp.unload_before_gpu_steps` (free VRAM before WhisperX / FLUX),
+  `llamacpp.desktop_reserve_mb` (1200: how much VRAM other programs may hold before a model is
+  loaded; raise it if every load waits 90 s), `llamacpp.max_tokens`.
 
 ## Invariants & tests (math first)
 All timing/geometry math lives in pure functions (`app/timing.py`, `app/motion_math.py`, `graphics.place`, `graphics._fit`),
@@ -157,9 +190,18 @@ each with its invariants written in the docstring, e.g. *E1: end_i <= start_(i+1
 screen at a time*, *G2: if any position clears the face, the window clears the face*. Steps only call
 these functions. `tests/test_invariants.py` checks every invariant against hundreds of random inputs
 (Hypothesis), and `tests/test_motion.py` does the same for the motion invariants (frame grid FG, capture
-boxes CB, enter/exit EN, one caption group at a time CG, terminal wrap TW / typing TS-TY) - no GPU, no network:
+boxes CB, enter/exit EN, one caption group at a time CG, terminal wrap TW / typing TS-TY). The other
+files in `tests/` cover the speaker tracking, splitting, overlay rules, LLM helpers and the audit
+trail the same way - no GPU, no network:
 ```
 uv pip install --python .venv/bin/python -r requirements-dev.txt   # once
+.venv/bin/python -m pytest
+```
+The tests do not need the full install (no torch, WhisperX or ComfyUI). On a machine without
+`./setup.sh`, this is enough:
+```
+python3 -m venv .venv
+.venv/bin/pip install fastapi "uvicorn[standard]" requests numpy opencv-python-headless pillow -r requirements-dev.txt
 .venv/bin/python -m pytest
 ```
 New features: write the invariant first, then the property test, then the code.

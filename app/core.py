@@ -194,6 +194,42 @@ BUS = EventBus()
 
 # --------------------------------------------------------------------------- project
 
+class StateError(RuntimeError):
+    """A project's project.json cannot be read, so it will not be changed; the message says what to do."""
+
+
+# project.json is read in ONE place. It is a file the user can edit, copy or lose power on,
+# so it is input, not memory. Invariants (tests/test_backend_robustness.py, R2):
+#   S1  whatever the file holds, `state` is a dict with slug == the folder name, `steps` a
+#       dict of dicts, `status` text and `created` a number - callers never re-check
+#   S2  a file that cannot be read as a JSON object is NEVER written to: the state shown
+#       is {"status": "error", "damaged": True, ...} and update()/step_update() raise
+#   S3  no file yet -> {} (a project being created)
+def read_state(folder: Path, to_change: bool = False) -> dict:
+    path, slug = Path(folder) / "project.json", Path(folder).name
+    if not path.exists():
+        return {}
+    st = read_json(path, None)
+    if not isinstance(st, dict):
+        why = (f"Projects/{slug}/project.json is damaged (not a JSON object). Fix the file, or "
+               "delete it and drop the video into Inbox again - nothing was overwritten.")
+        if to_change:
+            raise StateError(why)
+        return {"slug": slug, "source_name": slug, "status": "error", "damaged": True,
+                "note": why, "steps": {}, "created": 0}
+    st["slug"] = slug
+    steps = st.get("steps")
+    st["steps"] = {k: v for k, v in steps.items() if isinstance(v, dict)} if isinstance(steps, dict) else {}
+    if not isinstance(st.get("status"), str):
+        st["status"] = "error"
+    if isinstance(st.get("created"), bool) or not isinstance(st.get("created"), (int, float)):
+        st["created"] = 0
+    for key, kind in (("notes", list), ("children", dict)):
+        if key in st and not isinstance(st[key], kind):
+            st[key] = kind()
+    return st
+
+
 class Project:
     """A folder in Projects/<slug>/ plus its project.json state file."""
 
@@ -206,11 +242,11 @@ class Project:
     # -- state ---------------------------------------------------------------
     @property
     def state(self) -> dict:
-        return read_json(self.state_path, {}) or {}
+        return read_state(self.dir)
 
     def update(self, **fields: Any) -> dict:
         with self._lock:
-            st = self.state
+            st = read_state(self.dir, to_change=True)
             st.update(fields)
             st["updated"] = time.time()
             write_json(self.state_path, st)
@@ -219,7 +255,7 @@ class Project:
 
     def step_update(self, step: str, **fields: Any) -> None:
         with self._lock:
-            st = self.state
+            st = read_state(self.dir, to_change=True)
             st.setdefault("steps", {}).setdefault(step, {}).update(fields)
             st["updated"] = time.time()
             write_json(self.state_path, st)
@@ -252,4 +288,4 @@ class Project:
     def all() -> list["Project"]:
         out = [Project(d.name) for d in PROJECTS.iterdir()
                if d.is_dir() and (d / "project.json").exists()]
-        return sorted(out, key=lambda p: p.state.get("created", 0), reverse=True)
+        return sorted(out, key=lambda p: p.state["created"], reverse=True)

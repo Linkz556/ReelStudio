@@ -116,7 +116,8 @@ function renderHead() {
   setHtml(head, html`<h1>${projTitle(st)}<span class="red">${st.status === "awaiting_review" ? "!" : st.status === "error" ? "?" : "."}</span></h1>
     <p class="date">${projDate(st)}</p>
     <p class="mono">&gt; ${st.source_name} · ${label(st.status)}${st.current_step && ` · ${st.current_step}`} _
-      <button class="btn small fold-all" data-act="fold-all">${openSet().size ? "COLLAPSE ALL ▲" : "EXPAND ALL ▼"}</button></p>`);
+      <button class="btn small fold-all" data-act="fold-all">${openSet().size ? "COLLAPSE ALL ▲" : "EXPAND ALL ▼"}</button></p>
+    ${st.status === "error" && st.note && html`<p class="mono why">&gt; stopped: ${st.note}</p>`}`);
 }
 
 function buildSteps() {                          // the cards are built once; renderStep only updates them

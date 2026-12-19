@@ -524,3 +524,27 @@ def test_another_site_cannot_read_the_live_stream_or_press_buttons(app):
     ctx.close()
     assert ws == "refused"
     assert stored(app, SLUG)["status"] == before == "awaiting_review"
+
+
+# ------------------------------------------------------------------ why a project stopped
+
+def test_a_project_that_stopped_says_why(open_page, app):
+    seed_project(app.home, "2026-03-01_stopped", status="error", note="settings.local.json is not valid JSON <b>x</b>")
+    page = open_page("2026-03-01_stopped")
+    why = page.locator("#projHead .why")
+    assert "settings.local.json is not valid JSON <b>x</b>" in why.inner_text()      # shown, and as text
+    assert why.locator("b").count() == 0
+    ready = open_page(SLUG)
+    assert ready.locator("#projHead .why").count() == 0                              # only when it stopped
+
+
+def test_a_damaged_project_is_listed_explained_and_left_alone(open_page, app):
+    folder = seed_project(app.home, "2026-03-02_damaged")
+    (folder / "project.json").write_text("{ half a file")
+    page = open_page("2026-03-02_damaged")
+    page.expect_problems = True                                      # the 409 below is the point
+    assert "project.json is damaged" in page.locator("#projHead .why").inner_text()
+    page.once("dialog", lambda d: d.accept("x"))
+    page.get_by_role("button", name="REJECT", exact=True).click()
+    page.locator(".toast.error", has_text="damaged").wait_for()
+    assert (folder / "project.json").read_text() == "{ half a file"

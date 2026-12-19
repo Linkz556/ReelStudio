@@ -303,6 +303,23 @@ def current_slug(slug: str) -> str | None:
     return None
 
 
+def _mark_failed(slug: str, exc: Exception) -> None:
+    """R3: a run that ended for a reason no step caught (settings that cannot be read, a step
+    folder that cannot be made, a full disk) still ends as "error" with the reason on the
+    project and on the step it was at - never left showing "running" with nothing running."""
+    from .tools import explain
+    reason = explain(exc) or str(exc) or type(exc).__name__
+    try:
+        p = Project(current_slug(slug) or slug)
+        step = p.state.get("current_step")
+        if step in STEP_NAMES and p.state["steps"].get(step, {}).get("status") in ("pending", "running"):
+            p.step_update(step, status="error", error=reason, ended=time.time(), activity=None)
+        p.update(status="error", note=reason)
+    except Exception:                       # e.g. project.json itself is damaged: it says so already
+        traceback.print_exc()
+    BUS.publish({"type": "toast", "text": f"{slug} stopped: {reason}"})
+
+
 class JobQueue:
     """One job at a time - the GPU can't share 16 GB between steps anyway.
     Invariants (tests/test_state_and_queue.py):
@@ -356,8 +373,9 @@ class JobQueue:
             try:
                 if slug:                                                  # Q4
                     run_project(Project(slug), start)
-            except Exception:
+            except Exception as e:
                 traceback.print_exc()
+                _mark_failed(slug, e)
             finally:
                 with self._cv:
                     self.current = None

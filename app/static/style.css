@@ -289,3 +289,4 @@ button.link:focus-visible { outline: 3px solid var(--red-ink); }
 .toast.error { background: var(--red); color: #fff; box-shadow: 6px 6px 0 var(--ink); }
 .proj-head .red { color: #FF7A73; }            /* on the dark page background, not on a panel */
 .arts a { display: inline-flex; align-items: center; min-height: 24px; }      /* WCAG 2.5.8 target size */
+.proj-head .why { color: var(--red-ink); overflow-wrap: anywhere; }

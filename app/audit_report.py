@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from .audit import load
+from .core import read_state
 
 FENCE = "````"
 
@@ -121,12 +122,7 @@ def _history(step_dir: Path) -> list[str]:
 def build_report(project_dir: Path) -> str:
     project_dir = Path(project_dir)
     steps = sorted(d for d in (project_dir / "steps").glob("[0-9][0-9]_*") if d.is_dir())
-    state = {}
-    if (project_dir / "project.json").exists():
-        try:
-            state = json.loads((project_dir / "project.json").read_text(encoding="utf-8"))
-        except ValueError:
-            pass
+    state = read_state(project_dir)
     head = [f"# Audit: {project_dir.name}", "",
             f"Generated {time.strftime('%Y-%m-%d %H:%M:%S')}. Status: **{state.get('status', '?')}**."
             + (f" Topic: {state.get('topic')}." if state.get("topic") else ""), "",

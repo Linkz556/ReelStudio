@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import core
 
-from .core import (BUS, FINISHED, INBOX, ROOT, VIDEO_EXT, Project, SettingsError, file_lock,
+from .core import (BUS, FINISHED, INBOX, ROOT, VIDEO_EXT, Project, SettingsError, StateError, file_lock,
                    load_settings, save_settings)
 from .guard import Guard
 from .llm import available_models
@@ -33,17 +33,25 @@ async def _lifespan(_app: FastAPI):
     threading.Thread(target=lambda: _try(ensure_server), daemon=True).start()
     # anything left "running"/"queued" by a stop, crash or restart is really stopped
     for p in Project.all():
-        if p.state.get("status") in ("running", "queued"):
-            for name, s in (p.state.get("steps") or {}).items():
-                if s.get("status") == "running":
-                    p.step_update(name, status="error", error="interrupted (server stopped)",
-                                  ended=p.state.get("updated") or s.get("started"), activity=None)
-            p.update(status="error", current_step=None,
-                     note="interrupted (server stopped) - use Re-run")
+        try:
+            _mark_interrupted(p)
+        except (StateError, OSError) as e:          # one unreadable project must not stop the server
+            print(f"could not tidy up {p.slug}: {e}")
     pusher = asyncio.create_task(_gpu_pusher())
     yield
     pusher.cancel()
     BUS.loop = None
+
+
+def _mark_interrupted(p: Project) -> None:
+    st = p.state
+    if st["status"] not in ("running", "queued"):
+        return
+    for name, s in st["steps"].items():
+        if s.get("status") == "running":
+            p.step_update(name, status="error", error="interrupted (server stopped)",
+                          ended=st.get("updated") or s.get("started"), activity=None)
+    p.update(status="error", current_step=None, note="interrupted (server stopped) - use Re-run")
 
 
 app = FastAPI(title="ReelStudio", lifespan=_lifespan)
@@ -54,6 +62,19 @@ app.add_middleware(Guard, extra_hosts=lambda: load_settings().get("server", {}).
 async def _settings_error(_request, exc: SettingsError):
     """A broken settings file is the user's to fix: say which file and how, not a bare 500."""
     return JSONResponse({"detail": str(exc), "kind": "settings"}, status_code=500)
+
+
+@app.exception_handler(StateError)
+async def _state_error(_request, exc: StateError):
+    """The project's own file is damaged: nothing was changed, and the message says what to do."""
+    return JSONResponse({"detail": str(exc), "kind": "state"}, status_code=409)
+
+
+@app.exception_handler(Exception)
+async def _unexpected(_request, exc: Exception):
+    """A bug. The traceback goes to the server log (uvicorn prints it); the browser gets JSON it
+    can show, with the kind of error but no paths, values or stack."""
+    return JSONResponse({"detail": f"unexpected error ({type(exc).__name__}) - see the server log"}, status_code=500)
 
 
 def _try(fn) -> None:
@@ -74,10 +95,21 @@ async def _gpu_pusher() -> None:
 
 
 def _project(slug: str) -> Project:
-    p = Project(slug)
-    if not p.state_path.exists():
-        raise HTTPException(404, "no such project")
-    return p
+    """The project named in a URL. `slug` is a folder name and nothing else: anything that is not
+    one plain path component (.., a/b, a NUL) or that the disk refuses (5000 characters) is
+    "no such project"."""
+    plain = slug not in (".", "..") and not any(c in slug for c in "/\\\0")
+    try:
+        if not plain or not Project(slug).state_path.is_file():
+            raise HTTPException(404, "no such project")
+    except (OSError, ValueError):
+        raise HTTPException(404, "no such project") from None
+    return Project(slug)
+
+
+def _public(settings: dict) -> dict:
+    """Settings as the browser may see them: API keys stay on the server."""
+    return {k: v for k, v in settings.items() if k != "keys"}
 
 
 def _not_busy(slug: str) -> None:
@@ -142,7 +174,7 @@ def state():
     j = jobs()
     return {
         "steps": [{"name": n, "title": t, "kind": k} for n, t, k in STEPS],
-        "settings": {k: v for k, v in load_settings().items() if k != "keys"},   # API keys stay on the server
+        "settings": _public(load_settings()),
         "inbox": _inbox_videos(),
         "projects": [p.state for p in Project.all()],
         "current": j.current, "queue": j.pending(),
@@ -208,7 +240,7 @@ def set_settings(patch: dict = Body(...)):
             s["target_seconds"] = patch["target_seconds"]
         if "keys" in patch:
             s["keys"] = {**s.get("keys", {}), **patch["keys"]}
-    return _change_settings(change)
+    return _public(_change_settings(change))
 
 
 # ------------------------------------------------------------------ run
@@ -244,8 +276,12 @@ def project(slug: str):
 @app.get("/api/projects/{slug}/file")
 def project_file(slug: str, path: str):
     p = _project(slug)
-    f = (p.dir / path).resolve()
-    if not f.is_relative_to(p.dir.resolve()) or not f.is_file():
+    try:
+        f = (p.dir / path).resolve()
+        inside = f.is_relative_to(p.dir.resolve()) and f.is_file()
+    except (OSError, ValueError):                  # a NUL or a 5000-character name is not a file either
+        inside = False
+    if not inside:
         raise HTTPException(404)
     return FileResponse(f)
 
@@ -313,38 +349,59 @@ def choose_hook(slug: str, hook_id: int = Body(..., embed=True)):
     return {"ok": True}
 
 
+_making: set[tuple[str, int]] = set()      # (source project, clip) being cut right now
+_making_lock = threading.Lock()
+
+
 @app.post("/api/projects/{slug}/clips")
 def make_clips(slug: str, indices: list[int] = Body(..., embed=True)):
-    """Make (more) clips of a long source video: cut each in the background, then queue it."""
+    """Make (more) clips of a long source video: cut each in the background, then queue it.
+    A clip is made once (R6): one that already has a project, or is being cut right now by an
+    earlier request, is left out of the answer."""
     from .clips import make_child
     from .core import read_json
     p = _project(slug)
     if p.state.get("kind") != "source":
         raise HTTPException(400, "not a long source video")
-    sdir, idir = step_path(p, "split"), step_path(p, "ingest")
-    data = read_json(sdir / "split.json") or {}
-    clips = data.get("clips", [])
-    todo = [i for i in dict.fromkeys(indices) if 0 <= i < len(clips) and not clips[i].get("slug")]
+    try:
+        sdir, idir = step_path(p, "split"), step_path(p, "ingest")
+        tr = read_json(step_path(p, "transcribe") / "transcript.json")
+    except FileNotFoundError:
+        tr = None
+    clips = (read_json(sdir / "split.json") or {}).get("clips") if tr else None
+    if not isinstance(tr, dict) or not isinstance(clips, list):
+        raise HTTPException(409, "the clip list of this video is missing or damaged - re-run Find Clips first")
+    fps = load_settings()["fps"]
+    with _making_lock:
+        todo = [i for i in dict.fromkeys(indices) if 0 <= i < len(clips) and isinstance(clips[i], dict)
+                and not clips[i].get("slug") and (slug, i) not in _making]
+        _making.update((slug, i) for i in todo)
     if not todo:
         return {"queued": []}
-    tr = read_json(step_path(p, "transcribe") / "transcript.json")
-    fps = load_settings()["fps"]
 
     def work() -> None:
         for i in todo:
             try:
                 jobs().submit(make_child(p, sdir, idir, tr, clips[i], i, fps))
             except Exception as e:
-                BUS.publish({"type": "toast", "text": f"clip {i + 1} failed: {e}"})
+                BUS.publish({"type": "toast", "text": f"clip {i + 1} failed: {e or type(e).__name__}"})
+            finally:
+                with _making_lock:
+                    _making.discard((slug, i))
         BUS.publish({"type": "project", "slug": p.slug, "state": p.state})
 
     threading.Thread(target=work, daemon=True).start()
     return {"queued": todo}
 
 
+MAX_CAPTION = 50_000       # characters; a post caption is a few hundred
+
+
 @app.post("/api/projects/{slug}/caption")
 def save_caption(slug: str, text: str = Body(..., embed=True)):
     p = _project(slug)
+    if len(text) > MAX_CAPTION:
+        raise HTTPException(400, f"the caption is too long (over {MAX_CAPTION} characters)")
     (p.dir / "caption.md").write_text(text, encoding="utf-8")
     return {"ok": True}
 

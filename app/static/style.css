@@ -378,3 +378,12 @@ dialog#planPlayer::backdrop { background: rgba(0,0,0,.55); }
   .pp-cols video { max-height: 40vh; }
   .pp-body { border-left: 0; border-top: 4px solid var(--ink); }
 }
+
+/* ---------- upload from this device / download to it */
+a.btn { display: inline-block; text-decoration: none; }
+.uploads:empty { display: none; }
+.upload { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px 8px; align-items: center;
+  margin-top: 12px; font-size: 12px; }
+.upload .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.upload .pct { font-weight: 700; color: var(--red-ink); font-variant-numeric: tabular-nums; }
+.upload progress { grid-column: 1 / -1; width: 100%; height: 12px; accent-color: var(--red); }

@@ -9,12 +9,14 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import date, datetime
 from pathlib import Path
 
-from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.requests import ClientDisconnect
 
 from . import core
 
@@ -39,6 +41,7 @@ async def _lifespan(_app: FastAPI):
             _mark_interrupted(p)
         except (StateError, OSError) as e:          # one unreadable project must not stop the server
             print(f"could not tidy up {p.slug}: {e}")
+    _drop_unfinished_uploads()
     tasks = [asyncio.create_task(_gpu_pusher()), asyncio.create_task(_post_scheduler())]
     yield
     for t in tasks:
@@ -189,6 +192,7 @@ def state():
         "steps": [{"name": n, "title": t, "kind": k} for n, t, k in STEPS],
         "settings": _public(load_settings()),
         "inbox": _inbox_videos(),
+        "upload": {"max_bytes": _upload_limit(), "ext": sorted(VIDEO_EXT)},      # the page checks before it sends
         "projects": [p.state for p in Project.all()],
         "current": j.current, "queue": j.pending(),
     }
@@ -492,6 +496,106 @@ def open_inbox():
     return _open_path(INBOX)
 
 
+# ------------------------------------------------------------------ transfer: videos in from another device, reels out
+# The name rules are app/transfer.py (U1-U3, D1); this is the IO. Invariants (tests/test_transfer.py):
+#   T1  a video shows up in Inbox/ only when all of it has arrived: it is written under a hidden
+#       ".upload-*.part" name (never listed, never run) and renamed at the end. An upload that
+#       is cancelled, cut off, too big or refused leaves nothing behind.
+#   T2  an upload never replaces a file: a name that is taken gets " (2)".
+#   T3  the upload is never held in memory: it is streamed to disk chunk by chunk.
+#   T4  nothing a client sends (name, size, body) gives a 5xx or a file outside Inbox/.
+
+_upload_lock = threading.Lock()
+DISK_RESERVE = 2 * 1024 ** 3           # an upload never fills the disk: this much stays free
+
+
+def _upload_limit() -> int:
+    """Largest upload in bytes: settings transfer.max_upload_gb (20 when missing or unusable)."""
+    gb = (load_settings().get("transfer") or {}).get("max_upload_gb")
+    if isinstance(gb, bool) or not isinstance(gb, (int, float)) or not 0 < gb <= 1000:
+        gb = 20
+    return int(gb * 1024 ** 3)
+
+
+def _drop_unfinished_uploads() -> None:
+    """Uploads that were under way when the server stopped (T1)."""
+    try:
+        for part in INBOX.glob(".upload-*.part"):
+            part.unlink(missing_ok=True)
+    except OSError as e:
+        print(f"could not tidy up unfinished uploads: {e}")
+
+
+@app.post("/api/inbox/upload")
+async def upload(request: Request, name: str = ""):
+    """One video from the device the browser runs on, into Inbox/. The request body is the file
+    itself (not a form), so it can be streamed; the file name is the `name` parameter."""
+    from .transfer import free_name, safe_name
+    try:
+        clean = safe_name(name, tuple(sorted(VIDEO_EXT)))                         # T4 (U1)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    limit = _upload_limit()
+    too_big = HTTPException(413, f"the video is too big (over {limit / 1024 ** 3:g} GB) - "
+                                 "raise transfer.max_upload_gb in the settings to allow it")
+    declared = request.headers.get("content-length", "")
+    declared = int(declared) if declared.isdigit() else None
+    if declared is not None and declared > limit:
+        raise too_big
+    part = None
+    try:
+        INBOX.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(INBOX).free < (declared or 0) + DISK_RESERVE:
+            raise HTTPException(413, "not enough free disk space on the ReelStudio computer for this video")
+        part = INBOX / f".upload-{uuid.uuid4().hex}.part"                        # T1
+        size = 0
+        with open(part, "wb") as f:
+            async for chunk in request.stream():                                 # T3
+                size += len(chunk)
+                if size > limit:
+                    raise too_big
+                await asyncio.to_thread(f.write, chunk)
+        if size == 0:
+            raise HTTPException(400, "the upload was empty - send the video file as the request body")
+        if declared is not None and size != declared:
+            raise HTTPException(400, "the upload was cut off - send it again")
+        with _upload_lock:                                                       # T2: two uploads, one name
+            final = INBOX / free_name(clean, [p.name for p in INBOX.iterdir()])
+            part.replace(final)
+    except ClientDisconnect:
+        raise HTTPException(400, "the upload was cancelled") from None
+    except OSError as e:
+        raise HTTPException(409, f"could not save the video ({e.strerror or type(e).__name__})") from None
+    finally:
+        if part is not None:
+            try:
+                part.unlink(missing_ok=True)                                     # T1: gone unless it was renamed
+            except OSError:
+                pass
+    BUS.publish({"type": "inbox"})
+    return {"ok": True, "name": final.name, "size": size}
+
+
+def _as_download(video: Path, title, slug: str) -> FileResponse:
+    """A reel as a file to keep: the browser saves it (attachment) under the reel's title."""
+    from .transfer import download_name
+    return FileResponse(video, media_type="video/mp4", filename=download_name(title, slug))
+
+
+@app.get("/api/projects/{slug}/download")
+def download(slug: str):
+    """The rendered reel of this project, to save on the device that asks."""
+    p = _project(slug)
+    video = p.dir / "render" / f"{slug}.mp4"
+    try:
+        there = video.is_file()
+    except (OSError, ValueError):
+        there = False
+    if not there:
+        raise HTTPException(404, "nothing rendered yet")
+    return _as_download(video, p.state.get("title"), slug)
+
+
 # ------------------------------------------------------------------ post planner
 # Which approved reel goes out on which day: the rules are app/planner.py, this is the IO.
 # Finished/schedule.json is the only record of what was already posted, and a file the user can
@@ -689,8 +793,9 @@ def planner_entry(slug: str = Body(...), platforms: list[str] | None = Body(None
 
 
 @app.get("/api/finished/{slug}/{what}")
-def finished_file(slug: str, what: str):
-    """The approved copy of a reel, for the calendar: its video or a thumbnail."""
+def finished_file(slug: str, what: str, download: bool = False):
+    """The approved copy of a reel, for the calendar: its video or a thumbnail.
+    download=true sends the video as a file to keep, named after the reel."""
     plain = not slug.startswith(".") and not any(c in slug for c in "/\\\0")
     try:
         if not plain or what not in ("video", "thumb"):
@@ -700,6 +805,8 @@ def finished_file(slug: str, what: str):
             raise HTTPException(404)
     except (OSError, ValueError, subprocess.SubprocessError):     # a 5000-character name, no ffmpeg, a hung ffmpeg
         raise HTTPException(404) from None
+    if download is True and what == "video":
+        return _as_download(f, Project(slug).state.get("title"), slug)
     return FileResponse(f)
 
 

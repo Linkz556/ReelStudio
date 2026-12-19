@@ -111,5 +111,9 @@
       "x"
     ],
     "note": "post planner: approved reels fill the next free day (per_day reels a day, posted at post_time)"
+  },
+  "transfer": {
+    "max_upload_gb": 20,
+    "note": "UPLOAD VIDEO in the GUI: the largest video another device may send into Inbox/"
   }
 }

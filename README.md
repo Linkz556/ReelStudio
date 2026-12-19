@@ -265,6 +265,25 @@ it is damaged (a bad hand edit, a power cut) ReelStudio does not replace it: the
 so, nothing is posted, and everything else keeps working. Fix the file, or delete it to start the
 calendar again. Rules: `app/planner.py` (FS1, SY1-SY7, MO1-MO3, WI1-WI2, SE1, DU1-DU2, EN1, CF1).
 
+## From your phone or another computer
+ReelStudio runs on one computer; any device that can open its page can send it footage and take
+finished reels away. (To open the page from other devices, see `server.host` / `server.allowed_hosts`
+under Settings - or put it on a private network such as Tailscale, e.g.
+`tailscale serve --bg --https=8765 http://127.0.0.1:8765` plus the machine's tailnet name in
+`allowed_hosts`.)
+
+- **Send a video in:** INBOX -> **UPLOAD VIDEO**. Pick one or more videos (on a phone: from the
+  photo library or the camera). Each shows its progress and can be cancelled; when it has arrived
+  completely it appears in the Inbox list, ready for RUN. A video is never half there: it is
+  written under a hidden name and renamed at the end. A name that is already taken becomes
+  `name (2)`. Limit: `transfer.max_upload_gb` in the settings (20 GB).
+- **Take a reel out:** **DOWNLOAD** in the review panel (the current render) and in the post
+  planner's reel dialog (the approved copy). The file is named after the reel's title. On an
+  iPhone it lands in Files > Downloads; to put it in Photos, open it there and choose
+  Share > Save Video.
+
+Keep the page open while a video uploads - closing it cancels the upload (the browser asks first).
+
 ## Fixing mistakes
 - **In Kdenlive:** "Open in Kdenlive" in the GUI → edit → render from Kdenlive, or save and
   re-run *Render* in ReelStudio (it renders the saved .kdenlive). Re-running any step
@@ -331,6 +350,7 @@ folders. Parts that need a tool this machine lacks (melt, Chromium, bash) are sk
 | `test_gui_interactions.py` (`-m browser`) | **Every interaction, including when things go wrong**: failed saves, Cancel, double clicks, a late answer for another project, server pushes while typing, hostile text in project files, hand-edited `cuts.json`, keyboard-only use, focus in the live dialog, contrast, 320 px width, no outside hosts. Written to `docs/testing/frontend-test-agent.md`. |
 | `test_planner.py`, `test_planner_api.py` | The **post planner**: its scheduling rules against random schedules, then the routes on the real server - approve, move, platforms, posting when due (with a fake uploader; nothing is ever sent), unapprove; a damaged `schedule.json` is never overwritten and nothing is posted from it; bad requests and settings give a reason, not a 5xx. |
 | `test_gui_planner.py` (`-m browser`) | The POST PLANNER tab in headless Chromium: the calendar, keyboard-only use, drag and drop, failed saves put the control back, hostile text, a calendar that cannot load, contrast, 320 px width, no outside hosts. |
+| `test_transfer.py`, `test_gui_transfer.py` (`-m browser`) | **Videos in from another device, reels out**: upload names against random text (always one plain video file inside `Inbox/`), an upload arrives whole or not at all (cancelled, cut off, too big, disk full), never replaces a file, another site cannot upload; downloads carry the reel's title. In the browser: pick, progress, cancel, refusals, download from review and from the planner, 320 px. |
 | `test_server_guard.py` | The server answers only its own page: other sites cannot press buttons or read the live stream, unknown host names are refused, hardening headers on every response, one video = one project. |
 | `test_backend_robustness.py` | **The back end when its inputs are wrong**: every route fuzzed with malformed paths and bodies (no 5xx), a damaged `project.json` is never overwritten and never stops the server, a failed job always ends as "error" with the reason, an interrupted move of raw footage is finished on the next run, odd ffprobe / image-API answers, oversized downloads, one clip made once. Written to `docs/testing/backend-test-agent.md`. |
 | `test_launcher.py`, `test_scripts.py` (`-m scripts`), `test_doctor.py` | Starting and stopping the server; `setup.sh` / `launch.sh` / `stop.sh` / `install_launcher.sh` in a sandbox with stub programs (re-runs, half-finished installs, failed downloads, paths with spaces); every doctor check. |

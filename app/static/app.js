@@ -54,7 +54,7 @@ const openIn = async (path, body) => {          // where there is no desktop ope
 };
 
 // ---------------------------------------------------------------- state
-let S = { steps: [], projects: [], inbox: [], settings: {} };
+let S = { steps: [], projects: [], inbox: [], settings: {}, upload: {} };
 let MODELS = { llm: [], transcribe: [], image: [] };
 let selected = null;
 let detail = null;           // {state, logs, caption} of the selected project
@@ -298,6 +298,7 @@ function reviewHtml(st, cutsJson, hooksJson) {
       <button class="btn ghost" id="reject" data-act="reject">REJECT</button>
       <button class="btn" id="openKd" data-act="open" data-what="kdenlive">OPEN IN KDENLIVE</button>
       <button class="btn" id="openFolder" data-act="open" data-what="project_folder">OPEN FOLDER</button>
+      ${rendered && html`<a class="btn" id="download" download href="/api/projects/${encodeURIComponent(st.slug)}/download" title="save this reel on this device">DOWNLOAD ⤓</a>`}
     </div>
     ${hooks && html`<h2>Hook</h2><div class="hooks">${hooks.map((h) => html`
       <label class="hook ${h.id === st.selected_hook && "sel"}"><input type="radio" name="hook" value="${h.id}" ${raw(h.id === st.selected_hook ? "checked" : "")}>
@@ -413,6 +414,83 @@ $("#runAll").addEventListener("click", (e) => act(e.currentTarget, async () => {
 }));
 $("#openInbox").addEventListener("click", (e) => act(e.currentTarget, () => openIn("/api/open_inbox", {})));
 
+// ---------------------------------------------------------------- upload: videos from this device into the Inbox
+// One file at a time (a phone on Wi-Fi sends one big video better than three at once), each with
+// its progress and a cancel button. The page checks type and size before sending: a server that
+// refuses a big upload half way can only drop the connection, and then there is no reason to show.
+const UP = { items: [], busy: false, xhr: null };
+const megabytes = (n) => (n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(1)} GB` : `${Math.max(1, Math.round(n / 1024 ** 2))} MB`);
+function uploadProblem(file) {
+  const ext = Array.isArray(S.upload?.ext) ? S.upload.ext : [], max = num(S.upload?.max_bytes);
+  if (ext.length && !ext.some((e) => file.name.toLowerCase().endsWith(e))) return `not a video ReelStudio can read (${ext.map((e) => e.slice(1)).join(", ")})`;
+  if (!file.size) return "the file is empty";
+  if (max && file.size > max) return `too big (${megabytes(file.size)}; the limit is ${megabytes(max)})`;
+  return "";
+}
+function sendFile(u) {
+  return new Promise((resolve, reject) => {
+    const xhr = UP.xhr = new XMLHttpRequest();
+    xhr.open("POST", `/api/inbox/upload?name=${encodeURIComponent(u.file.name)}`);
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) { u.pct = e.loaded / e.total; uploadTick(); } };
+    xhr.onload = () => {
+      let data = null;
+      try { data = JSON.parse(xhr.responseText); } catch { /* not JSON */ }
+      if (xhr.status >= 200 && xhr.status < 300 && data?.name) return resolve(data);
+      const d = data?.detail;
+      reject(new Error(typeof d === "string" ? d : `the upload failed (${xhr.status})`));
+    };
+    xhr.onerror = () => reject(new Error("the upload was interrupted - is ReelStudio still reachable?"));
+    xhr.onabort = () => reject(new Error("cancelled"));
+    xhr.send(u.file);
+  });
+}
+function uploadTick() {                          // progress touches two nodes, not the whole list
+  const u = UP.items[0], row = $("#uploads .upload");
+  if (!u || !row) return;
+  $("progress", row).value = Math.round(u.pct * 100);
+  $(".pct", row).textContent = `${Math.round(u.pct * 100)}%`;
+}
+function drawUploads() {
+  setHtml($("#uploads"), html`${UP.items.map((u, i) => html`<div class="upload">
+    <span class="name" title="${u.file.name}">${u.file.name}</span><span class="pct">${i ? "waiting" : "0%"}</span>
+    <button class="btn small" data-cancel="${i}" aria-label="cancel upload of ${u.file.name}">✕</button>
+    <progress max="100" value="0" aria-label="upload of ${u.file.name}"></progress></div>`)}`);
+  uploadTick();
+}
+async function pumpUploads() {                   // never throws: every outcome is a toast
+  if (UP.busy) return;
+  UP.busy = true;
+  let sent = 0;
+  while (UP.items.length) {
+    const u = UP.items[0];
+    drawUploads();
+    try { const r = await sendFile(u); sent++; toast(`uploaded: ${r.name}`); }
+    catch (e) { toast(u.cancelled ? `cancelled: ${u.file.name}` : `${u.file.name}: ${e.message}`, !u.cancelled); }
+    UP.xhr = null;
+    UP.items.shift();
+  }
+  UP.busy = false;
+  drawUploads();
+  if (sent) loadState().catch(() => {});
+}
+function queueUploads(files) {
+  for (const file of files) {
+    const why = uploadProblem(file);
+    if (why) toast(`${file.name}: ${why}`, true); else UP.items.push({ file, pct: 0, cancelled: false });
+  }
+  pumpUploads();
+}
+$("#uploadBtn").addEventListener("click", () => $("#uploadPick").click());
+$("#uploadPick").addEventListener("change", (e) => { queueUploads([...e.target.files]); e.target.value = ""; });   // the same file can be picked again
+$("#uploads").addEventListener("click", (e) => {
+  const ctl = e.target.closest("[data-cancel]");
+  if (!ctl) return;
+  const i = Number(ctl.dataset.cancel), u = UP.items[i];
+  if (!u) return;
+  if (i === 0 && UP.xhr) { u.cancelled = true; UP.xhr.abort(); } else { UP.items.splice(i, 1); drawUploads(); toast(`cancelled: ${u.file.name}`); }
+});
+addEventListener("beforeunload", (e) => { if (UP.items.length) e.preventDefault(); });      // leaving would lose the upload
+
 // ---------------------------------------------------------------- live events from the server
 let refreshTimer = null;
 const refreshSoon = () => { clearTimeout(refreshTimer); refreshTimer = setTimeout(() => loadState().catch(() => {}), 400); };
@@ -421,6 +499,7 @@ const EVENTS = {
   gpu: drawGpu,
   io: onIo,
   toast: (ev) => toast(ev.text),
+  inbox: () => refreshSoon(),                    // a video arrived from another device
   renamed(ev) {
     if (selected === ev.old) { selected = ev.new; detail = null; }
     if (liveSlug === ev.old) liveSlug = ev.new;

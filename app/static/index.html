@@ -28,8 +28,11 @@
         <div class="row">
           <button class="btn red" id="runAll">RUN ALL ↵</button>
           <button class="btn" id="openInbox">OPEN FOLDER</button>
+          <button class="btn" id="uploadBtn" title="send videos from this device to the Inbox">UPLOAD VIDEO ⤒</button>
         </div>
-        <p class="hint">&gt; drop one-topic footage in <code>ReelStudio/Inbox</code> _</p>
+        <input type="file" id="uploadPick" accept="video/*,.mp4,.mov,.mkv,.m4v,.webm,.avi" multiple hidden>
+        <div id="uploads" class="uploads"></div>
+        <p class="hint">&gt; drop one-topic footage in <code>ReelStudio/Inbox</code>, or upload it from this device _</p>
       </div>
     </section>
     <section class="win">
@@ -81,7 +84,8 @@
           <label for="ppDay">Day</label><input type="date" id="ppDay">
           <label for="ppTime">Time</label><input type="time" id="ppTime">
         </div>
-        <div class="row"><button class="btn small" id="ppUnapprove" title="take it off the calendar and back to review">UNAPPROVE ↺</button></div>
+        <div class="row"><a class="btn small" id="ppDownload" download title="save this reel on this device">DOWNLOAD ⤓</a>
+          <button class="btn small" id="ppUnapprove" title="take it off the calendar and back to review">UNAPPROVE ↺</button></div>
         <p class="pp-cap" id="ppCap"></p>
       </div>
     </div>

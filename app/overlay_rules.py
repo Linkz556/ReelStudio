@@ -290,3 +290,42 @@ def named_things(spoken: str) -> list[str]:
         sentence_start = raw.rstrip()[-1:] in ".!?" if raw else sentence_start
     flush()
     return out
+
+
+# ------------------------------------------------------------------ full-screen cutaways
+# A full-screen picture is the biggest attention grab in a reel, so it has to be a sharp,
+# clearly relevant photo that survives being cropped to the 9:16 screen.
+#   FW1  screenshots, diagrams, terminals and text-heavy pictures are never full-screen
+#        (cropping to 9:16 slices their text off).
+#   FW2  the 9:16 crop is at least FULL_MIN_W px wide (stretched at most 1080/720 = 1.5x - sharp).
+#   FW3  the crop keeps at least FULL_MIN_KEEP of the picture's width (the subject isn't cut off:
+#        wide landscape photos fail).
+#   FW4  the image check found it clearly on topic and readable: title match >= FULL_MIN_MATCH,
+#        speech match >= FULL_MIN_MATCH - 2, clarity >= FULL_MIN_CLARITY, no flaws.
+#   FW5  monotone: a bigger picture with the same shape and verdict is never less worthy.
+FULL_MIN_W, FULL_MIN_KEEP, FULL_MIN_MATCH, FULL_MIN_CLARITY = 720, 0.55, 8, 7
+
+
+def full_crop_width(w: int, h: int) -> float:
+    """Width of the largest 9:16 crop of a w x h picture."""
+    return min(w, h * 9 / 16)
+
+
+def full_worthy(w: int, h: int, verdict: dict | None, kind: str = "") -> tuple[bool, str]:
+    """(ok, reason) - may this picture fill the whole screen? FW1-FW5."""
+    v = verdict or {}
+    if kind in ("screenshot", "diagram", "terminal") or v.get("text_heavy"):
+        return False, "text/screenshot - would be cropped"                          # FW1
+    if w <= 0 or h <= 0:
+        return False, "no picture"
+    cw = full_crop_width(w, h)
+    if cw < FULL_MIN_W:
+        return False, f"too small for full screen ({w}x{h})"                       # FW2
+    if cw / w < FULL_MIN_KEEP:
+        return False, f"too wide - a 9:16 crop keeps only {cw / w:.0%} of it"        # FW3
+    if v.get("flaws") or v.get("slop"):
+        return False, "has flaws"                                                   # FW4
+    tm, sm, cl = (int(v.get(k, 0) or 0) for k in ("title_match", "speech_match", "quality"))
+    if tm < FULL_MIN_MATCH or sm < FULL_MIN_MATCH - 2 or cl < FULL_MIN_CLARITY:
+        return False, f"not a strong enough match for full screen (title {tm}, speech {sm}, clarity {cl})"  # FW4
+    return True, "sharp, relevant, fits 9:16"

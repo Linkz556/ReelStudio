@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .. import audit
 from ..llm import chat_json, unload_all, vision_json
-from ..overlay_rules import clean_diagram, is_echo, named_things, short_title, uncovered
+from ..overlay_rules import full_worthy, clean_diagram, is_echo, named_things, short_title, uncovered
 from ..timing import out_to_src
 from .overlays import Pool, gather, write_prompts
 
@@ -148,6 +148,17 @@ def _diagram_retry(ctx, spec: str, failed: list[dict], report: dict) -> None:
         ctx.log(f'#{s["index"]} ✓ "{s["title"]}" diagram ({dspec.get("type")})')
         audit.decision(f'#{s["index"]} fallback diagram', dspec.get("type"),
                        "no image passed; this diagram passes the value rules", "CD1-CD6", spec=dspec)
+
+
+def _full_ok(c: dict, root: Path) -> tuple[bool, str]:
+    """full_worthy (FW1-FW5) for a checked candidate; `root` = the project folder."""
+    from PIL import Image
+    try:
+        w, h = Image.open(root / c["path"]).size
+    except Exception:
+        return False, "picture could not be opened"
+    kind = c.get("source") if c.get("source") in ("screenshot", "diagram") else c.get("kind", "")
+    return full_worthy(w, h, c.get("verdict"), kind)
 
 
 def _face_boxes(ctx, tl: dict, slots: list[dict]) -> None:
@@ -388,6 +399,9 @@ def run(ctx) -> None:
                 report["judgments"].append({"index": s["index"], "title": s["title"], "candidate": c["path"], **v})
         for s in batch:
             ok = [c for c in s["candidates"] if c.get("verdict", {}).get("pass")]
+            if s["layout"] == "full":          # a full-screen slot prefers a picture fit to fill it (FW1-FW5)
+                fit = [c for c in ok if _full_ok(c, ctx.project.dir)[0]]
+                ok = fit or ok
             s["pick"] = max(ok, key=lambda c: c["verdict"]["score"]) if ok else None
 
     judge(slots)
@@ -453,6 +467,14 @@ def run(ctx) -> None:
                        "rescued near miss (see above)", None, score=c.get("verdict", {}).get("score"),
                        source=c.get("source"), url=c.get("url"), start=s["start"], end=s["end"], layout=s["layout"])
         img = Image.open(ctx.project.dir / c["path"]).convert("RGB")
+        if s["layout"] == "full":
+            fit, why = _full_ok(c, ctx.project.dir)
+            audit.decision(f'#{s["index"]} full screen "{s["title"]}"', "kept full screen" if fit else "shown in a window",
+                           why, "full_worthy FW1-FW5", size=list(img.size), source=c.get("source"))
+            if not fit:                      # still shown - in a window, where it reads well
+                ctx.log(f'#{s["index"]} "{s["title"]}" not good enough for full screen ({why}) - shown in a window')
+                s["layout"] = "top"
+                s["rect"] = list(graphics.place("top", tuple(s["face"]) if s.get("face") else None))
         layer = out_dir / f"{s['index']:02d}.png"
         graphics.overlay_canvas(img, s["layout"], s["title"], tuple(s["rect"]) if s.get("rect") else None).save(layer)
         kept.append({k: s.get(k) for k in ("index", "start", "end", "layout", "rect", "face", "kind", "query", "prompt",

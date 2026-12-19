@@ -39,7 +39,10 @@ The speaker's face is in the middle; captions are in the lower third.
 For each overlay give:
 - start, end: seconds (show 1.5-4s; the first overlay can start at 0.5s)
 - layout: one of {layouts}. "full" = full-screen cutaway: use it at most {maxfull} times,
-  only at a big moment, max 2s. Sometimes (not always) two overlays overlap: then use
+  only at a big moment, max 2s. A full-screen picture is the biggest attention grab in the reel:
+  use it ONLY for one concrete, instantly recognisable thing that is named right then (a person,
+  a product, a place, a striking object) - kind "web" with its exact name or kind "ai" with a
+  vivid photo prompt. Never full for a diagram, screenshot, terminal, text or an abstract idea. Sometimes (not always) two overlays overlap: then use
   top_left + top_right, or mid_left + mid_right.
 - kind:
   "diagram" - an explanatory graphic with real text: the best choice for analogies, comparisons,
@@ -160,6 +163,8 @@ def _enforce(items: list[dict], dur: float, cfg: dict, log, words: list[dict] | 
                 continue
             if layout == "full":
                 layout = "top"
+        if kind == "screenshot" and layout == "full":     # FW1: a page cropped to 9:16 loses its text
+            layout = "top"
         query = o.get("query", "")
         if kind in ("ai", "web"):
             # a specific thing is named (Sam Altman, LM Studio, RTX 5080): show THAT thing, found on
@@ -172,9 +177,7 @@ def _enforce(items: list[dict], dur: float, cfg: dict, log, words: list[dict] | 
                                "the speech names a specific thing - show that thing, not a generic image",
                                "named_things NT1-NT4", was_kind=kind, was_query=query, spoken=spoken)
                 log(f'overlay at {s:.1f}s: names "{name}" -> web search for it (was {kind} {query!r})')
-                kind, query = "web", name
-                if layout == "full":
-                    layout = "top"
+                kind, query = "web", name     # may stay full: overlay_check keeps it full only if FW1-FW5 hold
         key = ("|".join(l["text"] for l in lines) if lines else diagram_key(spec) if spec else
                (query or o.get("prompt") or o.get("url") or "")).strip().lower()
         if not key or key in seen:

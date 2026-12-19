@@ -207,3 +207,41 @@ def test_named_things_examples():
     assert named_things("I run LM Studio on an RTX 5080. NVIDIA wins.") == ["LM Studio", "RTX 5080", "NVIDIA"]
     assert named_things("The GPU and the AI matter.") == []
     assert named_things("models are like choosing your class in a game") == []              # NT3
+
+
+# ---------------------------------------------------------------- full-screen gate FW1-FW5
+from app.overlay_rules import FULL_MIN_KEEP, FULL_MIN_W, full_crop_width, full_worthy
+
+GOOD = {"title_match": 9, "speech_match": 8, "quality": 8, "flaws": []}
+verdicts = st.fixed_dictionaries({"title_match": st.integers(0, 10), "speech_match": st.integers(0, 10),
+                                  "quality": st.integers(0, 10), "text_heavy": st.booleans(),
+                                  "flaws": st.lists(st.just("deformed"), max_size=1)})
+sizes = st.integers(100, 6000)
+kinds = st.sampled_from(["ai", "web", "screenshot", "diagram", "terminal", ""])
+
+
+@given(sizes, sizes, verdicts, kinds)
+def test_FW1_to_FW4(w, h, v, kind):
+    ok, why = full_worthy(w, h, v, kind)
+    if ok:
+        assert kind not in ("screenshot", "diagram", "terminal") and not v["text_heavy"]       # FW1
+        cw = full_crop_width(w, h)
+        assert cw >= FULL_MIN_W and 1080 / cw <= 1.5 + 1e-9                                       # FW2
+        assert cw / w >= FULL_MIN_KEEP                                                            # FW3
+        assert v["title_match"] >= 8 and v["speech_match"] >= 6 and v["quality"] >= 7 and not v["flaws"]  # FW4
+    assert isinstance(why, str) and why
+
+
+@given(sizes, sizes, verdicts, kinds, st.floats(1.0, 4.0))
+def test_FW5_bigger_never_worse(w, h, v, kind, k):
+    if full_worthy(w, h, v, kind)[0]:
+        assert full_worthy(int(w * k), int(h * k), v, kind)[0]
+
+
+def test_FW_examples():
+    assert full_worthy(768, 1344, GOOD, "ai")[0]                 # FLUX portrait: sharp, fits
+    assert full_worthy(1920, 1914, GOOD, "web")[0]               # square photo keeps 56%
+    assert not full_worthy(640, 480, GOOD, "web")[0]             # the 640x480 photo stretched 4x
+    assert not full_worthy(1920, 1440, GOOD, "web")[0]           # landscape: crop keeps 42%
+    assert not full_worthy(1650, 1950, GOOD, "screenshot")[0]    # a web page
+    assert not full_worthy(1200, 1800, {**GOOD, "title_match": 6}, "web")[0]   # only loosely on topic

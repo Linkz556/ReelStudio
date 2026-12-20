@@ -26,7 +26,8 @@ FONTS = ASSETS / "fonts"
 for d in (INBOX, PROJECTS, FINISHED, STATE_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
-VIDEO_EXT = {".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi"}
+VIDEO_EXT = {".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi",
+             ".insv", ".lrv"}       # Insta360 X-series: 360 footage + its low-resolution proxy (app/insta360.py)
 
 
 # --------------------------------------------------------------------------- files
@@ -272,7 +273,10 @@ class Project:
         return str(Path(path).resolve().relative_to(self.dir.resolve()))
 
     @staticmethod
-    def create(source: Path) -> "Project":
+    def create(source: Path, insta360: dict | None = None) -> "Project":
+        """A new queued project for the video `source`. insta360: the files of an Insta360
+        recording ({"masters": [...], "proxy": name or None, ...}, names beside `source`) - the
+        ingest step moves all of them and stitches them into one 360 video."""
         base = time.strftime("%Y-%m-%d") + "-" + slugify(source.stem)
         slug, n = base, 2
         while (PROJECTS / slug).exists():
@@ -281,7 +285,7 @@ class Project:
         p.dir.mkdir(parents=True)
         p.update(slug=slug, source_name=source.name, source_path=str(source),
                  status="queued", created=time.time(), steps={}, selected_hook=None,
-                 notes=[])
+                 notes=[], **({"insta360": insta360} if insta360 else {}))
         return p
 
     @staticmethod

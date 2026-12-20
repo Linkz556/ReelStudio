@@ -54,7 +54,7 @@ const openIn = async (path, body) => {          // where there is no desktop ope
 };
 
 // ---------------------------------------------------------------- state
-let S = { steps: [], projects: [], inbox: [], settings: {}, upload: {} };
+let S = { steps: [], projects: [], inbox: [], inbox_info: {}, inbox_waiting: [], settings: {}, upload: {} };
 let MODELS = { llm: [], transcribe: [], image: [] };
 let selected = null;
 let detail = null;           // {state, logs, caption} of the selected project
@@ -93,8 +93,12 @@ function projDate(st) {
   return d.toLocaleDateString([], { weekday: "short", year: "numeric", month: "short", day: "numeric" }).toUpperCase();
 }
 function renderLists() {
-  setHtml($("#inbox"), S.inbox.length ? html`${S.inbox.map((f) => html`<li><span title="${f}">${f}</span>
-      <button class="btn small" data-run="${f}" aria-label="Run ${f}">RUN</button></li>`)}`
+  // an Insta360 recording is one line for all of its files (VID [+VID] [+LRV]); the badge says which
+  const info = (f) => (S.inbox_info || {})[f], waiting = Array.isArray(S.inbox_waiting) ? S.inbox_waiting : [];
+  setHtml($("#inbox"), S.inbox.length || waiting.length ? html`${S.inbox.map((f) => html`<li><span title="${info(f) ? info(f).files.join("\n") : f}">${f}${
+        info(f) ? html` <em class="tag360">${info(f).badge}</em>` : false}</span>
+      <button class="btn small" data-run="${f}" aria-label="Run ${f}">RUN</button></li>`)}${waiting.map((w) => html`<li class="waiting">
+      <span title="${w.why}">${w.name} <em class="tag360">${w.why}</em></span></li>`)}`
     : html`<li class="empty"><span class="hint">empty — record something</span></li>`);
   setHtml($("#projects"), S.projects.length ? html`${S.projects.map((p) => html`<li>
       <button class="proj ${p.slug === selected && "sel"}" data-slug="${p.slug}" aria-current="${p.slug === selected}" title="${p.slug}">

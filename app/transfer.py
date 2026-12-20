@@ -12,12 +12,17 @@ Invariants
   U2  safe_name is idempotent: safe_name(safe_name(x)) == safe_name(x).
   U3  free_name(name, taken) is not in `taken` (compared without case, as Windows and macOS
       disks do), keeps name's extension, and is `name` itself whenever that is free.
+  U4  an Insta360 file (.insv / .lrv) is stored under the name it was sent with or not at all:
+      safe_name leaves a camera-written name alone, and upload_name never adds " (2)" to one -
+      the camera's files are paired by name (app/insta360.py), so a renamed one loses its
+      partner. A name that is taken raises NameTaken.
   D1  download_name(title, slug) is one plain file name ending in ".mp4", never empty, at
       most MAX_NAME_BYTES bytes, whatever the title is.
 """
 from __future__ import annotations
 
-VIDEO_EXT = (".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi")      # the same set as core.VIDEO_EXT
+VIDEO_EXT = (".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi", ".insv", ".lrv")      # the same set as core.VIDEO_EXT
+PAIRED_EXT = (".insv", ".lrv")          # Insta360: files that belong together by name (U4)
 MAX_NAME_BYTES = 200          # under the 255-byte limit of every common filesystem, with room for " (2)"
 _FORBIDDEN = '<>:"|?*/\\'
 
@@ -58,6 +63,20 @@ def free_name(name: str, taken) -> str:
     while f"{stem} ({n}).{ext}".lower() in low:
         n += 1
     return f"{stem} ({n}).{ext}"
+
+
+class NameTaken(ValueError):
+    """The upload would need another name, and its kind of file must keep the one it has (U4)."""
+
+
+def upload_name(name: str, taken) -> str:
+    """U3/U4: the name an upload is stored under, next to the files in `taken`."""
+    if not name.lower().endswith(PAIRED_EXT):
+        return free_name(name, taken)
+    if name.lower() in {t.lower() for t in taken}:
+        raise NameTaken(f"{name} is already in the Inbox. Insta360 files are paired by their names, so it is "
+                        "not renamed - run or remove the one in the Inbox first, then send it again")
+    return name
 
 
 def download_name(title, slug) -> str:

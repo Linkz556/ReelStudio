@@ -258,3 +258,81 @@ def test_a_download_of_something_that_is_not_a_reel_is_not_found(http, slug):
     assert http.get(f"/api/projects/{slug}/download").status_code == 404
     assert http.get(f"/api/finished/{slug}/video", params={"download": "true"}).status_code == 404
     assert http.get("/api/finished/x/video", params={"download": "maybe"}).status_code == 422
+
+
+# ------------------------------------------------------------------ Insta360 files keep the camera's names (U4)
+
+from hypothesis import assume
+
+from app.insta360 import InstaName, format_name, group_files, parse_name
+from app.transfer import NameTaken, upload_name
+
+_digits = lambda n: st.text("0123456789", min_size=n, max_size=n)
+insta_names = st.builds(InstaName, st.sampled_from(["VID", "LRV"]), _digits(8), _digits(6), st.integers(0, 1),
+                        st.integers(0, 1), st.integers(0, 99999), st.sampled_from([".insv", ".lrv"]),
+                        st.sampled_from([0, 0, 2, 17])).map(format_name)
+
+
+@given(insta_names, st.lists(st.one_of(names, insta_names), max_size=5))
+def test_U4_an_insta360_name_is_stored_as_it_is_or_not_at_all(name, others):
+    assert safe_name(name) == name and safe_name(name.upper()).lower() == name.lower()   # the camera's name survives
+    assert parse_name(safe_name(name.upper())) == parse_name(name)
+    taken = set(others)
+    try:
+        assert upload_name(name, taken) == name and name.lower() not in {t.lower() for t in taken}
+    except NameTaken as e:
+        assert name.lower() in {t.lower() for t in taken} and name in str(e)
+
+
+@given(names, st.lists(names, max_size=5))
+def test_U3_other_videos_still_get_a_free_name(name, others):
+    try:
+        name = safe_name(name)
+    except ValueError:
+        return
+    assume(not name.endswith((".insv", ".lrv")))
+    assert upload_name(name, others) == free_name(name, others)
+
+
+VID, LRV = "VID_20261220_143000_00_001.insv", "LRV_20261220_143000_01_001.lrv"
+X3 = ["VID_20261220_150000_00_002.insv", "VID_20261220_150000_10_002.insv", "LRV_20261220_150000_01_002.lrv"]
+
+
+def test_insta360_uploads_keep_their_names_and_pair_up_in_the_inbox(http):
+    assert send(http, VID, b"master").json()["name"] == VID
+    assert send(http, LRV.upper(), b"proxy").json()["name"] == LRV.upper()[:-4] + ".lrv"   # only the extension is lowered
+    state = http.get("/api/state").json()
+    assert state["inbox"] == [VID] and state["upload"]["ext"].count(".insv") == 1 and ".lrv" in state["upload"]["ext"]
+    assert state["inbox_info"][VID]["badge"] == "360° · VID+LRV" and len(state["inbox_info"][VID]["files"]) == 2
+    r = send(http, VID, b"again")                                               # T2/U4: refused, never renamed
+    assert r.status_code == 409 and "paired" in r.json()["detail"]
+    assert (http.ws.inbox / VID).read_bytes() == b"master" and len(inbox(http.ws)) == 2    # and no .part left behind
+
+
+def test_one_insta360_recording_is_one_project(http, no_jobs):
+    for name in [VID, LRV, *X3, "LRV_20261220_160000_01_003.lrv", "VID_20261220_170000_10_004.insv", "plain.mp4",
+                 "renamed.insv"]:
+        (http.ws.inbox / name).write_bytes(b"x")
+    state = http.get("/api/state").json()
+    assert state["inbox"] == ["LRV_20261220_160000_01_003.lrv", VID, X3[0], "plain.mp4", "renamed.insv"]
+    assert state["inbox_info"][X3[0]]["badge"] == "360° · 2 lenses+LRV"
+    assert state["inbox_info"]["LRV_20261220_160000_01_003.lrv"]["badge"] == "360° · LRV only (low quality)"
+    assert "plain.mp4" not in state["inbox_info"]
+    assert [w["name"] for w in state["inbox_waiting"]] == ["VID_20261220_170000_10_004.insv"]   # half an X3 recording
+
+    # any file of a recording names the recording; naming two of its files starts it once
+    started = http.post("/api/run", json={"files": [LRV, VID, X3[1], "VID_20261220_170000_10_004.insv"]}).json()["started"]
+    assert len(started) == 2
+    a, b = (core.Project(s).state for s in started)
+    assert a["source_name"] == VID and a["insta360"] == {"masters": [VID], "proxy": LRV, "extras": [], "layout": None}
+    assert b["source_name"] == X3[0] and b["insta360"]["masters"] == X3[:2] and b["insta360"]["proxy"] == X3[2]
+    assert http.get("/api/state").json()["inbox"] == ["LRV_20261220_160000_01_003.lrv", "plain.mp4", "renamed.insv"]
+
+    rest = http.post("/api/run", json={}).json()["started"]                     # RUN ALL: the rest, never the half one
+    assert len(rest) == 3 and len(no_jobs.submitted) == 5
+    by_name = {core.Project(s).state["source_name"]: core.Project(s).state for s in rest}
+    assert by_name["LRV_20261220_160000_01_003.lrv"]["insta360"]["masters"] == []
+    assert by_name["renamed.insv"]["insta360"]["masters"] == ["renamed.insv"] and "insta360" not in by_name["plain.mp4"]
+    state = http.get("/api/state").json()
+    assert state["inbox"] == [] and len(state["inbox_waiting"]) == 1
+    assert len(inbox(http.ws)) == 9                                             # nothing is moved before its ingest step

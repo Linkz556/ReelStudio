@@ -134,15 +134,34 @@ def _not_busy(slug: str) -> None:
         raise HTTPException(409, "this project is already running or queued - wait for it to finish")
 
 
-def _inbox_videos() -> list[str]:
-    """Videos waiting in Inbox/. A file stays there until its project's ingest step moves it, so
-    one that a queued or running project already owns is not offered (or started) again."""
+def _inbox_entries(waiting: bool = False) -> list:
+    """What waits in Inbox/, one entry per future project: a plain video, or the files of one
+    Insta360 recording together (insta360.inbox_entries, E1). A file stays in Inbox/ until its
+    project's ingest step moves it, so an entry with a file that a queued or running project
+    already owns is not offered (or started) again. waiting=True: the recordings that cannot
+    be run yet instead (a lens file is still missing)."""
+    from .insta360 import inbox_entries
     INBOX.mkdir(parents=True, exist_ok=True)       # the user may have deleted the folder
-    taken = {Path(p.state.get("source_path", "")) for p in Project.all()
-             if p.state.get("status") in ("queued", "running")}
-    return sorted(p.name for p in INBOX.iterdir()
-                  if p.is_file() and p.suffix.lower() in VIDEO_EXT and not p.name.startswith(".")
-                  and p not in taken)
+    taken: set[Path] = set()
+    for p in Project.all():
+        st = p.state
+        if st.get("status") not in ("queued", "running"):
+            continue
+        src = Path(st.get("source_path") or "")
+        taken.add(src)
+        group = st.get("insta360") if isinstance(st.get("insta360"), dict) else {}
+        for name in [*(group.get("masters") or []), group.get("proxy"), *(group.get("extras") or [])]:
+            if isinstance(name, str) and name:
+                taken.add(src.parent / Path(name).name)     # the group's files lie beside the first one
+    names = [p.name for p in INBOX.iterdir()
+             if p.is_file() and p.suffix.lower() in VIDEO_EXT and not p.name.startswith(".")]
+    return [e for e in inbox_entries(names, VIDEO_EXT)
+            if bool(e.waiting_for) == waiting and not any(INBOX / f in taken for f in e.files)]
+
+
+def _inbox_videos() -> list[str]:
+    """The names in the Inbox list (one per entry that can be run)."""
+    return [e.name for e in _inbox_entries()]
 
 
 def _open_path(path: Path, app_cmd: str | None = None) -> dict:
@@ -192,6 +211,10 @@ def state():
         "steps": [{"name": n, "title": t, "kind": k} for n, t, k in STEPS],
         "settings": _public(load_settings()),
         "inbox": _inbox_videos(),
+        # Insta360 recordings: what the entry is made of (the badge beside its name), and the
+        # ones that are not offered yet with the reason
+        "inbox_info": {e.name: {"badge": e.badge, "files": list(e.files)} for e in _inbox_entries() if e.insta360},
+        "inbox_waiting": [{"name": e.name, "why": e.waiting_for} for e in _inbox_entries(waiting=True)],
         "upload": {"max_bytes": _upload_limit(), "ext": sorted(VIDEO_EXT)},      # the page checks before it sends
         "projects": [p.state for p in Project.all()],
         "current": j.current, "queue": j.pending(),
@@ -267,11 +290,15 @@ _run_lock = threading.Lock()
 def run(files: list[str] | None = Body(None, embed=True)):
     started = []
     with _run_lock:                                # two clicks at once must not both take a file
-        free = _inbox_videos()
-        for name in ([Path(f).name for f in files] if files else free):
-            if name not in free:
+        entries = _inbox_entries()
+        by_file = {f: e for e in entries for f in e.files}     # any file of a recording names the recording
+        wanted = [by_file.get(Path(f).name) for f in files] if files else entries
+        done: set[str] = set()
+        for e in wanted:
+            if e is None or e.name in done:
                 continue
-            p = Project.create(INBOX / name)
+            done.add(e.name)
+            p = Project.create(INBOX / e.name, e.group)
             jobs().submit(p.slug)
             started.append(p.slug)
     return {"started": started}
@@ -501,7 +528,9 @@ def open_inbox():
 #   T1  a video shows up in Inbox/ only when all of it has arrived: it is written under a hidden
 #       ".upload-*.part" name (never listed, never run) and renamed at the end. An upload that
 #       is cancelled, cut off, too big or refused leaves nothing behind.
-#   T2  an upload never replaces a file: a name that is taken gets " (2)".
+#   T2  an upload never replaces a file: a name that is taken gets " (2)" - except an Insta360
+#       file (.insv / .lrv), which is refused instead (409): its name pairs it with its other
+#       files, so it is stored under the camera's name or not at all (U4).
 #   T3  the upload is never held in memory: it is streamed to disk chunk by chunk.
 #   T4  nothing a client sends (name, size, body) gives a 5xx or a file outside Inbox/.
 
@@ -530,7 +559,7 @@ def _drop_unfinished_uploads() -> None:
 async def upload(request: Request, name: str = ""):
     """One video from the device the browser runs on, into Inbox/. The request body is the file
     itself (not a form), so it can be streamed; the file name is the `name` parameter."""
-    from .transfer import free_name, safe_name
+    from .transfer import NameTaken, safe_name, upload_name
     try:
         clean = safe_name(name, tuple(sorted(VIDEO_EXT)))                         # T4 (U1)
     except ValueError as e:
@@ -560,8 +589,10 @@ async def upload(request: Request, name: str = ""):
         if declared is not None and size != declared:
             raise HTTPException(400, "the upload was cut off - send it again")
         with _upload_lock:                                                       # T2: two uploads, one name
-            final = INBOX / free_name(clean, [p.name for p in INBOX.iterdir()])
+            final = INBOX / upload_name(clean, [p.name for p in INBOX.iterdir()])
             part.replace(final)
+    except NameTaken as e:
+        raise HTTPException(409, str(e)) from None
     except ClientDisconnect:
         raise HTTPException(400, "the upload was cancelled") from None
     except OSError as e:

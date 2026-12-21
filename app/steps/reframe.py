@@ -33,11 +33,32 @@ SMOOTH = 0.15        # EMA factor per sample (lower = calmer camera)
 HEADROOM = 0.36      # face centre sits 36% down from the top when cropping vertically
 
 # 360 footage: where faces are looked for, and how the tracker's numbers translate to a circle
-VIEW_YAWS = (0, 60, 120, 180, 240, 300)   # six views round the horizon, each 90 degrees wide: every
-VIEW_PITCH, VIEW_HFOV, VIEW_SIZE = 0.0, 90.0, 640   # direction is in one, a face on an edge is whole in the next
+VIEW_YAWS = (0, 60, 120, 180, 240, 300)   # six views round the horizon, each 90 degrees wide and 60 apart:
+VIEW_PITCH, VIEW_HFOV = 0.0, 90.0         # a face cut by the side of one view is whole in the next
+VIEW_W, VIEW_H = 640, 800                 # taller than wide: 51 degrees up and down (a camera held low looks up at faces)
 MAX_JUMP_360 = 12 / 360    # a face moves less than 12 degrees between samples (people sit 20+ apart)
 DEADZONE_360 = 0.018       # the same share of the 9:16 view as DEADZONE is of a flat crop (~6 degrees)
 STILL_DEG = 0.05           # the view's lookup table is reused while the camera moved less than this
+# Where the mouth is in a face box depends on where the camera is: held low it looks up at people
+# and the mouth sits much higher in the box than from eye level (seen on real footage: the fixed
+# "80% down" patch was all beard and chin, and that man's talking went unnoticed). So on 360
+# footage the lower face is kept as a strip, and each PERSON's mouth window is placed where the
+# detector's mouth corners are for that person on average (steady: one place per person).
+STRIP_TOP, STRIP_BOTTOM, STRIP_ROWS = 0.40, 1.05, 48      # the strip: this part of the box height, in 48 rows
+MOUTH_HIGH = 0.35                                         # the mouth window is this much of the box height
+JAW = 0.04                                                # centred a little below the mouth corners (mouth + jaw)
+# Two more things real handheld footage showed (2026-12-20, three people in a dim room):
+#  - a dark beard round a dark mouth changes far fewer grey levels than a mouth in a lit face, so
+#    patches are compared by their PATTERN (brightness and contrast evened out), not their levels
+#  - a face in profile has no mouth to measure: the patch is half background, which moves when the
+#    camera does. Eyes closer together than FRONTAL of the face width = turned away = not measured
+FRONTAL = 0.33            # measured: facing the camera 0.40-0.48, in profile 0.12-0.26
+
+
+def _even(patch):
+    """The patch with its brightness and contrast evened out (flat patches stay flat: the +4
+    keeps sensor noise from being blown up to full contrast)."""
+    return None if patch is None else (patch - patch.mean()) / (patch.std() + 4.0) * 20.0
 
 
 def _patch(gray, cx: float, cy: float, w: float, h: float):
@@ -111,9 +132,14 @@ def _faces_360(frame, views: list, det) -> list[dict]:
             x, y, w, h = (float(v) for v in f[:4])       # YuNet: x y w h, eyes, nose, mouth corners, score
             if w < 4 or h < 4:
                 continue
+            if x < 2 or x + w > view.w - 2:
+                continue        # cut by the side of this view: a half face, with the wrong centre and size -
+                                # the neighbouring view has all of it (seen on real footage as a second "person")
             yaw, pitch = sphere.view_to_angles(view, x + w / 2, y + h / 2)
             found.append({"yaw": yaw, "pitch": pitch, "ang_w": sphere.angular_width(view, x + w / 2, y + h / 2, w),
-                          "off": sphere.angle_between((yaw, pitch), (view.yaw, view.pitch)), "ratio": h / w})
+                          "off": sphere.angle_between((yaw, pitch), (view.yaw, view.pitch)), "ratio": h / w,
+                          "mouth_at": (float(f[11] + f[13]) / 2 - y) / h,      # mouth corners, as a share of the box height
+                          "eyes": abs(float(f[4] - f[6])) / w})                 # eye to eye, as a share of the box width
     out = []
     for d in sphere.merge_detections(found):                                           # SP4
         # the patches come from a small view centred on the face itself: undistorted, and the same
@@ -125,11 +151,44 @@ def _faces_360(frame, views: list, det) -> list[dict]:
         w, h = box, box * min(d["ratio"], 2.0)
         x, y = 64 - w / 2, 64 - h / 2
         fx, fy = sphere.angles_to_xy(d["yaw"], d["pitch"])
+        strip_h = (STRIP_BOTTOM - STRIP_TOP) * h
+        strip = gray[int(max(y + STRIP_TOP * h, 0)):int(y + STRIP_TOP * h) + max(int(strip_h), 1),
+                     int(x + 0.225 * w):int(x + 0.775 * w)]
         out.append({"x": fx, "y": fy, "w": d["ang_w"] / 360.0,
                     "yaw": round(d["yaw"], 2), "pitch": round(d["pitch"], 2), "ang_w": round(d["ang_w"], 2),
-                    "mouth": _patch(gray, x + w / 2, y + 0.80 * h, 0.55 * w, 0.35 * h),
+                    "mouth_at": round(min(max(d["mouth_at"], 0.0), 1.5), 3), "eyes": round(d["eyes"], 3),
+                    "lower": cv2.resize(strip, (32, STRIP_ROWS)).astype(np.float32) if strip.size else None,
+                    "mouth": None,                                         # placed per person: _place_mouths
                     "upper": _patch(gray, x + w / 2, y + 0.38 * h, 0.80 * w, 0.30 * h)})
     return out
+
+
+def mouth_rows(mouth_at: float) -> tuple[int, int]:
+    """Rows of the lower-face strip that hold the mouth, for mouth corners `mouth_at` of the way
+    down the face box. Invariant MR1: always MOUTH_HIGH of the box high and inside the strip,
+    whatever mouth_at is; centred JAW below the corners when that fits."""
+    per_box = STRIP_ROWS / (STRIP_BOTTOM - STRIP_TOP)                 # strip rows per box height
+    n = round(MOUTH_HIGH * per_box)
+    top = round((mouth_at + JAW - MOUTH_HIGH / 2 - STRIP_TOP) * per_box) if mouth_at == mouth_at else 0
+    top = min(max(top, 0), STRIP_ROWS - n)
+    return top, top + n
+
+
+def _place_mouths(samples: list[dict]) -> None:
+    """Give every face of a 360 video its mouth patch: the rows of its lower-face strip where that
+    PERSON's mouth is (the median of the detector's mouth corners over the person's whole track).
+    A face turned away (FRONTAL) gets no mouth patch: it is not scored in that sample."""
+    ids = link_tracks([s["faces"] for s in samples], MAX_JUMP_360, True)               # LT1-LT5
+    seen: dict[int, list[float]] = {}
+    for s, row in zip(samples, ids):
+        for f, p in zip(s["faces"], row):
+            seen.setdefault(p, []).append(f["mouth_at"])
+    rows = {p: mouth_rows(float(np.median(v))) for p, v in seen.items()}              # MR1
+    for s, row in zip(samples, ids):
+        for f, p in zip(s["faces"], row):
+            low = f.pop("lower", None)
+            f["mouth"] = _even(low[rows[p][0]:rows[p][1]]) if low is not None and f["eyes"] >= FRONTAL else None
+            f["upper"] = _even(f["upper"])
 
 
 def _detect_360(src: str, fps: float, log) -> tuple[list[dict], int]:
@@ -156,13 +215,14 @@ def _detect_360(src: str, fps: float, log) -> tuple[list[dict], int]:
             if det is None:
                 H, W = frame.shape[:2]
                 det = cv2.FaceDetectorYN.create(str(ASSETS / "models" / "yunet.onnx"), "",
-                                                (VIEW_SIZE, VIEW_SIZE), 0.6, 0.3, 50)
+                                                (VIEW_W, VIEW_H), 0.6, 0.3, 50)
                 for yaw in VIEW_YAWS:
-                    v = sphere.View.of(yaw, VIEW_PITCH, VIEW_SIZE, VIEW_SIZE, hfov=VIEW_HFOV)
+                    v = sphere.View.of(yaw, VIEW_PITCH, VIEW_W, VIEW_H, hfov=VIEW_HFOV)
                     views.append((v, *sphere.view_maps(v, W, H)))                          # VM1, made once
             samples.append({"t": round(i / fps, 3), "faces": _faces_360(frame, views, det)})
         i += 1
     cap.release()
+    _place_mouths(samples)
     most = max((len(s["faces"]) for s in samples), default=0)
     log(f"sampled {len(samples)} frames of the 360° picture ({len(VIEW_YAWS)} views each), faces found in "
         f"{sum(1 for s in samples if s['faces'])}, 2+ faces in {sum(1 for s in samples if len(s['faces']) > 1)}, "
@@ -182,11 +242,14 @@ def _follow_speaker(samples: list[dict], segments: list[dict], log, voices: list
     ids = link_tracks([s["faces"] for s in samples], jump, wrap)                       # LT1-LT5
     activity: list[dict[int, float]] = []
     prev: dict[int, tuple] = {}
+    unseen: list[tuple[int, int]] = []            # 360: (sample, person) in shot with the mouth out of sight
     for s, row in zip(samples, ids):
         act, cur = {}, {}
         for f, p in zip(s["faces"], row):
             m, u = f["mouth"], f.get("upper")
             if m is None:
+                if wrap:
+                    unseen.append((len(activity), p))
                 continue
             if p in prev:
                 dm = float(np.abs(m - prev[p][0]).mean())
@@ -197,6 +260,15 @@ def _follow_speaker(samples: list[dict], segments: list[dict], log, voices: list
             cur[p] = (m, u)
         prev = cur                                # only compare with the sample right before
         activity.append(act)
+    if unseen:
+        # A face turned away is still a person in shot (the camera may cut to them when their voice
+        # says so); their mouth just says nothing then: neither talking nor silent = their own middle.
+        own: dict[int, list[float]] = {}
+        for act in activity:
+            for p, a in act.items():
+                own.setdefault(p, []).append(a)
+        for k, p in unseen:
+            activity[k][p] = float(np.median(own[p])) if p in own else 0.0
     times = [s["t"] for s in samples]
     fallback = [max(zip(s["faces"], row), key=lambda fp: fp[0]["w"])[1] if s["faces"] else None
                 for s, row in zip(samples, ids)]                       # largest face, to start on

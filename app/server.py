@@ -134,12 +134,12 @@ def _not_busy(slug: str) -> None:
         raise HTTPException(409, "this project is already running or queued - wait for it to finish")
 
 
-def _inbox_entries(waiting: bool = False) -> list:
+def _inbox_entries(waiting: bool | None = False) -> list:
     """What waits in Inbox/, one entry per future project: a plain video, or the files of one
     Insta360 recording together (insta360.inbox_entries, E1). A file stays in Inbox/ until its
     project's ingest step moves it, so an entry with a file that a queued or running project
     already owns is not offered (or started) again. waiting=True: the recordings that cannot
-    be run yet instead (a lens file is still missing)."""
+    be run yet instead (a lens file is still missing); waiting=None: both."""
     from .insta360 import inbox_entries
     INBOX.mkdir(parents=True, exist_ok=True)       # the user may have deleted the folder
     taken: set[Path] = set()
@@ -156,7 +156,7 @@ def _inbox_entries(waiting: bool = False) -> list:
     names = [p.name for p in INBOX.iterdir()
              if p.is_file() and p.suffix.lower() in VIDEO_EXT and not p.name.startswith(".")]
     return [e for e in inbox_entries(names, VIDEO_EXT)
-            if bool(e.waiting_for) == waiting and not any(INBOX / f in taken for f in e.files)]
+            if waiting in (None, bool(e.waiting_for)) and not any(INBOX / f in taken for f in e.files)]
 
 
 def _inbox_videos() -> list[str]:
@@ -207,14 +207,17 @@ def doctor(full: bool = False):
 @app.get("/api/state")
 def state():
     j = jobs()
+    inbox = _inbox_videos()
+    entries = _inbox_entries(waiting=None)
     return {
         "steps": [{"name": n, "title": t, "kind": k} for n, t, k in STEPS],
         "settings": _public(load_settings()),
-        "inbox": _inbox_videos(),
+        "inbox": inbox,
         # Insta360 recordings: what the entry is made of (the badge beside its name), and the
         # ones that are not offered yet with the reason
-        "inbox_info": {e.name: {"badge": e.badge, "files": list(e.files)} for e in _inbox_entries() if e.insta360},
-        "inbox_waiting": [{"name": e.name, "why": e.waiting_for} for e in _inbox_entries(waiting=True)],
+        "inbox_info": {e.name: {"badge": e.badge, "files": list(e.files)} for e in entries
+                       if e.insta360 and not e.waiting_for},
+        "inbox_waiting": [{"name": e.name, "why": e.waiting_for} for e in entries if e.waiting_for],
         "upload": {"max_bytes": _upload_limit(), "ext": sorted(VIDEO_EXT)},      # the page checks before it sends
         "projects": [p.state for p in Project.all()],
         "current": j.current, "queue": j.pending(),

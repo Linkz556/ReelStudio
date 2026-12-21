@@ -53,11 +53,13 @@ def proxy_offset(master: Path, proxy: Path, max_seconds: float) -> float | None:
 
 def stitch(inputs: list[Path], layout: str, out: Path, size: tuple[int, int], fps: float, cfg: dict,
            audio: tuple[int, str] | None, duration: float | None = None, shift: float = 0.0, crf: int = 16,
-           progress: Callable[[float], None] | None = None, log: Callable[[str], None] = print) -> None:
+           small: Path | None = None, progress: Callable[[float], None] | None = None,
+           log: Callable[[str], None] = print) -> None:
     """Dual-fisheye file(s) -> one equirect video `out` of `size`, constant `fps`.
     audio: (index of the input that carries the sound, its -af filter) or None for a silent file.
     shift: seconds this footage plays LATER than the timeline it must match (the proxy against
-    its master): > 0 skips that much of its start, < 0 holds its first frame that long."""
+    its master): > 0 skips that much of its start, < 0 holds its first frame that long.
+    small: also write a silent ANALYSIS_W-wide copy there, in the same pass (to look for faces on)."""
     graph = insta360.stitch_filter(layout, cfg["fisheye_fov"], cfg["yaw"], cfg["pitch"], cfg["roll"],
                                    cfg["swap_lenses"], size, fps)                                    # I1
     if shift < 0:
@@ -65,12 +67,16 @@ def stitch(inputs: list[Path], layout: str, out: Path, size: tuple[int, int], fp
     args: list[str] = []
     for p in inputs:
         args += (["-ss", f"{shift:.3f}"] if shift > 0 else []) + ["-i", str(p)]
+    if small is not None:
+        graph = graph[:-3] + f",split[v][s0];[s0]scale={ANALYSIS_W}:{ANALYSIS_W // 2}:flags=area[s]"
     args += ["-filter_complex", graph, "-map", "[v]"]
     if audio is not None:
         args += ["-map", f"{audio[0]}:a:0", "-af", audio[1], "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"]
     else:
         args += ["-an"]
     args += ["-c:v", "libx264", "-preset", "fast", "-crf", str(crf), "-movflags", "+faststart", str(out)]
+    if small is not None:
+        args += ["-map", "[s]", "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-movflags", "+faststart", str(small)]
     run_ffmpeg(args, duration=duration, progress=progress, log=log)
 
 

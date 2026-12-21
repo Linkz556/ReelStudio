@@ -1,0 +1,157 @@
+"""Insta360 intake against a REAL card (X-series shoot of 2026-12-14), when it is on this machine.
+
+The folder is not part of the repository: set REELSTUDIO_INSTA360_SAMPLES to it, or keep it where
+it was first looked at. Every test here is skipped when the folder (or the file it needs) is
+absent, so the suite runs anywhere. The files are only read: short excerpts are cut into a
+temporary folder (stream copy) for the tests that run the pipeline.
+
+What the real files settled (docs/insta360-plan.md, "Facts"): two master files, one 2880x2880
+fisheye each (_00_ / _10_), a 1024x512 side-by-side proxy named _11_, plain stereo sound, a
+fisheye angle of 195 degrees, and single-lens recordings under the same kind of name."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from app.insta360 import classify_layout, group_files, inbox_entries
+from tests.conftest import isolate, needs_ffmpeg
+from tests.test_insta360_e2e import frame, ingest, queue, streams
+
+CARD = Path(os.environ.get("REELSTUDIO_INSTA360_SAMPLES") or "/home/finn/Downloads/OneDrive_1_12-20-2026")
+SHOOT = ["VID_20261214_211526_00_079.insv", "VID_20261214_211526_10_079.insv", "LRV_20261214_211526_11_079.lrv"]
+pytestmark = [pytest.mark.e2e, needs_ffmpeg,
+              pytest.mark.skipif(not CARD.is_dir(), reason=f"no real Insta360 card at {CARD}")]
+
+
+def need(*names: str) -> list[Path]:
+    paths = [CARD / n for n in names]
+    if not all(p.is_file() for p in paths):
+        pytest.skip(f"{', '.join(names)} not in {CARD}")
+    return paths
+
+
+def probe(path: Path) -> list[dict]:
+    from app import insta360_io
+    return insta360_io.streams(path)
+
+
+def excerpt(dest: Path, start: float, seconds: float) -> None:
+    """The same stretch of both masters and the proxy, cut without re-encoding."""
+    for src in need(*SHOOT):
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", str(start), "-t", str(seconds), "-i", str(src),
+                        "-map", "0:v", "-map", "0:a", "-c", "copy", "-f", "mp4", str(dest / src.name)], check=True)
+
+
+def test_the_card_is_grouped_into_recordings():
+    names = [p.name for p in CARD.iterdir()]
+    by_name = {g.name: g for g in group_files(names)}
+    if SHOOT[0] in names:
+        g = by_name[SHOOT[0]]
+        assert g.masters == (SHOOT[0], SHOOT[1]) and g.proxy == SHOOT[2] and g.waiting_for is None
+    for e in inbox_entries(names, (".mp4", ".mov", ".insv", ".lrv")):
+        assert e.insta360 == e.name.lower().endswith((".insv", ".lrv"))          # the .mov files stay plain videos
+    assert not any(n.endswith(".txt") for g in by_name.values() for n in g.files)
+
+
+def test_the_layouts_are_read_from_the_real_files():
+    a, b, lrv = need(*SHOOT)
+    assert classify_layout([probe(a), probe(b)]) == "two_files"                   # one 2880x2880 fisheye per file
+    assert classify_layout([probe(lrv)]) == "sbs"                                 # 1024x512, both circles side by side
+    with pytest.raises(ValueError, match="ONE lens"):
+        classify_layout([probe(a)])                                               # half a recording is not stitched
+
+
+@pytest.mark.parametrize("name, layout", [("LRV_20261214_204613_11_078.lrv", "sbs"),       # its masters never arrived
+                                          ("LRV_20261216_181309_11_083.lrv", "flat"),      # single-lens, 640x360
+                                          ("LRV_20261214_215505_11_080.lrv", "flat")])
+def test_lone_proxies_are_360_or_flat_by_their_picture(name, layout):
+    (path,) = need(name)
+    assert classify_layout([probe(path)]) == layout
+
+
+@pytest.fixture(scope="module")
+def shoot(tmp_path_factory):
+    """Six seconds of the real shoot through Ingest (at a 2880-wide 360 picture, to keep it quick)."""
+    need(*SHOOT)
+    mp = pytest.MonkeyPatch()
+    ws = isolate(mp, tmp_path_factory.mktemp("real"))
+    ws.local.write_text(json.dumps({"insta360": {"max_width": 2880}}))
+    excerpt(ws.inbox, 150.0, 6.0)
+    projects = queue(ws)
+    assert len(projects) == 1
+    ws.project, ws.probe = projects[0], ingest(projects[0])
+    yield ws
+    mp.undo()
+
+
+def test_real_ingest_gives_one_360_picture(shoot):
+    p, probe_ = shoot.project, shoot.probe
+    assert probe_["projection"] == "equirect" and probe_["layout"] == "two_files" and probe_["audio_channels_in"] == 2
+    assert (probe_["normalized"]["width"], probe_["normalized"]["height"]) == (2880, 1440) and probe_["normalized"]["fps"] == 30
+    assert probe_["proxy_offset"] == 0 and probe_["analysis_from"] == "the master"         # the 1024-wide proxy is passed over
+    assert sorted(f.name for f in (p.dir / "source").iterdir()) == sorted(SHOOT)
+    step = p.dir / "steps" / "01_ingest"
+    v = next(s for s in streams(step / "analysis.mp4") if s["codec_type"] == "video")
+    assert (v["width"], v["height"]) == (1920, 960)
+    assert "only 1024 wide" in (step / "log.txt").read_text()
+
+
+def seam_error(video: Path, t: float = 3.0) -> float:
+    """How badly the picture breaks where the two lenses meet (columns W/4 and 3W/4): mean grey
+    level step across the seam, the lenses' different exposure taken out. Rows near the hand
+    holding the camera (too close for any stitch) are left out."""
+    pic = frame(video, t, (1920, 960))
+    errs = []
+    for s in (480, 1440):
+        a, b = pic[100:630, s - 1], pic[100:630, s]
+        errs.append(float(np.abs(a - np.median(a - b) - b).mean()))
+    return float(np.mean(errs))
+
+
+def test_the_default_fisheye_angle_lines_the_real_seam_up(shoot, tmp_path):
+    """195 degrees was measured on this shoot; a stitch at 185 shows things twice at the seam."""
+    from app import insta360, insta360_io
+    step = shoot.project.dir / "steps" / "01_ingest"
+    good = seam_error(step / "normalized.mp4")
+    cfg = {**insta360.stitch_settings({}), "fisheye_fov": 185.0}
+    masters = [shoot.project.dir / "source" / n for n in SHOOT[:2]]
+    insta360_io.stitch(masters, "two_files", tmp_path / "wrong.mp4", (1920, 960), 30, cfg, None, log=lambda m: None)
+    wrong = seam_error(tmp_path / "wrong.mp4")
+    print(f"\nseam step at 195 degrees: {good:.1f} grey levels, at 185: {wrong:.1f}")
+    assert insta360.stitch_settings({})["fisheye_fov"] == 195 and good < 8 and wrong > 1.5 * good
+
+
+def test_real_faces_are_found_round_the_camera_and_keep_their_identity(shoot):
+    """Three people stand round the handheld camera: each is one track for the whole excerpt (no
+    half faces counted as extra people), and they are where they are in the picture."""
+    from app.speaker import link_tracks
+    from app.steps import reframe
+    step = shoot.project.dir / "steps" / "01_ingest"
+    samples, _ = reframe._detect_360(str(step / "analysis.mp4"), 30.0, lambda m: None)
+    ids = link_tracks([s["faces"] for s in samples], reframe.MAX_JUMP_360, True)
+    seen: dict[int, list[float]] = {}
+    for s, row in zip(samples, ids):
+        for f, i in zip(s["faces"], row):
+            seen.setdefault(i, []).append(f["yaw"])
+    steady = {i: y for i, y in seen.items() if len(y) >= 0.8 * len(samples)}
+    print("\ntracks:", {i: (len(y), round(float(np.median(y)))) for i, y in seen.items()})
+    assert len(steady) == 3                                                       # the three men, nobody twice
+    assert sum(len(y) for i, y in seen.items() if i not in steady) <= 0.05 * len(samples) * 3    # few false faces
+    spots = sorted(float(np.median(y)) for y in steady.values())
+    assert 20 < spots[0] < 70 and 110 < spots[1] < 150 and 180 < spots[2] < 220   # whiteboard, bystander, camera holder
+
+
+def test_a_real_single_lens_proxy_goes_down_the_ordinary_path(tmp_path, monkeypatch):
+    (src,) = need("LRV_20261216_181309_11_083.lrv")
+    ws = isolate(monkeypatch, tmp_path / "ws")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", "5", "-t", "4", "-i", str(src), "-c", "copy", "-f", "mp4",
+                    str(ws.inbox / src.name)], check=True)
+    p = queue(ws)[0]
+    out = ingest(p)
+    assert "projection" not in out and p.state["insta360"]["layout"] == "flat"
+    assert (out["normalized"]["width"], out["normalized"]["height"], out["normalized"]["fps"]) == (640, 360, 30)

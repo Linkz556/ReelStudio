@@ -9,6 +9,8 @@ of them are moved, the two fisheye lenses are stitched into ONE 360 picture ("eq
 full resolution (normalized.mp4), and a small copy to look for faces on is made from the
 camera's low-resolution proxy (analysis.mp4). probe.json then says projection: "equirect", and
 the Reframe step cuts the 9:16 view out of the sphere.
+The same camera also records with ONE lens (the same file names, an ordinary 16:9 picture):
+that is seen in the picture (layout "flat") and handled exactly like any other video.
 """
 import os
 import shutil
@@ -55,7 +57,11 @@ def run(ctx) -> None:
     if arrives:
         ctx.log(f"moved raw footage into project: source/{src.name}")
     ctx.project.update(source_path=str(kept))
+    _normalize_flat(ctx, st, kept)
 
+
+def _normalize_flat(ctx, st: dict, kept: Path) -> None:
+    """An ordinary (flat) video -> normalized.mp4: constant fps, upright pixels, stereo sound."""
     info = video_info(kept)
     ctx.log(f"raw: {info['width']}x{info['height']} @ {info['fps']}fps, "
             f"{info['duration']:.1f}s, rotation {info['rotation']}")
@@ -119,11 +125,20 @@ def _run_insta360(ctx, st: dict, src: Path, keep_dir: Path) -> None:
     if not masters:
         ctx.log("only the low-resolution proxy (.lrv) is here: the reel is made from it and will look soft - "
                 "drop the .insv in with it for full quality")
+        ctx.decide("footage quality", "low-resolution proxy only", "the recording's .insv master is not in the Inbox, "
+                   "only its .lrv", files=[proxy])
     per_file = [insta360_io.streams(p) for p in main]
     try:
         layout = insta360.classify_layout(per_file)                                          # IN5
     except ValueError as e:
         raise RuntimeError(f"{first}: {e}") from None
+    if layout == insta360.FLAT:
+        # one lens: an ordinary video. Its proxy (if any) stays in source/ and is not needed.
+        ctx.log(f"{first} is a single-lens recording (an ordinary flat picture, not 360°) - handled like any other video")
+        ctx.decide("how the two lenses are stored", "flat", "read from ffprobe: one stream that is neither two circles "
+                   "side by side (2:1) nor one circle (square) - a single-lens recording", "IN5", files=[first])
+        ctx.project.update(insta360={**group, "masters": masters, "proxy": proxy, "layout": layout})
+        return _normalize_flat(ctx, st, main[0])
     info = video_info(main[0])
     fw, fh = insta360.fisheye_size(layout, per_file)
     size = insta360.equirect_size(fw, fh, cfg["max_width"])                                  # I2
@@ -143,20 +158,38 @@ def _run_insta360(ctx, st: dict, src: Path, keep_dir: Path) -> None:
     af, said = insta360.audio_filter(channels)
     ctx.log(f"sound: {said}")
 
-    # 4. stitch at full size: the 9:16 view only shows about a sixth of the width
-    out = ctx.dir / "normalized.mp4"
-    ctx.status("stitching the two lenses into one 360° picture")
-    insta360_io.stitch(main, layout, out, size, fps, cfg, (with_sound, af), duration=info["duration"],
-                       progress=lambda f: ctx.progress(0.8 * f), log=ctx.log)
-    norm = video_info(out)
-
-    # 5. the small copy faces are looked for on: from the camera's proxy when it matches the master
+    # 4. what will faces be looked for on? The camera's proxy when it is good enough (ST1 "analysis")
     analysis, offset, source = ctx.dir / "analysis.mp4", 0.0, "the master"
     analysis.unlink(missing_ok=True)
+    p_layout = p_streams = None
     if masters and proxy:
         try:
             p_streams = [insta360_io.streams(keep_dir / proxy)]
             p_layout = insta360.classify_layout(p_streams)
+            pw = insta360.equirect_size(*insta360.fisheye_size(p_layout, p_streams), cfg["max_width"])[0] \
+                if p_layout != insta360.FLAT else None
+        except Exception as e:                       # the proxy is a convenience: never fail the step over it
+            ctx.log(f"proxy {proxy} could not be read ({type(e).__name__}) - looking for faces on the master instead")
+            pw = None
+        use = insta360.analyse_on(cfg["analysis"], pw, insta360_io.ANALYSIS_W)
+        if use == "master" and pw is not None:
+            ctx.log(f"the proxy is only {pw} wide as a 360° picture (faces are looked for at {insta360_io.ANALYSIS_W}): "
+                    "using a small copy of the master instead" if cfg["analysis"] == "auto" else
+                    "settings insta360.analysis = master: faces are looked for on a small copy of the master")
+        if use == "master":
+            p_layout = None
+    small = analysis if p_layout is None and size[0] > insta360_io.ANALYSIS_W else None
+
+    # 5. stitch at full size: the 9:16 view only shows about a sixth of the width
+    out = ctx.dir / "normalized.mp4"
+    ctx.status("stitching the two lenses into one 360° picture")
+    insta360_io.stitch(main, layout, out, size, fps, cfg, (with_sound, af), duration=info["duration"], small=small,
+                       progress=lambda f: ctx.progress(0.8 * f), log=ctx.log)
+    norm = video_info(out)
+
+    # 6. ... or stitch the proxy for it, when it matches the master's timeline
+    if p_layout is not None:
+        try:
             p_len = video_info(keep_dir / proxy)["duration"]
             measured = None
             if abs(p_len - info["duration"]) > 0.5:
@@ -168,9 +201,6 @@ def _run_insta360(ctx, st: dict, src: Path, keep_dir: Path) -> None:
                 insta360_io.stitch([keep_dir / proxy], p_layout, analysis, (insta360_io.ANALYSIS_W, insta360_io.ANALYSIS_W // 2),
                                    fps, cfg, None, shift=shift, crf=18, log=ctx.log)
                 offset, source = shift, f"the proxy {proxy}"
-                pw, _ = insta360.equirect_size(*insta360.fisheye_size(p_layout, p_streams), cfg["max_width"])
-                if pw < 1280:
-                    ctx.log(f"the proxy is only {pw} wide as a 360° picture: small or far faces may be missed")
                 if shift:
                     ctx.log(f"proxy is {p_len:.2f}s, master {info['duration']:.2f}s: aligned by sound, "
                             f"proxy shifted {shift:+.3f}s")
@@ -192,6 +222,9 @@ def _run_insta360(ctx, st: dict, src: Path, keep_dir: Path) -> None:
         "audio_channels_in": channels, "proxy_offset": round(offset, 3), "analysis_from": source,
         "fisheye": [fw, fh], "stitch": cfg})
     ctx.project.update(projection="equirect", insta360={**group, "masters": masters, "proxy": proxy, "layout": layout})
+    ctx.log(f"360°: layout {layout} · fisheye {cfg['fisheye_fov']:g}° per lens · sound in {channels} channel(s) · faces are "
+            f"looked for on {source}" + (f" (shifted {offset:+.2f}s)" if offset else "")
+            + " - look at the 360° picture below: things should appear once and unbroken where the lenses meet")
     ctx.artifact(out, "normalized video (360°)")
     if analysis.exists():
         ctx.artifact(analysis, "small 360° copy (faces are looked for on this)")

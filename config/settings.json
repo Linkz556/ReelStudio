@@ -115,5 +115,16 @@
   "transfer": {
     "max_upload_gb": 20,
     "note": "UPLOAD VIDEO in the GUI: the largest video another device may send into Inbox/"
+  },
+  "insta360": {
+    "fisheye_fov": 195,
+    "swap_lenses": false,
+    "yaw": 0,
+    "pitch": 0,
+    "roll": 0,
+    "view_vfov": 80,
+    "max_width": 7680,
+    "analysis": "auto",
+    "note": "Insta360 360 footage (.insv + .lrv): fisheye_fov = degrees per lens (move it by 1-2 if the seam shows double or missing things), swap_lenses / yaw / pitch / roll turn the stitched sphere, view_vfov = degrees the reel shows top to bottom, max_width = widest 360 picture kept, analysis = what faces are looked for on (auto / proxy / master)"
   }
 }

@@ -633,3 +633,17 @@ def test_crop_at_HC4_example():
     assert crop_at([0, 1], [0.98, 0.02], [0.5, 0.5], [0, 0], 0.5, wrap=True)[0] == pytest.approx(0.0, abs=1e-9) \
         or crop_at([0, 1], [0.98, 0.02], [0.5, 0.5], [0, 0], 0.5, wrap=True)[0] == pytest.approx(1.0, abs=1e-9)
     assert crop_at([0, 1], [0.98, 0.02], [0.5, 0.5], [0, 0], 0.5)[0] == pytest.approx(0.5)
+
+
+@given(st.integers(2, 5), st.integers(5, 60), st.floats(-3, 3), st.integers(0, 2 ** 31))
+def test_link_tracks_LT5_a_handheld_camera_turning_keeps_every_identity(k, n, turn, seed):
+    """No stabilisation: when the hand turns the camera, EVERY face drifts round the circle together
+    (here up to 3 degrees a sample = 18 degrees a second), on top of each person's own small moves."""
+    import random
+    rnd = random.Random(seed)
+    frames, at = [], rnd.uniform(0, 360)
+    for _ in range(n):
+        at += turn + rnd.uniform(-0.5, 0.5)
+        frames.append([{"x": ((at + 360 * p / k + rnd.uniform(-1.5, 1.5)) % 360) / 360, "y": 0.45 + rnd.uniform(-0.005, 0.005),
+                        "w": 0.03} for p in range(k)])
+    assert link_tracks(frames, 12 / 360, wrap=True) == [list(range(k))] * n

@@ -3,11 +3,15 @@
 Pure functions (no IO, no ffmpeg) - app/insta360_io.py and steps/ingest.py do the reading and
 writing. Every invariant here is property-tested in tests/test_insta360.py (Hypothesis).
 
-What the camera writes (Insta360 manual):
+What the camera writes (Insta360 manual, and a real shoot looked at on 2026-12-20):
     [VID|LRV]_YYYYMMDD_HHMMSS_<lens><proxy>_<seq>.[insv|lrv]
-    lens 0 = rear lens, 1 = front lens; proxy 0 = master, 1 = low-resolution proxy
-    X4 / X5: ONE  VID_..._00_...insv  with both lenses  + one LRV
-    X3:      TWO  VID files (_00_ and _10_), one per lens + one LRV
+    lens 0 / 1 = the two lenses; proxy 0 = master, 1 = low-resolution proxy
+    seen:    TWO  VID files (_00_ and _10_), one 2880x2880 fisheye each, + ONE LRV_..._11_ with
+             both circles side by side at 1024x512 (lens 0 left) - so files are grouped by
+             (date, time, seq) and never by the lens digits
+    X4 / X5: expected ONE  VID_..._00_...insv  with both lenses  + one LRV (not seen yet)
+    A recording made with ONE lens (not 360) has the same names and a flat 16:9 picture: it is
+    told apart by its picture (classify_layout "flat") and goes down the ordinary path.
 A file manager that copies a file onto itself adds " (2)" before the extension; that counter is
 read as part of the name, so the copies pair with each other and not with the originals.
 How the two lenses sit inside one file is not documented, so it is read from ffprobe
@@ -19,8 +23,8 @@ Invariants
   IN2  group_files puts every Insta360 name in exactly one group, and no other name in any.
   IN3  a group's proxy is never a VID; a group with a VID never uses an LRV as a master.
   IN4  grouping does not depend on the order of the names.
-  IN5  classify_layout is total: whatever ffprobe printed, the answer is a layout or a
-       ValueError whose message names the sizes it saw.
+  IN5  classify_layout is total: whatever ffprobe printed, the answer is a layout ("flat" for
+       an ordinary single-lens picture) or a ValueError whose message names the sizes it saw.
   I1   stitch_filter: for every layout the filter's output is labelled [v] and it holds
        exactly one v360.
   I2   equirect_size(w, h, cap) = (W, H) with W == 2 * H, both even, W <= max(cap, 4).
@@ -39,7 +43,8 @@ from dataclasses import dataclass
 from typing import Iterable, Sequence
 
 EXT = (".insv", ".lrv")
-LAYOUTS = ("sbs", "two_streams", "two_files")
+LAYOUTS = ("sbs", "two_streams", "two_files")      # the ways two fisheye lenses are stored (360 footage)
+FLAT = "flat"                                      # one lens, an ordinary picture: not 360 footage
 
 _NAME = re.compile(r"(VID|LRV)_(\d{8})_(\d{6})_([01])([01])_(\d{3,9})(?: \(([1-9]\d{0,3})\))?\.(insv|lrv)",
                    re.IGNORECASE | re.ASCII)
@@ -114,10 +119,12 @@ class Group:
 
     @property
     def badge(self) -> str:
+        """What the recording is made of. (Whether it is 360 footage is only known once ingest
+        has looked at the picture: the same names are used for single-lens recordings.)"""
         if not self.masters:
-            return "360° · LRV only (low quality)"
+            return "Insta360 · LRV only (low quality)"
         what = "VID" if len(self.masters) == 1 else f"{len(self.masters)} lenses"
-        return f"360° · {what}" + ("+LRV" if self.proxy else "")
+        return f"Insta360 · {what}" + ("+LRV" if self.proxy else "")
 
 
 def group_files(names: Iterable) -> list[Group]:
@@ -172,9 +179,9 @@ def inbox_entries(names: Iterable[str], video_ext: Iterable[str]) -> list[Entry]
         if n in grouped:
             continue
         if n.lower().endswith(".insv"):
-            out.append(Entry(n, (n,), (n,), None, True, "360° · VID"))
+            out.append(Entry(n, (n,), (n,), None, True, "Insta360 · VID"))
         elif n.lower().endswith(".lrv"):
-            out.append(Entry(n, (n,), (), n, True, "360° · LRV only (low quality)"))
+            out.append(Entry(n, (n,), (), n, True, "Insta360 · LRV only (low quality)"))
         else:
             out.append(Entry(n, (n,)))
     return sorted(out, key=lambda e: e.name)
@@ -206,6 +213,8 @@ def classify_layout(files) -> str:
       "sbs"          one file, one video stream twice as wide as high (two circles side by side)
       "two_streams"  one file, two square video streams of one size (one per lens)
       "two_files"    two files, one square video stream each, of one size (X3)
+      "flat"         one file, one video stream that is neither: a single-lens recording
+                     (16:9, 9:16, 4:3 ...), an ordinary video and not 360 footage
     Anything else raises ValueError naming the sizes it saw."""
     per_file = [_sizes(f) for f in files] if isinstance(files, (list, tuple)) else []
     if len(per_file) == 1 and len(per_file[0]) == 1 and 1.8 <= per_file[0][0][0] / per_file[0][0][1] <= 2.2:
@@ -215,6 +224,8 @@ def classify_layout(files) -> str:
     if len(per_file) == 2 and all(len(f) == 1 for f in per_file) and per_file[0] == per_file[1] \
             and _square(per_file[0][0]):
         return "two_files"
+    if len(per_file) == 1 and len(per_file[0]) == 1 and not _square(per_file[0][0]):
+        return FLAT
     saw = "; ".join(f"file {i + 1}: " + (", ".join(f"{w}x{h}" for w, h in f) or "no video stream")
                     for i, f in enumerate(per_file)) or "no files"
     hint = (" - one square video looks like ONE lens of a two-file recording (X3): drop the other lens file "
@@ -230,8 +241,9 @@ def fisheye_size(layout: str, files) -> tuple[int, int]:
 
 # --------------------------------------------------------------------------- settings
 
-DEFAULTS = {"fisheye_fov": 193.0, "swap_lenses": False, "yaw": 0.0, "pitch": 0.0, "roll": 0.0,
-            "view_vfov": 80.0, "max_width": 7680}
+DEFAULTS = {"fisheye_fov": 195.0, "swap_lenses": False, "yaw": 0.0, "pitch": 0.0, "roll": 0.0,
+            "view_vfov": 80.0, "max_width": 7680, "analysis": "auto"}
+_CHOICES = {"analysis": ("auto", "proxy", "master")}
 _RANGES = {"fisheye_fov": (150.0, 240.0), "yaw": (-360.0, 360.0), "pitch": (-180.0, 180.0), "roll": (-360.0, 360.0),
            "view_vfov": (30.0, 120.0), "max_width": (640, 16384)}
 
@@ -239,16 +251,23 @@ _RANGES = {"fisheye_fov": (150.0, 240.0), "yaw": (-360.0, 360.0), "pitch": (-180
 def stitch_settings(settings) -> dict:
     """ST1: the "insta360" section of the settings with every value usable: a missing, mistyped or
     out-of-range value is the default (the settings file is hand-edited, so it is input).
-      fisheye_fov  degrees each lens sees (193 fits the X-series closely enough to start with)
+      fisheye_fov  degrees each lens sees, counted across the whole square picture (195 lines
+                   the seam up on a real two-file recording, measured 2026-12-20)
       swap_lenses  the other lens is the front one
       yaw/pitch/roll  turn the stitched sphere (a camera that was mounted tilted or backwards)
       view_vfov    degrees the 9:16 reel shows from top to bottom
-      max_width    widest 360 picture kept (the full 8K is 7680)"""
+      max_width    widest 360 picture kept (the full 8K is 7680)
+      analysis     what faces are looked for on: "proxy" (the camera's .lrv), "master" (a small
+                   copy of the stitched master) or "auto" (the proxy when it is big enough)"""
     given = settings.get("insta360") if isinstance(settings, dict) else None
     given = given if isinstance(given, dict) else {}
     out = dict(DEFAULTS)
     for key, default in DEFAULTS.items():
         v = given.get(key)
+        if isinstance(default, str):
+            if isinstance(v, str) and v in _CHOICES[key]:
+                out[key] = v
+            continue
         if isinstance(default, bool):
             if isinstance(v, bool):
                 out[key] = v
@@ -274,7 +293,7 @@ def stitch_filter(layout: str, fov: float = 193.0, yaw: float = 0.0, pitch: floa
     swap: the other lens is the front one (the first circle goes to the right half).
     size: (W, H) of the equirect; fps: constant frame rate of the result."""
     if layout not in LAYOUTS:
-        raise ValueError(f"unknown layout {layout!r} (known: {', '.join(LAYOUTS)})")
+        raise ValueError(f"no two lenses to stitch in layout {layout!r} (known: {', '.join(LAYOUTS)})")
     if layout == "sbs":
         head = ("[0:v:0]split[s0][s1];[s0]crop=iw/2:ih:0:0[l];[s1]crop=iw/2:ih:iw/2:0[r];[r][l]hstack[df];[df]"
                 if swap else "[0:v:0]")
@@ -327,6 +346,16 @@ def best_offset(a, b, max_lag: int) -> int:
     best = float(vals.max())
     tol = 1e-9 * max(1.0, abs(best))
     return int(next(d for d, v in zip(lags, vals) if v >= best - tol))
+
+
+def analyse_on(choice: str, proxy_width: int | None, want: int) -> str:
+    """"proxy" or "master": what faces are looked for on. proxy_width: how wide the proxy is as a
+    360 picture (None: there is no usable proxy); want: the width faces are looked for at.
+    A real proxy is 1024 wide - under 3 pixels per degree, a face across the room is 25 pixels and
+    its mouth a smudge - so "auto" only takes a proxy that is at least `want` wide."""
+    if proxy_width is None or choice == "master":
+        return "master"
+    return "proxy" if choice == "proxy" or proxy_width >= want else "master"
 
 
 def proxy_plan(master_s: float, proxy_s: float, offset_s: float | None, tol: float = 0.5) -> tuple[str, float]:

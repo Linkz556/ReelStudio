@@ -63,7 +63,10 @@ def make_child(parent: Project, split_dir: Path, ingest_dir: Path, transcript: d
                      source_path=str(out), status="queued", created=time.time(), steps={},
                      selected_hook=None, notes=[], parent=parent.slug, clip_index=n,
                      title=clip.get("title", ""), transcript_from="source/transcript.json",
-                     clip_ids=list(clip["ids"]))
+                     clip_ids=list(clip["ids"]),
+                     # a clip of a stitched 360 recording is 360 footage itself: its Reframe step
+                     # must cut the 9:16 view out of the sphere too, not crop the 2:1 picture
+                     **({"projection": "equirect"} if parent.state.get("projection") == "equirect" else {}))
         log(f"clip {n + 1} '{clip.get('title', '')}': {len(frames)} piece(s), {dur:.1f}s raw -> {slug}")
         _link(parent, split_dir, n, slug)
     except BaseException:

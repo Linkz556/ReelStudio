@@ -42,6 +42,12 @@ def ws(tmp_path, monkeypatch):
     return isolate(monkeypatch, tmp_path / "reel studio")          # a path with a space, on purpose
 
 
+def use_proxy(ws) -> None:
+    """Look for faces on the camera's proxy whatever its size (the synthetic one is 640 wide; "auto"
+    would pass it over, as it does the real 1024-wide one)."""
+    ws.local.write_text(json.dumps({"insta360": {"analysis": "proxy"}}))
+
+
 def queue(ws) -> list:
     """What RUN ALL does: one project per Inbox entry."""
     from app.core import VIDEO_EXT, Project
@@ -75,6 +81,7 @@ def streams(video: Path) -> list[dict]:
 @pytest.mark.parametrize("layout, yaw", [("sbs", 200.0), ("two_streams", 355.0), ("two_files", 182.0)])
 def test_ingest_stitches_every_layout_into_the_same_360_picture(ws, rooms, layout, yaw):
     truth = rooms(yaw)
+    use_proxy(ws)
     n = fx.make_recording(ws.inbox, truth, layout)
     (ws.inbox / "notes.txt").write_text("not footage")
     projects = queue(ws)
@@ -141,6 +148,7 @@ def test_four_channel_sound_becomes_stereo_from_the_first_channel(ws, rooms):
 
 def test_a_proxy_that_starts_late_is_lined_up_by_its_sound(ws, rooms):
     truth = rooms(200.0)
+    use_proxy(ws)
     fx.make_recording(ws.inbox, truth, "sbs", proxy_trim=1.0)       # the proxy lacks the first second
     p = queue(ws)[0]
     probe = ingest(p)
@@ -157,7 +165,28 @@ def test_a_proxy_that_cannot_be_used_never_fails_the_step(ws, rooms):
     p = queue(ws)[0]
     probe = ingest(p)
     assert probe["analysis_from"] == "the master" and probe["projection"] == "equirect"
-    assert "could not be used" in (p.dir / "steps" / "01_ingest" / "log.txt").read_text()
+    assert "could not be read" in (p.dir / "steps" / "01_ingest" / "log.txt").read_text()
+
+
+def test_a_small_proxy_is_passed_over_and_the_master_gives_the_small_copy(ws, rooms):
+    """The default ("auto"): a 640-wide proxy is too small to read a mouth on. With a master wider
+    than 1920 the small copy comes out of the stitch itself."""
+    truth = rooms(200.0)
+    n = fx.make_recording(ws.inbox, truth, "sbs")
+    p = queue(ws)[0]
+    probe = ingest(p)
+    step = p.dir / "steps" / "01_ingest"
+    assert probe["analysis_from"] == "the master" and not (step / "analysis.mp4").exists()    # 1920 wide: used directly
+    assert "only 640 wide" in (step / "log.txt").read_text() and (p.dir / "source" / n["proxy"]).is_file()
+
+    big = fx.make_recording(ws.inbox, truth, "sbs", seq=2, size=2560)
+    q = queue(ws)[0]
+    probe = ingest(q)
+    step = q.dir / "steps" / "01_ingest"
+    assert (probe["normalized"]["width"], probe["normalized"]["height"]) == (2560, 1280) and big["proxy"]
+    v = next(s for s in streams(step / "analysis.mp4") if s["codec_type"] == "video")
+    assert (v["width"], v["height"]) == (1920, 960) and abs(float(v["duration"]) - SECONDS) < 0.3
+    assert float(np.abs(frame(step / "analysis.mp4", 3.0) - frame(truth, 3.0)).mean()) < 6.0
 
 
 def test_a_lone_lrv_is_accepted_with_a_warning(ws, rooms):
@@ -168,6 +197,21 @@ def test_a_lone_lrv_is_accepted_with_a_warning(ws, rooms):
     probe = ingest(p)
     assert (probe["normalized"]["width"], probe["normalized"]["height"]) == (640, 320) and probe["layout"] == "sbs"
     assert "low-resolution proxy" in (p.dir / "steps" / "01_ingest" / "log.txt").read_text()
+
+
+def test_a_single_lens_recording_goes_down_the_ordinary_path(ws):
+    """The camera's one-lens mode: Insta360 names, an ordinary 16:9 picture (real ones: 640x360 .lrv)."""
+    from tests.conftest import make_video
+    make_video(ws.inbox / "tmp.mp4", seconds=2, size="640x360", fps=15)
+    (ws.inbox / "tmp.mp4").rename(ws.inbox / "LRV_20261216_181309_11_083.lrv")
+    p = queue(ws)[0]
+    probe = ingest(p)
+    assert "projection" not in probe and "projection" not in p.state and p.state["insta360"]["layout"] == "flat"
+    assert (probe["normalized"]["width"], probe["normalized"]["height"], probe["normalized"]["fps"]) == (640, 360, 30)
+    assert (p.dir / "source" / "LRV_20261216_181309_11_083.lrv").is_file() and list(ws.inbox.iterdir()) == []
+    log = (p.dir / "steps" / "01_ingest" / "log.txt").read_text()
+    assert "single-lens recording" in log and "low-resolution proxy" in log
+    assert not (p.dir / "steps" / "01_ingest" / "analysis.mp4").exists()
 
 
 def test_one_lens_of_an_x3_recording_is_explained_not_stitched(ws, rooms):
@@ -229,12 +273,14 @@ def face_in(video: Path, t: float):
 def test_reframe_follows_the_talker_wherever_they_sit(ws, rooms, layout, yaw, record_property):
     """The talker at yaw 200 (behind the camera), at 355 (across the tracker's seam: x wraps there)
     and at 182 (across the edge of the 360 picture itself) - one per layout."""
+    if layout == "sbs":
+        use_proxy(ws)                                               # one of the three on the 640-wide proxy
     fx.make_recording(ws.inbox, rooms(yaw), layout)
     p = queue(ws)[0]
     track = reframe(p)
     assert track["projection"] == "equirect" and track["vfov"] == 80 and (track["width"], track["height"]) == (1920, 960)
     errors = yaw_errors(track, yaw)
-    assert len(errors) >= 0.9 * len(track["track"]) > 25            # the face was found (on the 640-wide proxy) ...
+    assert len(errors) >= 0.9 * len(track["track"]) > 25            # the face was found ...
     record_property("max_yaw_error_deg", round(max(errors), 2))
     print(f"\n{layout}: talker at yaw {yaw:g}, camera yaw error max {max(errors):.2f} deg, mean {np.mean(errors):.2f} deg")
     assert max(errors) <= 15                                        # ... and the camera stays on it
@@ -284,3 +330,47 @@ def test_a_locked_track_is_honoured_on_360_footage(ws, rooms):
     step.run(pipeline.Ctx(p, 4, "reframe"))
     assert json.loads(path.read_text())["track"] == track["track"]
     assert face_in(p.dir / "steps" / "04_reframe" / "reframed.mp4", 3.0) is None
+
+
+# ------------------------------------------------------------------ clips of a long 360 recording
+
+def test_a_clip_cut_from_a_360_recording_is_360_footage_too(ws, rooms):
+    """Clip & Cut makes child projects from the stitched video: they inherit projection "equirect",
+    so their own Reframe cuts a view out of the sphere instead of cropping the 2:1 picture."""
+    from app import clips, pipeline
+    from app.core import Project
+    from tests.fakes import fake_transcript
+    yaw = 200.0
+    fx.make_recording(ws.inbox, rooms(yaw), "sbs", proxy=False)
+    parent = queue(ws)[0]
+    ingest(parent)
+    tr = fake_transcript(SECONDS)
+    split_dir = parent.step_dir(3, "split")
+    clip = {"title": "Second half", "pieces": [[tr["segments"][1]["start"], tr["segments"][3]["end"]]], "ids": [1, 2, 3]}
+    slug = clips.make_child(parent, split_dir, parent.dir / "steps" / "01_ingest", tr, clip, 0, 30, log=lambda m: None)
+    child = Project(slug)
+    assert child.state["projection"] == "equirect" and "insta360" not in child.state
+    probe = ingest(child)
+    assert probe["projection"] == "equirect" and (probe["normalized"]["width"], probe["normalized"]["height"]) == (1920, 960)
+    from app.core import write_json
+    from app.steps import reframe as step
+    write_json(child.step_dir(2, "transcribe") / "transcript.json",
+               json.loads((child.dir / "source" / "transcript.json").read_text()))
+    step.run(pipeline.Ctx(child, 4, "reframe"))
+    track = json.loads((child.dir / "steps" / "04_reframe" / "crop_track.json").read_text())
+    assert track["projection"] == "equirect" and max(yaw_errors(track, yaw)) <= 15
+    face = face_in(child.dir / "steps" / "04_reframe" / "reframed.mp4", 1.5)
+    assert face is not None and abs(face[0] - 0.5) < 0.12
+
+
+def test_a_clip_of_an_ordinary_video_stays_ordinary(ws):
+    from app import clips
+    from app.core import Project
+    from tests.conftest import make_video
+    from tests.fakes import fake_transcript
+    p = Project.create(make_video(ws.inbox / "flat.mp4", seconds=4, size="640x360"))
+    ingest(p)
+    tr = fake_transcript(4.0)
+    slug = clips.make_child(p, p.step_dir(3, "split"), p.dir / "steps" / "01_ingest", tr,
+                            {"title": "x", "pieces": [[0.3, 2.0]], "ids": [0, 1]}, 0, 30, log=lambda m: None)
+    assert "projection" not in Project(slug).state and "projection" not in ingest(Project(slug))

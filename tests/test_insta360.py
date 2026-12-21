@@ -12,6 +12,7 @@ from hypothesis import given, settings, strategies as st
 from app.insta360 import (LAYOUTS, InstaName, audio_filter, best_offset, classify_layout, equirect_size,
                           fisheye_size, format_name, group_files, inbox_entries, is_insta360, parse_name,
                           proxy_plan, stitch_filter, stitch_settings)
+from app.insta360 import analyse_on
 
 VIDEO_EXT = (".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi", ".insv", ".lrv")
 digits = lambda n: st.text("0123456789", min_size=n, max_size=n)
@@ -52,6 +53,7 @@ def _canon(name: str) -> str:
     ("VID_20261220_143000_10_001.insv", InstaName("VID", "20261220", "143000", 1, 0, 1, ".insv")),
     ("LRV_20261220_143000_01_001.lrv", InstaName("LRV", "20261220", "143000", 0, 1, 1, ".lrv")),
     ("LRV_20261220_143000_11_012.insv", InstaName("LRV", "20261220", "143000", 1, 1, 12, ".insv")),
+    ("LRV_20261214_211526_11_079.lrv", InstaName("LRV", "20261214", "211526", 1, 1, 79, ".lrv")),      # a real one
     ("vid_20261220_143000_00_001.INSV", InstaName("VID", "20261220", "143000", 0, 0, 1, ".insv")),
     ("VID_20261220_143000_00_001 (2).insv", InstaName("VID", "20261220", "143000", 0, 0, 1, ".insv", 2))])
 def test_IN1_examples(name, parts):
@@ -97,9 +99,9 @@ def test_groups_of_the_three_cameras():
     lone = ["LRV_20261220_160000_01_003.lrv"]
     half = ["VID_20261220_170000_10_004.insv"]
     a, b, c, d = group_files(x4 + x3 + lone + half + ["holiday.mp4"])
-    assert (a.masters, a.proxy, a.badge, a.waiting_for) == ((x4[0],), x4[1], "360° · VID+LRV", None)
-    assert (b.masters, b.proxy, b.badge) == ((x3[1], x3[0]), x3[2], "360° · 2 lenses+LRV") and b.lenses == (0, 1)
-    assert (c.masters, c.proxy, c.name, c.badge) == ((), lone[0], lone[0], "360° · LRV only (low quality)")
+    assert (a.masters, a.proxy, a.badge, a.waiting_for) == ((x4[0],), x4[1], "Insta360 · VID+LRV", None)
+    assert (b.masters, b.proxy, b.badge) == ((x3[1], x3[0]), x3[2], "Insta360 · 2 lenses+LRV") and b.lenses == (0, 1)
+    assert (c.masters, c.proxy, c.name, c.badge) == ((), lone[0], lone[0], "Insta360 · LRV only (low quality)")
     assert d.waiting_for and "_00_" in d.waiting_for            # the front-lens file alone is half a recording
     copy = group_files(x4 + ["VID_20261220_143000_00_001 (2).insv"])
     assert [g.masters for g in copy] == [(x4[0],), ("VID_20261220_143000_00_001 (2).insv",)]   # a copy is its own recording
@@ -120,7 +122,7 @@ def test_E1_inbox_entries(names):
         if not e.insta360:
             assert e.files == (e.name,) and e.group is None and not is_insta360(e.name)
         else:
-            assert all(is_insta360(f) for f in e.files) and e.badge.startswith("360°")
+            assert all(is_insta360(f) for f in e.files) and e.badge.startswith("Insta360")
             assert e.group["masters"] == list(e.masters) and e.group["proxy"] == e.proxy
             assert e.name == (e.masters[0] if e.masters else e.proxy)
     grouped = {f: g for g in group_files(names) for f in g.files}
@@ -152,13 +154,20 @@ def test_IN5_known_layouts(files, layout, size):
 
 
 @pytest.mark.parametrize("files, says", [
-    ([[v(1920, 1080)]], "1920x1080"), ([[v(2880, 2880)]], "ONE lens"), ([[AUDIO]], "no video stream"),
+    ([[v(1920, 1080)], [v(1920, 1080)]], "1920x1080"), ([[v(2880, 2880)]], "ONE lens"), ([[AUDIO]], "no video stream"),
     ([[v(2880, 2880)], [v(1920, 1920)]], "1920x1920"), ([], "no files"),
     ([[v(3840, 3840), v(3840, 3840), v(3840, 3840)]], "3840x3840"),
     ([[v(5760, 2880)], [v(5760, 2880)]], "file 2: 5760x2880")])
 def test_IN5_unknown_layouts_say_what_they_saw(files, says):
     with pytest.raises(ValueError, match=says):
         classify_layout(files)
+
+
+@pytest.mark.parametrize("size", [(640, 360), (1920, 1080), (1080, 1920), (3840, 2160), (2880, 2160), (2560, 1080)])
+def test_IN5_a_single_lens_recording_is_flat_not_360(size):
+    assert classify_layout([[v(*size), AUDIO]]) == "flat" and "flat" not in LAYOUTS
+    with pytest.raises(ValueError, match="no two lenses"):
+        stitch_filter("flat")
 
 
 junk = st.recursive(st.one_of(st.none(), st.booleans(), st.integers(-5, 20000), st.floats(allow_nan=True), st.text(max_size=5)),
@@ -173,7 +182,7 @@ stream = st.one_of(junk, st.fixed_dictionaries(
 @given(st.one_of(junk, st.lists(st.one_of(junk, st.lists(stream, max_size=3)), max_size=3)))
 def test_IN5_classify_layout_is_total(files):
     try:
-        assert classify_layout(files) in LAYOUTS
+        assert classify_layout(files) in LAYOUTS + ("flat",)
     except ValueError as e:
         assert "not a dual-fisheye layout" in str(e) and ("file 1" in str(e) or "no files" in str(e))
 
@@ -197,10 +206,10 @@ def test_I1_stitch_filter(layout, fov, yaw, pitch, roll, swap, size, fps):
 
 
 def test_I1_examples_and_unknown_layout():
-    assert stitch_filter("sbs") == ("[0:v:0]v360=input=dfisheye:output=equirect:ih_fov=193:iv_fov=193"
+    assert stitch_filter("sbs", 193) == ("[0:v:0]v360=input=dfisheye:output=equirect:ih_fov=193:iv_fov=193"
                                     ":yaw=0:pitch=0:roll=0,format=yuv420p[v]")
     assert stitch_filter("two_files", swap=True, fps=30, size=(5760, 2880)).startswith("[1:v:0][0:v:0]hstack[df];[df]v360=")
-    with pytest.raises(ValueError, match="unknown layout"):
+    with pytest.raises(ValueError, match="no two lenses"):
         stitch_filter("unknown")
 
 
@@ -265,14 +274,14 @@ def test_audio_filter():
 # --------------------------------------------------------------------------- ST1 settings
 
 @given(st.one_of(junk, st.fixed_dictionaries({"insta360": st.one_of(junk, st.dictionaries(
-    st.sampled_from(["fisheye_fov", "swap_lenses", "yaw", "pitch", "roll", "view_vfov", "max_width", "other"]),
-    st.one_of(junk, st.floats(-500, 20000), st.booleans()), max_size=8))})))
+    st.sampled_from(["fisheye_fov", "swap_lenses", "yaw", "pitch", "roll", "view_vfov", "max_width", "analysis", "other"]),
+    st.one_of(junk, st.sampled_from(["auto", "proxy", "master", "Proxy"]), st.floats(-500, 20000), st.booleans()), max_size=8))})))
 def test_ST1_any_settings_give_usable_values(settings_):
     from app.insta360 import DEFAULTS
     s = stitch_settings(settings_)
     assert s.keys() == DEFAULTS.keys() and all(type(s[k]) is type(DEFAULTS[k]) for k in s)
     assert 150 <= s["fisheye_fov"] <= 240 and 30 <= s["view_vfov"] <= 120 and 640 <= s["max_width"] <= 16384
-    assert all(-360 <= s[k] <= 360 for k in ("yaw", "pitch", "roll"))
+    assert all(-360 <= s[k] <= 360 for k in ("yaw", "pitch", "roll")) and s["analysis"] in ("auto", "proxy", "master")
     stitch_filter("sbs", s["fisheye_fov"], s["yaw"], s["pitch"], s["roll"], s["swap_lenses"])       # and they stitch
     given = settings_.get("insta360") if isinstance(settings_, dict) and isinstance(settings_.get("insta360"), dict) else {}
     for k, v in given.items():                                      # a usable value is used as it is
@@ -281,7 +290,43 @@ def test_ST1_any_settings_give_usable_values(settings_):
 
 
 def test_ST1_defaults_and_examples():
-    assert stitch_settings({}) == stitch_settings(None) == {"fisheye_fov": 193.0, "swap_lenses": False, "yaw": 0.0,
-                                                           "pitch": 0.0, "roll": 0.0, "view_vfov": 80.0, "max_width": 7680}
+    assert stitch_settings({}) == stitch_settings(None) == {"fisheye_fov": 195.0, "swap_lenses": False, "yaw": 0.0,
+                                                           "pitch": 0.0, "roll": 0.0, "view_vfov": 80.0, "max_width": 7680,
+                                                           "analysis": "auto"}
     s = stitch_settings({"insta360": {"fisheye_fov": 200, "swap_lenses": True, "yaw": "90", "max_width": 3840.0, "view_vfov": 500}})
     assert (s["fisheye_fov"], s["swap_lenses"], s["yaw"], s["max_width"], s["view_vfov"]) == (200.0, True, 0.0, 3840, 80.0)
+
+
+def test_the_real_shoot_groups_by_date_time_and_number_not_by_lens_digits():
+    """The names of a real card (2026-12-14): masters _00_ / _10_, their proxy _11_."""
+    card = ["VID_20261214_211526_00_079.insv", "VID_20261214_211526_10_079.insv", "LRV_20261214_211526_11_079.lrv",
+            "LRV_20261214_204613_11_078.lrv", "LRV_20261216_181309_11_083.lrv", "Movie on 12-11-26 at 8.49 PM.mov",
+            "__VID_20261214_204613_00_078.insv_Error.txt"]
+    a, b, c = group_files(card)
+    assert (a.masters, a.proxy) == ((), "LRV_20261214_204613_11_078.lrv")
+    assert b.masters == (card[0], card[1]) and b.proxy == card[2] and b.badge == "Insta360 · 2 lenses+LRV"
+    assert c.name == "LRV_20261216_181309_11_083.lrv" and c.badge == "Insta360 · LRV only (low quality)"
+    assert [e.name for e in inbox_entries(card, VIDEO_EXT)] == [a.name, c.name, "Movie on 12-11-26 at 8.49 PM.mov", b.name]
+
+
+@given(st.sampled_from(["auto", "proxy", "master"]), st.one_of(st.none(), st.integers(4, 8000)), st.sampled_from([1280, 1920]))
+def test_analyse_on(choice, proxy_width, want):
+    use = analyse_on(choice, proxy_width, want)
+    assert use in ("proxy", "master")
+    if proxy_width is None or choice == "master":
+        assert use == "master"                                       # no proxy, or told not to
+    elif choice == "proxy":
+        assert use == "proxy"
+    else:
+        assert (use == "proxy") == (proxy_width >= want)             # auto: only a proxy that is big enough
+    assert analyse_on("auto", 1024, 1920) == "master" and analyse_on("auto", 1920, 1920) == "proxy"   # the real 1024-wide .lrv
+
+
+def test_the_shipped_settings_are_the_defaults_in_the_code():
+    import json
+    from pathlib import Path
+    from app.insta360 import DEFAULTS
+    shipped = json.loads((Path(__file__).resolve().parent.parent / "config" / "settings.json").read_text())
+    assert stitch_settings(shipped) == DEFAULTS
+    assert {k: v for k, v in shipped["insta360"].items() if k != "note"} == {k: (int(v) if isinstance(v, float) else v)
+                                                                             for k, v in DEFAULTS.items()}

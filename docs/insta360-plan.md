@@ -1,7 +1,8 @@
 # Insta360 X-series (.insv / .lrv) intake and 360° speaker tracking: plan
 
-Status: plan (written 2026-12-20), to be implemented on branch `worktree-insta360-intake`
-(based on `feature/device-transfer`).
+Status: **implemented** on branch `worktree-insta360-intake` (2026-12-20), and checked against a
+real card the same day. Where the real files disagreed with this plan, the plan below was left
+as written and the difference is listed in "What the real shoot changed".
 
 ## Decisions (from the user, 2026-12-20)
 
@@ -28,6 +29,51 @@ Status: plan (written 2026-12-20), to be implemented on branch `worktree-insta36
 - No real `.insv`/`.lrv` is on this machine yet. Everything must be testable on **synthetic**
   dual-fisheye files made with ffmpeg (see Tests), and the layout classifier must say clearly
   what it saw when it meets a layout it does not know.
+
+## Facts measured on a real card (2026-12-20, shoot of 2026-12-14, handheld, three people)
+
+| What | Measured |
+|---|---|
+| Masters | **two files** per recording: `VID_20261214_211526_00_079.insv` and `..._10_079.insv`, each ONE h264 stream of 2880x2880 (one fisheye circle filling the square), 30000/1001 fps, + stereo AAC 48 kHz in both. Layout `two_files`. |
+| Proxy | `LRV_20261214_211526_11_079.lrv` (lens/proxy digits **11**, not 01): 1024x512, both circles **side by side**, `_00_` lens on the left. Layout `sbs`. Same length as the masters, offset 0. So: group by (date, time, seq), never by the lens digits. |
+| Lens order | ffmpeg's `v360` puts the RIGHT circle (`_10_`) in the middle of the equirect picture (yaw 0) and the left one (`_00_`) at its edges (yaw 180); the masters stacked `_00_`,`_10_` and the proxy agree, so the default (`swap_lenses: false`) is right for both. |
+| Fisheye angle | **195 degrees** across the 2880 square lines the seam up (mean grey-level step across the seam over six frames: 9.0 at 191, 6.0 at 193, 3.9 at 194.5-195, 6.0 at 196, 6.7 at 197). Default changed from 193 to 195. Things nearer than ~1 m to the seam (the hand) never line up: the lenses are 3 cm apart. |
+| Sound | plain stereo, and the two channels are **identical** (dual mono): no direction can be read from it. The 4-channel branch is kept (it was cheap) but has not met a real file. |
+| LRV without masters | `LRV_..._078.lrv`: the same 1024x512 side-by-side proxy; its two .insv were too big to download. A real "LRV only" 360 recording. |
+| Single-lens recordings | `LRV_..._080 ... 083.lrv`: 640x360, flat 16:9, 15000/1001 fps. The same kind of name, NOT 360 footage. |
+| Faces | camera held at chest height: faces sit 10-18 degrees above the horizon, 10 degrees wide across the room (53 px at the 1920 analysis size, 28 px on the 1024 proxy), 22 degrees for the person holding the camera. |
+
+## What the real shoot changed
+
+- `classify_layout` has a fourth answer, **`flat`** (one stream that is neither 2:1 nor square): a
+  single-lens recording goes down the ordinary pipeline (no projection), with the low-quality
+  warning when only its .lrv is there. The Inbox badge says `Insta360 · ...` instead of
+  `360° · ...`, because the names do not tell whether a recording is 360.
+- **Faces are not looked for on the real proxy.** 1024 pixels round the whole sphere is under 3
+  pixels a degree. Setting `insta360.analysis`: `auto` (default) uses the .lrv only when it is at
+  least 1920 wide as a 360 picture, otherwise a 1920x960 copy of the master that the stitch writes
+  in the same pass (no extra decode); `proxy` / `master` force either.
+- A face cut by the side of one of the six views was found twice (a half face, wrong centre and
+  size) and became a second "person" that split the real person's track. Faces touching the side
+  of a view are dropped (the next view has them whole); views are 640x800 at pitch 0 (51 degrees up
+  and down) instead of 640x640 at pitch -10.
+- Mouth patches on 360 footage: placed per person from the detector's mouth corners (the fixed
+  "80% down the box" is beard and chin from a low camera), compared by pattern (brightness and
+  contrast evened out: a dark beard in a dim room), and not measured at all while the face is in
+  profile (the patch is half moving background). A face in profile is still in shot for cuts.
+- Handheld: `link_tracks(wrap=True)` keeps every identity while the whole sphere turns (property
+  test, up to 18 degrees a second); the three real people are three tracks over the excerpt.
+
+## Result on the real excerpt (40 s of shoot 079, WhisperX on CPU) - not good enough yet
+
+Ingest, stitch, face tracking and the 9:16 render work: three people, three steady tracks, upright
+faces at the headroom line, cuts at sentence starts. **Who is talking is only half right.** Two
+voices are heard. The voice of the man holding the camera is linked to his face (correct, checked
+on frames). The presenter's voice is linked to the silent bystander: the presenter talks facing the
+whiteboard, in profile or with his back to the camera, so his mouth is not seen moving, and the
+one-face-per-voice match then gives his voice to the remaining face. For the presenter's sentences
+the reel shows the wrong man. Fixing this needs something better than mouth motion for small or
+turned faces (see Open items); it was not tuned further on a single clip.
 
 ## Where the current code stands
 
@@ -211,6 +257,15 @@ Invariants (`tests/test_sphere.py`, Hypothesis):
 7. `clips.make_child` projection inheritance, settings, GUI badge/panels, doctor, README.
 
 ## Open items / risks
+
+- **Voice -> face on real 360 footage** (see the result above): the next thing to do. Candidates:
+  an audio-visual active-speaker model on the face crops (they can be cut from the full-size
+  master, 4-5x the pixels of the analysis copy); or, with a tripod, a one-off "who is where"
+  step. Sound direction is not available (dual mono).
+- Not seen on a real file: one .insv with both lenses (X4 / X5; `sbs` and `two_streams` are
+  tested on synthetic files only), 4-channel sound, a proxy whose length differs from its master.
+- Stitching 40 s at 5760x2880 took 75 s (CPU x264); a 12 minute recording is about 23 minutes
+  and ~5 GB. `insta360.max_width: 3840` roughly halves that.
 
 - **Needs a real sample**: one short X-series clip (`.insv` + `.lrv`, ~20 s, two or three people
   talking) dropped in the Inbox. It settles the layout, lens order, fisheye FOV and audio channels,

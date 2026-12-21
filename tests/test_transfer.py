@@ -303,7 +303,7 @@ def test_insta360_uploads_keep_their_names_and_pair_up_in_the_inbox(http):
     assert send(http, LRV.upper(), b"proxy").json()["name"] == LRV.upper()[:-4] + ".lrv"   # only the extension is lowered
     state = http.get("/api/state").json()
     assert state["inbox"] == [VID] and state["upload"]["ext"].count(".insv") == 1 and ".lrv" in state["upload"]["ext"]
-    assert state["inbox_info"][VID]["badge"] == "360° · VID+LRV" and len(state["inbox_info"][VID]["files"]) == 2
+    assert state["inbox_info"][VID]["badge"] == "Insta360 · VID+LRV" and len(state["inbox_info"][VID]["files"]) == 2
     r = send(http, VID, b"again")                                               # T2/U4: refused, never renamed
     assert r.status_code == 409 and "paired" in r.json()["detail"]
     assert (http.ws.inbox / VID).read_bytes() == b"master" and len(inbox(http.ws)) == 2    # and no .part left behind
@@ -315,8 +315,8 @@ def test_one_insta360_recording_is_one_project(http, no_jobs):
         (http.ws.inbox / name).write_bytes(b"x")
     state = http.get("/api/state").json()
     assert state["inbox"] == ["LRV_20261220_160000_01_003.lrv", VID, X3[0], "plain.mp4", "renamed.insv"]
-    assert state["inbox_info"][X3[0]]["badge"] == "360° · 2 lenses+LRV"
-    assert state["inbox_info"]["LRV_20261220_160000_01_003.lrv"]["badge"] == "360° · LRV only (low quality)"
+    assert state["inbox_info"][X3[0]]["badge"] == "Insta360 · 2 lenses+LRV"
+    assert state["inbox_info"]["LRV_20261220_160000_01_003.lrv"]["badge"] == "Insta360 · LRV only (low quality)"
     assert "plain.mp4" not in state["inbox_info"]
     assert [w["name"] for w in state["inbox_waiting"]] == ["VID_20261220_170000_10_004.insv"]   # half an X3 recording
 

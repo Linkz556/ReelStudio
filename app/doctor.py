@@ -138,6 +138,10 @@ def check_ffmpeg() -> Check:
     if lacking:
         return Check("ffmpeg", FAIL, f"this ffmpeg build lacks the encoder(s): {', '.join(lacking)}",
                      "install your distribution's full ffmpeg package: " + tools.install_hint("ffmpeg"))
+    code, out = _run([tools.find("ffmpeg"), "-hide_banner", "-filters"])
+    if code == 0 and " v360 " not in out:           # only needed for Insta360 360 footage (.insv / .lrv)
+        return Check("ffmpeg", WARN, "this ffmpeg build lacks the v360 filter: Insta360 360° footage cannot be stitched",
+                     "ordinary videos work; for .insv files install ffmpeg 4.3 or newer: " + tools.install_hint("ffmpeg"))
     return Check("ffmpeg", OK, tools.find("ffmpeg"))
 
 

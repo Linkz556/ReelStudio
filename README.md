@@ -284,6 +284,38 @@ under Settings - or put it on a private network such as Tailscale, e.g.
 
 Keep the page open while a video uploads - closing it cancels the upload (the browser asks first).
 
+## Insta360 footage (360 cameras: X3 / X4 / X5)
+Drop the camera's files into `Inbox/` straight from the SD card - the `.insv` file(s) **and** the
+`.lrv` of the same recording - and **keep the camera's names** (`VID_20261214_211526_00_079.insv`,
+`VID_..._10_079.insv`, `LRV_..._11_079.lrv`): the date, time and number in the name are what
+pairs them. One recording is one line in the Inbox (`Insta360 · 2 lenses+LRV`) and one project.
+
+- **What happens:** Ingest stitches the two fisheye lenses into one 360 picture with ffmpeg
+  (no Insta360 Studio export needed) and shows it on the Ingest card - things should appear once
+  and unbroken where the two lenses meet. Reframe finds every face round the camera, follows
+  whoever is **talking** by voice, and cuts the 9:16 reel out of the sphere in that direction;
+  a change of speaker is a cut, never a pan across the room. Everything after that is the same
+  as for any video.
+- **Single-lens recordings** (an ordinary 16:9 picture under the same kind of name) are noticed
+  and handled like any other video.
+- **Only the `.lrv`?** It is accepted, but it is the camera's small preview copy: the reel will
+  look soft. Add the `.insv` for full quality.
+- **Uploading:** `.insv` / `.lrv` upload like any video but are never renamed; a name that is
+  already in the Inbox is refused instead of becoming `name (2)`. An 8K `.insv` can be larger
+  than `transfer.max_upload_gb` (20) - raise it, or copy the files into `Inbox/` directly.
+- **Settings (`insta360`):** `fisheye_fov` (195: degrees each lens sees - nudge it by 1-2 if
+  things at the seam show double or go missing), `swap_lenses`, `yaw` / `pitch` / `roll` (turn
+  the stitched sphere, e.g. for a camera mounted upside down: `roll` 180), `view_vfov` (80:
+  degrees the reel shows from top to bottom - smaller = closer), `max_width` (7680: widest 360
+  picture kept; 3840 halves the stitching time), `analysis` (`auto`: faces are looked for on
+  the `.lrv` when it is at least 1920 wide as a 360 picture, otherwise on a small copy of the
+  master).
+- **Good to know:** there is no stabilisation, so a tripod or a table gives a calmer reel than a
+  hand. The stitch is not calibrated per camera: things closer than about a metre to the seam
+  (the hand holding the camera) do not line up. Faces are found up to about 50 degrees above and
+  below the horizon. Someone who talks with their back or side to the camera cannot be seen
+  talking - the camera may stay on, or cut to, somebody else.
+
 ## Fixing mistakes
 - **In Kdenlive:** "Open in Kdenlive" in the GUI → edit → render from Kdenlive, or save and
   re-run *Render* in ReelStudio (it renders the saved .kdenlive). Re-running any step
@@ -310,6 +342,7 @@ and restart `llama-server`.
   inserts per video.
 - `motion`: `enabled` (animated clips on/off — off = still PNGs + `.ass` subtitles as before),
   `overlays`, `captions` (animate each part separately).
+- `insta360`: see *Insta360 footage* above.
 - `fps` (30), `server.port`, `comfyui.base_url` / `comfyui.autostart`, `split` (long videos:
   `min_seconds` before a video is split, `max_clips`, clip length `min_raw`-`max_raw`).
 - `server.host` (127.0.0.1 = this computer only) and `server.allowed_hosts`. ReelStudio has no

@@ -211,3 +211,13 @@ def test_explain_only_translates_known_tools():
     assert "ffmpeg is not installed" in tools.explain(FileNotFoundError(2, "No such file", "C:\\x\\ffmpeg.exe".replace("\\", "/")))
     assert tools.explain(FileNotFoundError(2, "No such file", "/data/video.mp4")) is None
     assert tools.explain(ValueError("x")) is None
+
+
+def test_ffmpeg_without_v360_is_a_warning_about_insta360_footage(monkeypatch):
+    monkeypatch.setattr(tools, "find", lambda name: "/usr/bin/" + name)
+    enc = " V..... libx264 \n A..... aac \n V..... qtrle \n"
+    monkeypatch.setattr(doctor, "_run", lambda cmd, timeout=20: (0, enc if "-encoders" in cmd else " .. scale  V->V \n"))
+    c = doctor.check_ffmpeg()
+    assert c.level == doctor.WARN and "v360" in c.detail and "Insta360" in c.detail
+    monkeypatch.setattr(doctor, "_run", lambda cmd, timeout=20: (0, enc if "-encoders" in cmd else " .S v360   V->V  Convert\n"))
+    assert doctor.check_ffmpeg().level == doctor.OK

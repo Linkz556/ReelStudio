@@ -52,7 +52,8 @@ def run(ctx) -> None:
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     compute = "float16" if device == "cuda" else "int8"
-    audio_path = ctx.out("ingest") / "normalized.mp4"
+    from ..media import sound_file
+    audio_path = sound_file(ctx.out("ingest"))          # normalized.mp4, or sound.m4a for 360 footage
 
     ctx.log(f"loading WhisperX {size} on {device} ({compute})")
     audit.tool("whisperx", [f"model={size}", f"device={device}", f"compute_type={compute}", "language=en",

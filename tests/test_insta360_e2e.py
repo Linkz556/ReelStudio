@@ -2,8 +2,9 @@
 a talking head painted into a 360 room at a known yaw, stored the three ways a camera may store
 its two lenses, under the camera's file names. Real ffmpeg and OpenCV, no GPU.
 
-There is no real .insv on this machine: what these tests cannot settle (the true layout, lens
-order, fisheye angle and sound channels of an X3 / X4 / X5) is listed in docs/insta360-plan.md."""
+Nothing is stitched as a whole: Ingest writes the sound, one still and probe.json; a clip is the
+camera's files again (hard links) plus its pieces; Reframe reads the pieces' frames directly.
+What synthetic files cannot settle is checked on a real card in tests/test_insta360_real.py."""
 from __future__ import annotations
 
 import json
@@ -42,12 +43,6 @@ def ws(tmp_path, monkeypatch):
     return isolate(monkeypatch, tmp_path / "reel studio")          # a path with a space, on purpose
 
 
-def use_proxy(ws) -> None:
-    """Look for faces on the camera's proxy whatever its size (the synthetic one is 640 wide; "auto"
-    would pass it over, as it does the real 1024-wide one)."""
-    ws.local.write_text(json.dumps({"insta360": {"analysis": "proxy"}}))
-
-
 def queue(ws) -> list:
     """What RUN ALL does: one project per Inbox entry."""
     from app.core import VIDEO_EXT, Project
@@ -63,8 +58,9 @@ def ingest(project) -> dict:
     return json.loads((project.dir / "steps" / "01_ingest" / "probe.json").read_text())
 
 
-def frame(video: Path, t: float, size=(960, 480)) -> np.ndarray:
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(t), "-i", str(video), "-frames:v", "1", "-vf",
+def frame(video: Path, t: float | None, size=(960, 480)) -> np.ndarray:
+    """One frame of a video (t seconds in) or a picture (t None), grey, at `size`."""
+    raw = subprocess.run(["ffmpeg", "-v", "error", *(["-ss", str(t)] if t is not None else []), "-i", str(video), "-frames:v", "1", "-vf",
                           f"scale={size[0]}:{size[1]}", "-f", "rawvideo", "-pix_fmt", "gray", "-"],
                          capture_output=True, check=True).stdout
     return np.frombuffer(raw, np.uint8).reshape(size[1], size[0]).astype(np.float32)
@@ -79,9 +75,8 @@ def streams(video: Path) -> list[dict]:
 # ------------------------------------------------------------------ ingest: the three layouts
 
 @pytest.mark.parametrize("layout, yaw", [("sbs", 200.0), ("two_streams", 355.0), ("two_files", 182.0)])
-def test_ingest_stitches_every_layout_into_the_same_360_picture(ws, rooms, layout, yaw):
+def test_ingest_moves_the_recording_and_stitches_nothing_but_one_still(ws, rooms, layout, yaw):
     truth = rooms(yaw)
-    use_proxy(ws)
     n = fx.make_recording(ws.inbox, truth, layout)
     (ws.inbox / "notes.txt").write_text("not footage")
     projects = queue(ws)
@@ -93,25 +88,25 @@ def test_ingest_stitches_every_layout_into_the_same_360_picture(ws, rooms, layou
     kept = sorted(f.name for f in (p.dir / "source").iterdir())
     assert kept == sorted(n["masters"] + [n["proxy"]])              # every file moved, under the camera's names
     assert sorted(f.name for f in ws.inbox.iterdir()) == ["notes.txt"]
-    assert probe["projection"] == "equirect" and probe["layout"] == layout
-    assert (probe["normalized"]["width"], probe["normalized"]["height"]) == (1920, 960)      # 2:1, the lenses' full size
-    assert probe["normalized"]["fps"] == 30 and probe["normalized"]["has_audio"]
-    assert abs(probe["normalized"]["duration"] - SECONDS) < 0.3
-    assert probe["audio_channels_in"] == 2 and probe["proxy_offset"] == 0 and n["proxy"] in probe["analysis_from"]
+    assert probe["projection"] == "dfisheye" and probe["layout"] == layout and probe["lenses"] == n["masters"]
+    assert probe["fisheye"] == [1920, 960] and probe["rate"] == [30, 1] and "normalized" not in probe
+    assert probe["pieces"] == [[0, probe["frames"]]] and abs(probe["frames"] - SECONDS * 30) <= 6     # the whole recording
+    assert abs(probe["duration"] - SECONDS) < 0.3 and probe["audio_channels_in"] == 2
     st = p.state
-    assert st["projection"] == "equirect" and st["insta360"]["layout"] == layout
+    assert st["projection"] == "dfisheye" and st["insta360"]["layout"] == layout
     assert Path(st["source_path"]) == p.dir / "source" / n["masters"][0]
 
     step = p.dir / "steps" / "01_ingest"
-    v = next(s for s in streams(step / "analysis.mp4") if s["codec_type"] == "video")
-    assert (v["width"], v["height"]) == (1920, 960) and not any(s["codec_type"] == "audio" for s in streams(step / "analysis.mp4"))
+    made = sorted(f.name for f in step.iterdir())
+    assert not [f for f in made if f.endswith(".mp4")]              # no stitched video, no small copy: nothing to wait for
+    a = [s for s in streams(step / "sound.m4a")]
+    assert [s["codec_type"] for s in a] == ["audio"] and a[0]["channels"] == 2 and abs(float(a[0]["duration"]) - SECONDS) < 0.3
     assert (step / "equirect.jpg").stat().st_size > 10_000
-    # the stitched picture is the room that was recorded: same things in the same places
-    for video, tol in ((step / "normalized.mp4", 6.0), (step / "analysis.mp4", 9.0)):
-        diff = np.abs(frame(video, 3.0) - frame(truth, 3.0))
-        assert float(diff.mean()) < tol, f"{video.name}: mean difference {diff.mean():.1f}"
+    # the one stitched picture is the room that was recorded: same things in the same places
+    diff = np.abs(frame(step / "equirect.jpg", None) - frame(truth, probe["duration"] / 2))
+    assert float(diff.mean()) < 6.0, f"mean difference {diff.mean():.1f}"
     labels = [a["label"] for a in st["steps"]["ingest"]["artifacts"]]
-    assert any("360° picture" in l for l in labels) and any("faces" in l for l in labels)
+    assert any("360° picture" in l for l in labels) and any("sound" in l for l in labels)
 
     ingest(p)                                                        # running it again moves nothing and still works
     assert sorted(f.name for f in (p.dir / "source").iterdir()) == kept
@@ -123,12 +118,10 @@ def test_swap_lenses_and_yaw_settings_turn_the_picture(ws, rooms):
     ws.local.write_text(json.dumps({"insta360": {"swap_lenses": True}}))
     p = queue(ws)[0]
     probe = ingest(p)
-    out = p.dir / "steps" / "01_ingest" / "normalized.mp4"
-    assert probe["stitch"]["swap_lenses"] is True and probe["analysis_from"] == "the master"
-    swapped, real = frame(out, 3.0), frame(truth, 3.0)
+    assert probe["stitch"]["swap_lenses"] is True
+    swapped, real = frame(p.dir / "steps" / "01_ingest" / "equirect.jpg", None), frame(truth, probe["duration"] / 2)
     assert float(np.abs(swapped - real).mean()) > 6.0               # the other lens in front: not the same picture ...
     assert float(np.abs(np.roll(swapped, 480, axis=1) - real).mean()) < 6.0     # ... but the room turned half way round
-    assert not (p.dir / "steps" / "01_ingest" / "analysis.mp4").exists()        # 1920 wide: faces are found on it directly
 
 
 def test_four_channel_sound_becomes_stereo_from_the_first_channel(ws, rooms):
@@ -136,7 +129,7 @@ def test_four_channel_sound_becomes_stereo_from_the_first_channel(ws, rooms):
     p = queue(ws)[0]
     probe = ingest(p)
     assert probe["audio_channels_in"] == 4
-    out = p.dir / "steps" / "01_ingest" / "normalized.mp4"
+    out = p.dir / "steps" / "01_ingest" / "sound.m4a"
     a = next(s for s in streams(out) if s["codec_type"] == "audio")
     assert a["channels"] == 2 and int(a["sample_rate"]) == 48000
     pcm = np.frombuffer(subprocess.run(["ffmpeg", "-v", "error", "-i", str(out), "-f", "f32le", "-ac", "2", "-"],
@@ -146,47 +139,15 @@ def test_four_channel_sound_becomes_stereo_from_the_first_channel(ws, rooms):
     assert "4 channels (ambisonic)" in log
 
 
-def test_a_proxy_that_starts_late_is_lined_up_by_its_sound(ws, rooms):
-    truth = rooms(200.0)
-    use_proxy(ws)
-    fx.make_recording(ws.inbox, truth, "sbs", proxy_trim=1.0)       # the proxy lacks the first second
-    p = queue(ws)[0]
-    probe = ingest(p)
-    assert probe["proxy_offset"] == pytest.approx(-1.0, abs=0.05)    # I3, on real sound
-    step = p.dir / "steps" / "01_ingest"
-    v = next(s for s in streams(step / "analysis.mp4") if s["codec_type"] == "video")
-    assert abs(float(v["duration"]) - SECONDS) < 0.3
-    assert float(np.abs(frame(step / "analysis.mp4", 4.0) - frame(truth, 4.0)).mean()) < 9.0     # same moment, same picture
-
-
-def test_a_proxy_that_cannot_be_used_never_fails_the_step(ws, rooms):
+def test_the_proxy_is_kept_but_never_needed(ws, rooms):
+    """With its master there, the .lrv is only moved along: faces are looked for on the master's
+    own frames. A proxy that is not even a video fails nothing."""
     n = fx.make_recording(ws.inbox, rooms(200.0), "sbs")
     (ws.inbox / n["proxy"]).write_bytes(b"not a video at all")
     p = queue(ws)[0]
     probe = ingest(p)
-    assert probe["analysis_from"] == "the master" and probe["projection"] == "equirect"
-    assert "could not be read" in (p.dir / "steps" / "01_ingest" / "log.txt").read_text()
-
-
-def test_a_small_proxy_is_passed_over_and_the_master_gives_the_small_copy(ws, rooms):
-    """The default ("auto"): a 640-wide proxy is too small to read a mouth on. With a master wider
-    than 1920 the small copy comes out of the stitch itself."""
-    truth = rooms(200.0)
-    n = fx.make_recording(ws.inbox, truth, "sbs")
-    p = queue(ws)[0]
-    probe = ingest(p)
-    step = p.dir / "steps" / "01_ingest"
-    assert probe["analysis_from"] == "the master" and not (step / "analysis.mp4").exists()    # 1920 wide: used directly
-    assert "only 640 wide" in (step / "log.txt").read_text() and (p.dir / "source" / n["proxy"]).is_file()
-
-    big = fx.make_recording(ws.inbox, truth, "sbs", seq=2, size=2560)
-    q = queue(ws)[0]
-    probe = ingest(q)
-    step = q.dir / "steps" / "01_ingest"
-    assert (probe["normalized"]["width"], probe["normalized"]["height"]) == (2560, 1280) and big["proxy"]
-    v = next(s for s in streams(step / "analysis.mp4") if s["codec_type"] == "video")
-    assert (v["width"], v["height"]) == (1920, 960) and abs(float(v["duration"]) - SECONDS) < 0.3
-    assert float(np.abs(frame(step / "analysis.mp4", 3.0) - frame(truth, 3.0)).mean()) < 6.0
+    assert probe["projection"] == "dfisheye" and probe["lenses"] == n["masters"]
+    assert (p.dir / "source" / n["proxy"]).read_bytes() == b"not a video at all"
 
 
 def test_a_lone_lrv_is_accepted_with_a_warning(ws, rooms):
@@ -195,7 +156,7 @@ def test_a_lone_lrv_is_accepted_with_a_warning(ws, rooms):
     p = queue(ws)[0]
     assert p.state["source_name"] == n["proxy"] and p.state["insta360"]["masters"] == []
     probe = ingest(p)
-    assert (probe["normalized"]["width"], probe["normalized"]["height"]) == (640, 320) and probe["layout"] == "sbs"
+    assert probe["fisheye"] == [640, 320] and probe["layout"] == "sbs" and probe["lenses"] == [n["proxy"]]
     assert "low-resolution proxy" in (p.dir / "steps" / "01_ingest" / "log.txt").read_text()
 
 
@@ -279,12 +240,11 @@ def face_in(video: Path, t: float):
 def test_reframe_follows_the_talker_wherever_they_sit(ws, rooms, layout, yaw, record_property):
     """The talker at yaw 200 (behind the camera), at 355 (across the tracker's seam: x wraps there)
     and at 182 (across the edge of the 360 picture itself) - one per layout."""
-    if layout == "sbs":
-        use_proxy(ws)                                               # one of the three on the 640-wide proxy
     fx.make_recording(ws.inbox, rooms(yaw), layout)
     p = queue(ws)[0]
     track = reframe(p)
     assert track["projection"] == "equirect" and track["vfov"] == 80 and (track["width"], track["height"]) == (1920, 960)
+    assert not list((p.dir / "steps").rglob("normalized.mp4"))      # the view came straight from the camera's files
     errors = yaw_errors(track, yaw)
     assert len(errors) >= 0.9 * len(track["track"]) > 25            # the face was found ...
     record_property("max_yaw_error_deg", round(max(errors), 2))
@@ -340,33 +300,130 @@ def test_a_locked_track_is_honoured_on_360_footage(ws, rooms):
 
 # ------------------------------------------------------------------ clips of a long 360 recording
 
-def test_a_clip_cut_from_a_360_recording_is_360_footage_too(ws, rooms):
-    """Clip & Cut makes child projects from the stitched video: they inherit projection "equirect",
-    so their own Reframe cuts a view out of the sphere instead of cropping the 2:1 picture."""
+def test_a_clip_of_a_360_recording_is_its_files_and_its_pieces_not_a_video(ws, rooms):
+    """Find Clips on 360 footage cuts and encodes nothing: the child gets the recording's files as
+    hard links (the same bytes on disk) and the pieces it is made of, on the camera's frame grid.
+    Its Ingest cuts the clip's sound; its Reframe reads only the pieces."""
     from app import clips, pipeline
-    from app.core import Project
+    from app.core import Project, write_json
+    from app.steps import reframe as step
     from tests.fakes import fake_transcript
     yaw = 200.0
-    fx.make_recording(ws.inbox, rooms(yaw), "sbs", proxy=False)
+    n = fx.make_recording(ws.inbox, rooms(yaw), "two_files", proxy=False)
     parent = queue(ws)[0]
     ingest(parent)
     tr = fake_transcript(SECONDS)
+    segs = tr["segments"]
     split_dir = parent.step_dir(3, "split")
-    clip = {"title": "Second half", "pieces": [[tr["segments"][1]["start"], tr["segments"][3]["end"]]], "ids": [1, 2, 3]}
+    clip = {"title": "First and last", "pieces": [[segs[0]["start"], segs[0]["end"]], [segs[2]["start"], segs[3]["end"]]],
+            "ids": [0, 2, 3]}
     slug = clips.make_child(parent, split_dir, parent.dir / "steps" / "01_ingest", tr, clip, 0, 30, log=lambda m: None)
     child = Project(slug)
-    assert child.state["projection"] == "equirect" and "insta360" not in child.state
+    group = child.state["insta360"]
+    assert child.state["projection"] == "dfisheye" and group["masters"] == n["masters"] and group["from"] == parent.slug
+    files = sorted(f.name for f in (child.dir / "source").iterdir())
+    assert files == sorted(n["masters"] + ["transcript.json"])      # no clip video
+    for m in n["masters"]:                                          # the same file, not a copy
+        assert (child.dir / "source" / m).stat().st_ino == (parent.dir / "source" / m).stat().st_ino
+    pieces = group["pieces"]
+    want = [[segs[0]["start"] - clips.PAD, segs[0]["end"] + clips.PAD], [segs[2]["start"] - clips.PAD, segs[3]["end"] + clips.PAD]]
+    assert len(pieces) == 2 and all(abs(fs - max(a, 0) * 30) <= 1 and abs(fe - b * 30) <= 1 for (fs, fe), (a, b) in zip(pieces, want))
+    total = sum(fe - fs for fs, fe in pieces)
+    new = json.loads((child.dir / "source" / "transcript.json").read_text())
+    assert new["duration"] == pytest.approx(total / 30) and [g["src_id"] for g in new["segments"]] == [0, 2, 3]
+
     probe = ingest(child)
-    assert probe["projection"] == "equirect" and (probe["normalized"]["width"], probe["normalized"]["height"]) == (1920, 960)
-    from app.core import write_json
-    from app.steps import reframe as step
-    write_json(child.step_dir(2, "transcribe") / "transcript.json",
-               json.loads((child.dir / "source" / "transcript.json").read_text()))
+    assert probe["projection"] == "dfisheye" and probe["pieces"] == pieces and probe["duration"] == pytest.approx(total / 30, abs=1e-3)
+    sound = next(s for s in streams(child.dir / "steps" / "01_ingest" / "sound.m4a"))
+    assert abs(float(sound["duration"]) - total / 30) < 0.15         # the clip's sound, not the recording's
+    write_json(child.step_dir(2, "transcribe") / "transcript.json", new)
     step.run(pipeline.Ctx(child, 4, "reframe"))
     track = json.loads((child.dir / "steps" / "04_reframe" / "crop_track.json").read_text())
     assert track["projection"] == "equirect" and max(yaw_errors(track, yaw)) <= 15
-    face = face_in(child.dir / "steps" / "04_reframe" / "reframed.mp4", 1.5)
+    assert abs(track["track"][-1]["t"] - total / 30) < 0.4           # samples on the CLIP's timeline
+    out = child.dir / "steps" / "04_reframe" / "reframed.mp4"
+    v = next(s for s in streams(out) if s["codec_type"] == "video")
+    assert (v["width"], v["height"]) == (1080, 1920) and abs(float(v["duration"]) - total / 30) < 0.15
+    face = face_in(out, 1.5)
     assert face is not None and abs(face[0] - 0.5) < 0.12
+
+    import shutil
+    shutil.rmtree(parent.dir)                                        # the recording's project may go: the clip has its own links
+    step.run(pipeline.Ctx(child, 4, "reframe"))
+    assert out.stat().st_size > 10_000
+
+
+def test_the_pieces_of_a_360_clip_are_cut_on_the_frame(ws, rooms):
+    """The clip plays exactly its pieces: every frame of the reel shows the frame of the recording
+    that reel360.to_master names (a room that turns a little every frame tells the frames apart)."""
+    from fractions import Fraction
+
+    from app import insta360_io, reel360
+    n = fx.make_recording(ws.inbox, rooms(200.0), "two_files", proxy=False)
+    p = queue(ws)[0]
+    probe = ingest(p)
+    files = [p.dir / "source" / m for m in n["masters"]]
+    pieces, rate = [[7, 19], [64, 71], [120, 133]], Fraction(30)
+    got = list(insta360_io.analysis_frames(files, "two_files", pieces, rate, False, 1, 96))
+    assert len(got) == reel360.clip_frames(pieces)
+    whole = list(insta360_io.analysis_frames(files, "two_files", [[0, probe["frames"]]], rate, False, 1, 96))
+    assert len(whole) == probe["frames"]
+    for m, pic in enumerate(got):
+        errs = [float(np.abs(pic.astype(np.float32) - w.astype(np.float32)).mean()) for w in whole]
+        assert int(np.argmin(errs)) == reel360.to_master(pieces, m), f"clip frame {m}"
+    every = list(insta360_io.analysis_frames(files, "two_files", pieces, rate, False, 5, 96))
+    assert len(every) == len(reel360.samples(len(got), 5)) and all(np.array_equal(a, got[5 * k]) for k, a in enumerate(every))
+
+
+def test_a_disk_that_cannot_link_makes_the_clip_read_the_recordings_own_files(ws, rooms, monkeypatch):
+    """The fallback: no hard links (another drive, an odd filesystem) -> the clip remembers where the
+    recording's files are instead. Nothing is copied, nothing half-linked is left behind."""
+    import os
+
+    from app import clips, pipeline
+    from app.core import Project, write_json
+    from app.steps import reframe as step
+    from tests.fakes import fake_transcript
+    n = fx.make_recording(ws.inbox, rooms(200.0), "two_files", proxy=False)
+    parent = queue(ws)[0]
+    ingest(parent)
+    real_link, calls = os.link, []
+
+    def second_link_fails(src, dst, **kw):
+        calls.append(dst)
+        if len(calls) == 2:
+            raise OSError(18, "Invalid cross-device link")
+        return real_link(src, dst, **kw)
+    monkeypatch.setattr(os, "link", second_link_fails)
+    tr = fake_transcript(SECONDS)
+    said: list[str] = []
+    slug = clips.make_child(parent, parent.step_dir(3, "split"), parent.dir / "steps" / "01_ingest", tr,
+                            {"title": "x", "pieces": [[1.0, 3.0]], "ids": [1]}, 0, 30, log=said.append)
+    child = Project(slug)
+    assert sorted(f.name for f in (child.dir / "source").iterdir()) == ["transcript.json"]     # the first link was taken back
+    assert child.state["insta360"]["dir"] == str(parent.dir / "source") and any("cannot link" in m for m in said)
+    assert Path(child.state["source_path"]) == parent.dir / "source" / n["masters"][0]
+    probe = ingest(child)
+    assert probe["pieces"] == child.state["insta360"]["pieces"] and sorted(f.name for f in (parent.dir / "source").iterdir()) == sorted(n["masters"])
+    write_json(child.step_dir(2, "transcribe") / "transcript.json", json.loads((child.dir / "source" / "transcript.json").read_text()))
+    step.run(pipeline.Ctx(child, 4, "reframe"))
+    assert (child.dir / "steps" / "04_reframe" / "reframed.mp4").stat().st_size > 10_000
+
+
+def test_transcribe_is_given_the_sound_file_of_360_footage(tmp_path):
+    from app.media import sound_file
+    assert sound_file(tmp_path) == tmp_path / "sound.m4a"
+    (tmp_path / "normalized.mp4").write_bytes(b"x")
+    assert sound_file(tmp_path) == tmp_path / "normalized.mp4"       # ordinary footage: as it always was
+
+
+def test_a_clip_made_by_the_stitching_days_says_what_to_do(ws):
+    from app.core import Project
+    from tests.conftest import make_video
+    p = Project.create(make_video(ws.inbox / "old-clip.mp4", seconds=2, size="640x320"))
+    p.update(projection="equirect")
+    with pytest.raises(RuntimeError, match="older ReelStudio"):
+        ingest(p)
 
 
 def test_a_clip_of_an_ordinary_video_stays_ordinary(ws):

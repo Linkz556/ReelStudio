@@ -124,8 +124,6 @@
     "roll": 0,
     "view_vfov": 80,
     "wide_vfov": 110,
-    "max_width": 7680,
-    "analysis": "auto",
-    "note": "Insta360 360 footage (.insv + .lrv): fisheye_fov = degrees per lens (move it by 1-2 if the seam shows double or missing things), swap_lenses / yaw / pitch / roll turn the stitched sphere, view_vfov = degrees the reel shows top to bottom, wide_vfov = the widest it may open for a wide shot (when the talker cannot be named), max_width = widest 360 picture kept, analysis = what faces are looked for on (auto / proxy / master)"
+    "note": "Insta360 360 footage (.insv + .lrv): fisheye_fov = degrees per lens (move it by 1-2 if the seam shows double or missing things), swap_lenses / yaw / pitch / roll turn the sphere, view_vfov = degrees the reel shows top to bottom, wide_vfov = the widest it may open for a wide shot (when the talker cannot be named). The recording is never stitched as a whole: Reframe reads the frames of a reel straight from the camera's files"
   }
 }

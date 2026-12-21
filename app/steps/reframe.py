@@ -11,11 +11,17 @@ dead-zone + smoothing while they talk, a cut just before the sentence where the 
 changes, never a drift to a listener; "mm-hmm"s don't move it. Every frame is then cropped and piped to ffmpeg.
 Outputs: crop_track.json (editable: x/y centre + speaker per sample), reframed.mp4
 
-360 footage (Insta360, probe.json projection "equirect"): the people can be anywhere round the
+360 footage (Insta360, probe.json projection "dfisheye"): the people can be anywhere round the
 camera, so faces are looked for on six flat views cut out of the sphere, and a face's place is
 its direction (yaw, pitch - app/sphere.py). The same tracker follows the talker by voice, with
 x as a circle (the short way round, never a pan across the whole room), and every frame of the
-reel is a flat 9:16 view cut out of the full-size 360 picture in that direction.
+reel is a flat 9:16 view in that direction.
+The recording is never stitched into a 360 video. This step is the only place where pixels of
+the sphere are computed, and only for the clip's pieces (app/reel360.py): ~6 frames a second are
+read from the camera's files and the flat views cut STRAIGHT out of the two fisheye pictures
+(sphere.fisheye_maps); then ffmpeg renders the 1080x1920 view from the same files in one
+resampling (v360, fisheye -> flat), steered frame by frame by view.cmd (a sendcmd script made
+from the camera track: a cut stays a cut, reel360 CS1-CS4).
 What is different there (all of it only on 360 footage; flat footage is tracked byte for byte as
 before - tests/test_reframe_flat_unchanged.py):
   - who is who: a face keeps its id by its place in the picture OR in the room (a hand turns the
@@ -50,7 +56,7 @@ VIEW_W, VIEW_H = 640, 800                 # taller than wide: 51 degrees up and 
 MAX_JUMP_360 = 12 / 360    # a face moves less than 12 degrees between samples (people sit 20+ apart)
 MIN_FACE_DEG = 4.0         # a "face" narrower than this is a pattern on the wall (real ones: 7 degrees and up)
 DEADZONE_360 = 0.018       # the same share of the 9:16 view as DEADZONE is of a flat crop (~6 degrees)
-STILL_DEG = 0.05           # the view's lookup table is reused while the camera moved less than this
+ANALYSIS_SIDE = 1440       # faces are looked for with each fisheye circle shrunk to this (7.4 pixels a degree)
 # Where the mouth is in a face box depends on where the camera is: held low it looks up at people
 # and the mouth sits much higher in the box than from eye level (seen on real footage: the fixed
 # "80% down" patch was all beard and chin, and that man's talking went unnoticed). So on 360
@@ -165,17 +171,38 @@ def _detect(src: str, fps: float, log) -> tuple[list[dict], int, int, int]:
     return samples, W, H, n
 
 
-def _faces_360(frame, views: list, det) -> list[dict]:
-    """Every face in one 360 picture, each person once, with mouth + upper-face patches.
+class Lenses:
+    """How to cut a flat view out of one frame of the two fisheye circles side by side (w x h
+    pixels; fov, turn: the lens angle and the stitch settings' rotation - sphere.fisheye_maps)."""
+
+    def __init__(self, w: int, h: int, fov: float, turn=None) -> None:
+        from .. import sphere
+        self.w, self.h, self.fov, self.turn = int(w), int(h), float(fov), turn or sphere.NO_TURN
+
+    def maps(self, view):
+        from .. import sphere
+        return sphere.fisheye_maps(view, self.w, self.h, self.fov, self.turn)                 # FM1
+
+    def cut(self, frame, view):
+        import cv2
+        return cv2.remap(frame, *self.maps(view), cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+
+    def band(self):
+        """Tables for the strip round the horizon that _ring reads (made once)."""
+        from .. import sphere
+        return sphere.band_maps(2 * RING, RING_TOP, RING_BOTTOM, self.w, self.h, self.fov, self.turn)
+
+
+def _faces_360(frame, lenses: Lenses, views: list, det) -> list[dict]:
+    """Every face in one frame of 360 footage, each person once, with mouth + upper-face patches.
     views: [(View, map_x, map_y)] - the flat views to look in (their lookup tables made once)."""
     import cv2
 
     from .. import sphere
 
-    H, W = frame.shape[:2]
     found = []
     for view, mx, my in views:
-        flat = cv2.remap(frame, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+        flat = cv2.remap(frame, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
         _, faces = det.detect(flat)
         for f in faces if faces is not None else []:
             x, y, w, h = (float(v) for v in f[:4])       # YuNet: x y w h, eyes, nose, mouth corners, score
@@ -195,8 +222,7 @@ def _faces_360(frame, views: list, det) -> list[dict]:
         # whichever of the six views found the face (a person on an edge does not seem to "move")
         box = 60.0                                        # the face is this many pixels wide in its own view
         own = sphere.View(d["yaw"], d["pitch"], 128, 128, box / 2 / np.tan(np.radians(d["ang_w"]) / 2))
-        gray = cv2.cvtColor(cv2.remap(frame, *sphere.view_maps(own, W, H), cv2.INTER_LINEAR,
-                                      borderMode=cv2.BORDER_WRAP), cv2.COLOR_BGR2GRAY)
+        gray = cv2.cvtColor(lenses.cut(frame, own), cv2.COLOR_BGR2GRAY)
         w, h = box, box * min(d["ratio"], 2.0)
         x, y = 64 - w / 2, 64 - h / 2
         fx, fy = sphere.angles_to_xy(d["yaw"], d["pitch"])
@@ -208,12 +234,12 @@ def _faces_360(frame, views: list, det) -> list[dict]:
                     "mouth_at": round(min(max(d["mouth_at"], 0.0), 1.5), 3), "eyes": round(d["eyes"], 3),
                     "lower": cv2.resize(strip, (32, STRIP_ROWS)).astype(np.float32) if strip.size else None,
                     "mouth": None,                                         # placed per person: _place_mouths
-                    "body": _body(frame, d["yaw"], d["pitch"], d["ang_w"], d["ang_w"] * min(d["ratio"], 2.0)),
+                    "body": _body(frame, lenses, d["yaw"], d["pitch"], d["ang_w"], d["ang_w"] * min(d["ratio"], 2.0)),
                     "upper": _patch(gray, x + w / 2, y + 0.38 * h, 0.80 * w, 0.30 * h)})
     return out
 
 
-def _body(frame, yaw: float, pitch: float, face_w: float, face_h: float):
+def _body(frame, lenses: Lenses, yaw: float, pitch: float, face_w: float, face_h: float):
     """The body patch of the person whose face is at (yaw, pitch): BODY_W x BODY_H grey, blurred
     (cloth texture and sensor noise out, limbs in), brightness and contrast evened. None: no body in sight."""
     import cv2
@@ -227,8 +253,7 @@ def _body(frame, yaw: float, pitch: float, face_w: float, face_h: float):
     f = BODY_W / np.tan(np.radians(wide) / 2)
     h = int(round(2 * f * np.tan(np.radians(tall) / 2)))
     view = sphere.View(sphere.wrap360(yaw), centre, 2 * BODY_W, max(h, 2), f)
-    cut = cv2.remap(frame, *sphere.view_maps(view, frame.shape[1], frame.shape[0]), cv2.INTER_LINEAR,
-                    borderMode=cv2.BORDER_WRAP)
+    cut = lenses.cut(frame, view)
     grey = cv2.resize(cv2.cvtColor(cut, cv2.COLOR_BGR2GRAY), (BODY_W, BODY_H), interpolation=cv2.INTER_AREA)
     return _even(cv2.GaussianBlur(grey, (0, 0), 1.0).astype(np.float32))
 
@@ -282,12 +307,12 @@ RING = 720                # the horizon as a ring of this many columns (half a d
 RING_TOP, RING_BOTTOM = 0.28, 0.55    # ... averaged over this band of the picture (above the hand, below the ceiling)
 
 
-def _ring(frame):
-    """The brightness of the 360 picture round the horizon, RING numbers (sphere.turn_between)."""
+def _ring(frame, band):
+    """The brightness of the 360 picture round the horizon, RING numbers (sphere.turn_between).
+    band: Lenses.band() - the strip is read straight from the fisheye picture."""
     import cv2
-    H = frame.shape[0]
-    band = cv2.cvtColor(frame[int(RING_TOP * H):int(RING_BOTTOM * H)], cv2.COLOR_BGR2GRAY)
-    return cv2.resize(band, (RING, 8), interpolation=cv2.INTER_AREA).astype(np.float64)
+    strip = cv2.cvtColor(cv2.remap(frame, band[0], band[1], cv2.INTER_LINEAR), cv2.COLOR_BGR2GRAY)
+    return cv2.resize(strip, (RING, 8), interpolation=cv2.INTER_AREA).astype(np.float64)
 
 
 def _turn(before, after) -> float:
@@ -316,47 +341,37 @@ def people_360(samples: list[dict]) -> list[list[int]]:
     return link_tracks(picture, MAX_JUMP_360, True, also=room_frames(samples))                        # LT1-LT6
 
 
-def _detect_360(src: str, fps: float, log) -> tuple[list[dict], int]:
-    """Every face per sample of a 360 video, as directions. Same samples as _detect, with x = yaw
-    as a fraction of the full turn (it wraps) and y = pitch from straight up (0) to straight down (1)."""
+def _detect_360(frames, lenses: Lenses, step: float, log, progress=None, expect: int = 0) -> list[dict]:
+    """Every face per sample of 360 footage, as directions. Same samples as _detect, with x = yaw
+    as a fraction of the full turn (it wraps) and y = pitch from straight up (0) to straight down (1).
+    frames: the samples' pictures, in order (the two fisheye circles side by side, as `lenses`
+    says - insta360_io.analysis_frames); step: seconds from one sample to the next."""
     import cv2
 
     from .. import sphere
     from ..core import ASSETS
 
-    cap = cv2.VideoCapture(src)
-    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    every = max(1, round(fps / 6))
-    det, views = None, []
-    samples, i = [], 0
+    det = cv2.FaceDetectorYN.create(str(ASSETS / "models" / "yunet.onnx"), "", (VIEW_W, VIEW_H), 0.6, 0.3, 50)
+    views = []
+    for yaw in VIEW_YAWS:
+        v = sphere.View.of(yaw, VIEW_PITCH, VIEW_W, VIEW_H, hfov=VIEW_HFOV)
+        views.append((v, *lenses.maps(v)))                                             # FM1, made once
+    band = lenses.band()
+    samples = []
     ring, turned = None, 0.0
-    while True:
-        ok = cap.grab()
-        if not ok:
-            break
-        if i % every == 0:
-            ok, frame = cap.retrieve()
-            if not ok:
-                break
-            if det is None:
-                H, W = frame.shape[:2]
-                det = cv2.FaceDetectorYN.create(str(ASSETS / "models" / "yunet.onnx"), "",
-                                                (VIEW_W, VIEW_H), 0.6, 0.3, 50)
-                for yaw in VIEW_YAWS:
-                    v = sphere.View.of(yaw, VIEW_PITCH, VIEW_W, VIEW_H, hfov=VIEW_HFOV)
-                    views.append((v, *sphere.view_maps(v, W, H)))                          # VM1, made once
-            now = _ring(frame)
-            turned += _turn(ring, now) if ring is not None else 0.0
-            ring = now
-            samples.append({"t": round(i / fps, 3), "turned": round(turned, 2), "faces": _faces_360(frame, views, det)})
-        i += 1
-    cap.release()
+    for k, frame in enumerate(frames):
+        now = _ring(frame, band)
+        turned += _turn(ring, now) if ring is not None else 0.0
+        ring = now
+        samples.append({"t": round(k * step, 3), "turned": round(turned, 2), "faces": _faces_360(frame, lenses, views, det)})
+        if progress and expect and k % 12 == 0:
+            progress(min(k / expect, 1.0))
     _place_mouths(samples)
     most = max((len(s["faces"]) for s in samples), default=0)
-    log(f"sampled {len(samples)} frames of the 360° picture ({len(VIEW_YAWS)} views each), faces found in "
+    log(f"sampled {len(samples)} frames of the two fisheye pictures ({len(VIEW_YAWS)} flat views each), faces found in "
         f"{sum(1 for s in samples if s['faces'])}, 2+ faces in {sum(1 for s in samples if len(s['faces']) > 1)}, "
         f"at most {most} at once")
-    return samples, n
+    return samples
 
 
 HEAD_K = 0.8         # mouth motion minus this much upper-face motion = talking, not head movement
@@ -616,14 +631,13 @@ def shot_key(p: dict):
 def run(ctx) -> None:
     src = ctx.out("ingest") / "normalized.mp4"
     whole = read_json(ctx.out("ingest") / "probe.json")
+    if whole.get("projection") == "dfisheye":                # 360 footage: the camera's two fisheye pictures
+        return _run_360(ctx, whole)
+    if whole.get("projection") == "equirect":
+        raise RuntimeError("this project was ingested by an older ReelStudio (a stitched 360° video) - re-run it "
+                           "from Ingest: 360° footage is now read from the camera's files directly")
     probe = whole["normalized"]
     fps = probe["fps"]
-    sphere_in = whole.get("projection") == "equirect"        # 360 footage: the frame is the whole sphere
-    if sphere_in:
-        from .. import sphere
-        from ..insta360 import stitch_settings
-        cfg360 = stitch_settings(ctx.settings)                                            # ST1
-        vfov, wide_vfov = cfg360["view_vfov"], max(cfg360["wide_vfov"], cfg360["view_vfov"])
 
     track_path = ctx.dir / "crop_track.json"
     existing = read_json(track_path)
@@ -632,13 +646,7 @@ def run(ctx) -> None:
         ctx.decide("camera path", "hand-edited track", "crop_track.json is marked locked")
         track, W, H = existing["track"], existing["width"], existing["height"]
     else:
-        if sphere_in:
-            small = ctx.out("ingest") / "analysis.mp4"       # the low-resolution copy (from the camera's proxy)
-            ctx.status("looking for faces all round the camera")
-            samples, _ = _detect_360(str(small if small.exists() else src), fps, ctx.log)
-            W, H = probe["width"], probe["height"]
-        else:
-            samples, W, H, _ = _detect(str(src), fps, ctx.log)
+        samples, W, H, _ = _detect(str(src), fps, ctx.log)
         tr = read_json(ctx.out("transcribe") / "transcript.json") or {}
         segments = tr.get("segments", [])
         voices = None
@@ -647,54 +655,25 @@ def run(ctx) -> None:
             ctx.status("telling the voices apart")
             from ..voices import sentence_voices
             voices = sentence_voices(str(src), segments, ctx.log)
-        if sphere_in:
-            track = _follow_speaker(samples, segments, ctx.log, voices, wrap=True, vfov=vfov, wide_vfov=wide_vfov)
-            for p in track:
-                if p["speaker"] is None and p.get("wide") is None:   # nobody seen yet: look straight ahead (front lens)
-                    p["x"], p["y"] = 0.0, 0.5
-                yaw, pitch = sphere.xy_to_angles(p["x"], p["y"])
-                p.update(yaw=round(yaw, 2), pitch=round(pitch, 2))
-            ctx.decide("people round the camera", max((len(x["faces"]) for x in samples), default=0),
-                       "most faces seen in one sample of the 360° picture (six flat views, a face seen in two "
-                       "views counted once)", "SP4", views=len(VIEW_YAWS), samples=len(samples))
-            write_json(track_path, {"width": W, "height": H, "locked": False, "projection": "equirect", "vfov": vfov,
-                                    "wide_vfov": wide_vfov,
-                                    "note": "edit x/y/vfov and set locked:true to keep on re-run. x = direction round the "
-                                            "camera as a fraction of the full turn (0 = straight ahead, 0.25 = to the "
-                                            "right, it wraps at 1); y = 0 straight up, 0.5 the horizon, 1 straight "
-                                            "down. yaw/pitch (degrees) are x/y for reading only. vfov = degrees the "
-                                            "picture shows from top to bottom. A sample with \"wide\": [people] is a "
-                                            "wide shot (the talker could not be named); the picture cuts wherever "
-                                            "speaker or wide changes",
-                                    "track": track})
-        else:
-            track = _follow_speaker(samples, segments, ctx.log, voices)
-            write_json(track_path, {"width": W, "height": H, "locked": False,
-                                    "note": "edit x/y (0-1) and set locked:true to keep on re-run",
-                                    "track": track})
+        track = _follow_speaker(samples, segments, ctx.log, voices)
+        write_json(track_path, {"width": W, "height": H, "locked": False,
+                                "note": "edit x/y (0-1) and set locked:true to keep on re-run",
+                                "track": track})
     ctx.artifact(track_path, "crop track (editable)")
     ctx.progress(0.3)
 
     # crop window in source pixels
-    if sphere_in:
-        cw = ch = 0
-        ctx.log(f"360° source {W}x{H} -> flat view {vfov:g}° high, {sphere.View.of(0, 0, OUT_W, OUT_H, vfov=vfov).hfov:.0f}° "
-                f"wide -> {OUT_W}x{OUT_H}")
-    elif W / H > OUT_W / OUT_H:        # wider than 9:16 -> crop the sides
+    if W / H > OUT_W / OUT_H:          # wider than 9:16 -> crop the sides
         cw, ch = int(H * OUT_W / OUT_H) // 2 * 2, H
     else:                              # taller/narrower -> crop top/bottom
         cw, ch = W, min(H, int(W * OUT_H / OUT_W) // 2 * 2)
-    if not sphere_in:
-        ctx.log(f"source {W}x{H} -> crop {cw}x{ch} -> {OUT_W}x{OUT_H}")
+    ctx.log(f"source {W}x{H} -> crop {cw}x{ch} -> {OUT_W}x{OUT_H}")
 
     ts = np.array([p["t"] for p in track]) if track else np.array([0.0])
-    xs = np.array([p["x"] for p in track]) if track else np.array([0.0 if sphere_in else 0.5])
-    ys = np.array([p["y"] for p in track]) if track else np.array([0.5 if sphere_in else 0.4])
+    xs = np.array([p["x"] for p in track]) if track else np.array([0.5])
+    ys = np.array([p["y"] for p in track]) if track else np.array([0.4])
     tsl, xsl, ysl = ts.tolist(), xs.tolist(), ys.tolist()
     spk = [p.get("speaker") for p in track] if track else [None]   # hand-edited tracks: no cuts
-    if sphere_in:                                     # 360: a shot is a speaker or a wide group, and has a field of view
-        spk = [shot_key(p) for p in track] if track else [None]
-        vfl = [float(p.get("vfov", vfov)) for p in track] if track else [float(vfov)]
 
     import cv2
     out = ctx.dir / "reframed.mp4"
@@ -704,33 +683,15 @@ def run(ctx) -> None:
          "-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p",
          "-c:a", "copy", "-shortest", "-movflags", "+faststart", str(out)]
     audit.tool("ffmpeg", ff_cmd, purpose="encode the 9:16 crop (frames piped from the camera path)")
-    if sphere_in:
-        ctx.status("cutting the 9:16 view out of the 360° picture")
     ff = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE)
     cap = cv2.VideoCapture(str(src))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
     i = 0
-    looking, maps = None, None                        # 360: where the view looks, and its lookup table
     while True:
         ok, frame = cap.read()
         if not ok:
             break
         t = i / fps
-        if sphere_in:
-            px, py = crop_at(tsl, xsl, ysl, spk, t, wrap=True)       # HC1-HC4: a cut, or the short way round
-            fov = min(max(zoom_at(tsl, vfl, spk, t), 10.0), 150.0)   # ZA1-ZA3: the shot's field of view
-            yaw, face_pitch = sphere.xy_to_angles(float(px), float(py))
-            pitch = sphere.aim_pitch(face_pitch, fov, HEADROOM)                          # AP1
-            if looking is None or abs(sphere.arc(looking[0], yaw)) > STILL_DEG or abs(looking[1] - pitch) > STILL_DEG \
-                    or abs(looking[2] - fov) > STILL_DEG:
-                looking = (yaw, pitch, fov)
-                maps = sphere.view_maps(sphere.View.of(yaw, pitch, OUT_W, OUT_H, vfov=fov),
-                                        frame.shape[1], frame.shape[0])                  # VM1
-            ff.stdin.write(cv2.remap(frame, maps[0], maps[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP).tobytes())
-            i += 1
-            if i % 30 == 0:
-                ctx.progress(0.3 + 0.7 * i / total)
-            continue
         px, py = crop_at(tsl, xsl, ysl, spk, t)       # HC1-HC3: a cut, never a whip-pan
         cx, cy = float(px) * W, float(py) * H
         x0 = int(min(max(cx - cw / 2, 0), W - cw))
@@ -744,4 +705,102 @@ def run(ctx) -> None:
     ff.stdin.close()
     if ff.wait() != 0:
         raise RuntimeError("ffmpeg failed while writing reframed.mp4")
+    ctx.artifact(out, "reframed 9:16 video")
+
+
+def detect_clip(files: list, layout: str, pieces: list, rate, cfg: dict, fisheye_h: int, log, progress=None) -> list[dict]:
+    """The face samples of a 360 clip: ~6 frames a second of its pieces, read from the camera's
+    files (each lens shrunk to at most ANALYSIS_SIDE), the faces found on flat views cut straight
+    out of the two fisheye pictures. cfg: insta360.stitch_settings."""
+    from .. import insta360_io, reel360, sphere
+    side = min(ANALYSIS_SIDE, int(fisheye_h))
+    every = max(1, round(float(rate) / 6))
+    n = len(reel360.samples(reel360.clip_frames(pieces), every))                           # SM1
+    log(f"reading {n} of the clip's {reel360.clip_frames(pieces)} frames from the camera's files "
+        f"({len(pieces)} piece(s), every {every}th frame, each lens at {side}x{side})")
+    frames = insta360_io.analysis_frames(files, layout, pieces, rate, cfg["swap_lenses"], every, side)
+    lenses = Lenses(2 * side, side, cfg["fisheye_fov"], sphere.turn_matrix(cfg["yaw"], cfg["pitch"], cfg["roll"]))
+    return _detect_360(frames, lenses, float(every / rate), log, progress, n)
+
+
+def _run_360(ctx, whole: dict) -> None:
+    """Reframe for 360 footage: faces, voices and the 9:16 view, all from the clip's pieces of the
+    camera's own files - the only place where pixels of the sphere are computed."""
+    from fractions import Fraction
+
+    from .. import insta360_io, reel360, sphere
+    from ..insta360 import stitch_settings
+    cfg = stitch_settings(ctx.settings)                                                   # ST1
+    vfov, wide_vfov = cfg["view_vfov"], max(cfg["wide_vfov"], cfg["view_vfov"])
+    group = ctx.project.state.get("insta360")
+    files = insta360_io.lens_files(ctx.project.dir, group if isinstance(group, dict) else {})
+    if not files or not all(f.is_file() for f in files):
+        raise FileNotFoundError("the camera's files of this 360° project are not where project.json says "
+                                f"({', '.join(f.name for f in files) or 'none listed'}) - re-run it from Ingest")
+    layout, rate = whole["layout"], Fraction(int(whole["rate"][0]), int(whole["rate"][1]))
+    pieces = reel360.normal(whole["pieces"])                                              # PT1-PT4
+    total = reel360.clip_frames(pieces)
+    fw, fh = whole["fisheye"]
+    fps = ctx.settings["fps"]
+    sound = ctx.out("ingest") / str(whole.get("sound") or insta360_io.SOUND)
+    turn = sphere.turn_matrix(cfg["yaw"], cfg["pitch"], cfg["roll"])
+
+    track_path = ctx.dir / "crop_track.json"
+    existing = read_json(track_path)
+    if existing and existing.get("locked"):
+        ctx.log("crop_track.json is marked locked - using your hand-edited track")
+        ctx.decide("camera path", "hand-edited track", "crop_track.json is marked locked")
+        track = existing["track"]
+    else:
+        ctx.status("looking for faces all round the camera")
+        samples = detect_clip(files, layout, pieces, rate, cfg, fh, ctx.log, lambda f: ctx.progress(0.25 * f))
+        tr = read_json(ctx.out("transcribe") / "transcript.json") or {}
+        segments = tr.get("segments", [])
+        voices = None
+        people_seen = max((len(x["faces"]) for x in samples), default=0)
+        if segments and people_seen > 1:          # only needed when there is someone to choose between
+            ctx.status("telling the voices apart")
+            from ..voices import sentence_voices
+            voices = sentence_voices(str(sound), segments, ctx.log)
+        track = _follow_speaker(samples, segments, ctx.log, voices, wrap=True, vfov=vfov, wide_vfov=wide_vfov)
+        for p in track:
+            if p["speaker"] is None and p.get("wide") is None:   # nobody seen yet: look straight ahead (front lens)
+                p["x"], p["y"] = 0.0, 0.5
+            yaw, pitch = sphere.xy_to_angles(p["x"], p["y"])
+            p.update(yaw=round(yaw, 2), pitch=round(pitch, 2))
+        ctx.decide("people round the camera", people_seen,
+                   "most faces seen in one sample (six flat views cut out of the two fisheye pictures, a face seen "
+                   "in two views counted once)", "SP4", views=len(VIEW_YAWS), samples=len(samples))
+        write_json(track_path, {"width": fw, "height": fh, "locked": False, "projection": "equirect", "vfov": vfov,
+                                "wide_vfov": wide_vfov,
+                                "note": "edit x/y/vfov and set locked:true to keep on re-run. x = direction round the "
+                                        "camera as a fraction of the full turn (0 = straight ahead, 0.25 = to the "
+                                        "right, it wraps at 1); y = 0 straight up, 0.5 the horizon, 1 straight "
+                                        "down. yaw/pitch (degrees) are x/y for reading only. vfov = degrees the "
+                                        "picture shows from top to bottom. A sample with \"wide\": [people] is a "
+                                        "wide shot (the talker could not be named); the picture cuts wherever "
+                                        "speaker or wide changes. t = seconds into this clip. width/height = the "
+                                        "camera's two fisheye pictures side by side",
+                                "track": track})
+    ctx.artifact(track_path, "crop track (editable)")
+    ctx.progress(0.3)
+
+    ts = [float(p["t"]) for p in track] if track else [0.0]
+    xs = [float(p["x"]) for p in track] if track else [0.0]
+    ys = [float(p["y"]) for p in track] if track else [0.5]
+    shots = [shot_key(p) for p in track] if track else [None]      # a shot is a speaker or a wide group ...
+    vfl = [float(p.get("vfov", vfov)) for p in track] if track else [float(vfov)]      # ... and has a field of view
+    n_out = int(total * fps / rate) + 2
+    views = reel360.view_path(ts, xs, ys, shots, vfl, n_out, fps, HEADROOM)               # HC1-HC4, ZA1-ZA3, AP1
+    first, cmds = reel360.commands(reel360.held(views), turn, OUT_W, OUT_H)               # CS1-CS3
+    script = ctx.dir / "view.cmd"
+    script.write_text(reel360.sendcmd(cmds, fps))                                          # CS4
+    ctx.log(f"360° footage {fw}x{fh} (two fisheye pictures) -> flat view {vfov:g}° high, "
+            f"{sphere.View.of(0, 0, OUT_W, OUT_H, vfov=vfov).hfov:.0f}° wide -> {OUT_W}x{OUT_H}; {total} frames of the "
+            f"camera's files in {len(pieces)} piece(s), the view is set anew at {len(cmds) + 1} of ~{n_out - 2} frames")
+    ctx.status("rendering the 9:16 view straight from the two fisheye pictures")
+    out = ctx.dir / "reframed.mp4"
+    insta360_io.render(files, layout, pieces, rate, cfg, first, script.name if cmds else None, sound, out,
+                       (OUT_W, OUT_H), fps, ctx.dir, duration=float(total / rate),
+                       progress=lambda f: ctx.progress(0.3 + 0.7 * f), log=ctx.log)
     ctx.artifact(out, "reframed 9:16 video")

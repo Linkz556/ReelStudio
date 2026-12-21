@@ -276,7 +276,7 @@ class Project:
     def create(source: Path, insta360: dict | None = None) -> "Project":
         """A new queued project for the video `source`. insta360: the files of an Insta360
         recording ({"masters": [...], "proxy": name or None, ...}, names beside `source`) - the
-        ingest step moves all of them and stitches them into one 360 video."""
+        ingest step moves all of them (nothing is stitched: app/reel360.py)."""
         base = time.strftime("%Y-%m-%d") + "-" + slugify(source.stem)
         slug, n = base, 2
         while (PROJECTS / slug).exists():

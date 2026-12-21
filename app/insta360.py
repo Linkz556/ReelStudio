@@ -1,7 +1,8 @@
 """Insta360 X-series footage (.insv / .lrv): the file-name, grouping, layout and stitch rules.
 
 Pure functions (no IO, no ffmpeg) - app/insta360_io.py and steps/ingest.py do the reading and
-writing. Every invariant here is property-tested in tests/test_insta360.py (Hypothesis).
+writing. The recording is never stitched as a whole: which of its frames a reel needs, and how
+they are read, is app/reel360.py; the lens geometry is app/sphere.py. Every invariant here is property-tested in tests/test_insta360.py (Hypothesis).
 
 What the camera writes (Insta360 manual, and a real shoot looked at on 2026-12-20):
     [VID|LRV]_YYYYMMDD_HHMMSS_<lens><proxy>_<seq>.[insv|lrv]
@@ -28,8 +29,6 @@ Invariants
   I1   stitch_filter: for every layout the filter's output is labelled [v] and it holds
        exactly one v360.
   I2   equirect_size(w, h, cap) = (W, H) with W == 2 * H, both even, W <= max(cap, 4).
-  I3   best_offset(a, b, max_lag) recovers a known shift of a signal within 1 sample, and is 0
-       for identical signals.
   ST1  stitch_settings: whatever the settings file holds, every value is of its type and in
        range (the default otherwise).
   E1   inbox_entries: every name is in at most one entry; a plain video is its own entry; the
@@ -242,10 +241,9 @@ def fisheye_size(layout: str, files) -> tuple[int, int]:
 # --------------------------------------------------------------------------- settings
 
 DEFAULTS = {"fisheye_fov": 195.0, "swap_lenses": False, "yaw": 0.0, "pitch": 0.0, "roll": 0.0,
-            "view_vfov": 80.0, "wide_vfov": 110.0, "max_width": 7680, "analysis": "auto"}
-_CHOICES = {"analysis": ("auto", "proxy", "master")}
+            "view_vfov": 80.0, "wide_vfov": 110.0}
 _RANGES = {"fisheye_fov": (150.0, 240.0), "yaw": (-360.0, 360.0), "pitch": (-180.0, 180.0), "roll": (-360.0, 360.0),
-           "view_vfov": (30.0, 120.0), "wide_vfov": (30.0, 150.0), "max_width": (640, 16384)}
+           "view_vfov": (30.0, 120.0), "wide_vfov": (30.0, 150.0)}
 
 
 def stitch_settings(settings) -> dict:
@@ -254,22 +252,15 @@ def stitch_settings(settings) -> dict:
       fisheye_fov  degrees each lens sees, counted across the whole square picture (195 lines
                    the seam up on a real two-file recording, measured 2026-12-20)
       swap_lenses  the other lens is the front one
-      yaw/pitch/roll  turn the stitched sphere (a camera that was mounted tilted or backwards)
+      yaw/pitch/roll  turn the sphere (a camera that was mounted tilted or backwards)
       view_vfov    degrees the 9:16 reel shows from top to bottom
       wide_vfov    the widest that picture may open when the talker cannot be named (a wide shot
-                   of the likely people; 110: beyond that the picture is mostly stretch and hand)
-      max_width    widest 360 picture kept (the full 8K is 7680)
-      analysis     what faces are looked for on: "proxy" (the camera's .lrv), "master" (a small
-                   copy of the stitched master) or "auto" (the proxy when it is big enough)"""
+                   of the likely people; 110: beyond that the picture is mostly stretch and hand)"""
     given = settings.get("insta360") if isinstance(settings, dict) else None
     given = given if isinstance(given, dict) else {}
     out = dict(DEFAULTS)
     for key, default in DEFAULTS.items():
         v = given.get(key)
-        if isinstance(default, str):
-            if isinstance(v, str) and v in _CHOICES[key]:
-                out[key] = v
-            continue
         if isinstance(default, bool):
             if isinstance(v, bool):
                 out[key] = v
@@ -290,7 +281,8 @@ def _num(x: float) -> str:
 
 def stitch_filter(layout: str, fov: float = 193.0, yaw: float = 0.0, pitch: float = 0.0, roll: float = 0.0,
                   swap: bool = False, size: tuple[int, int] | None = None, fps: float | None = None) -> str:
-    """I1: the ffmpeg filter graph that turns the master(s) into one equirect picture, [v].
+    """I1: the ffmpeg filter graph that turns the master(s) into one equirect picture, [v]
+    (used for the one still picture Ingest shows - a recording is never stitched as a whole).
     Inputs: "sbs" and "two_streams" read input 0; "two_files" reads inputs 0 and 1 (lens 0, lens 1).
     swap: the other lens is the front one (the first circle goes to the right half).
     size: (W, H) of the equirect; fps: constant frame rate of the result."""
@@ -315,7 +307,7 @@ def stitch_filter(layout: str, fov: float = 193.0, yaw: float = 0.0, pitch: floa
 def equirect_size(w_in: int, h_in: int, cap: int = 7680) -> tuple[int, int]:
     """I2: size of the equirect made from a side-by-side dual-fisheye picture of w_in x h_in.
     Each circle is h_in across and covers a little over 180 degrees, so 360 degrees is two of
-    them: as wide as the two circles, never wider than `cap` (settings insta360.max_width)."""
+    them: as wide as the two circles, never wider than `cap`."""
     w = max(4, min(int(w_in), 2 * int(h_in), int(cap)))
     w -= w % 4                                   # W = 2H with H even
     return w, w // 2
@@ -328,47 +320,3 @@ def audio_filter(channels: int) -> tuple[str, str]:
     if channels == 4:
         return "pan=stereo|c0=c0|c1=c0", "4 channels (ambisonic): channel 0 (W, all directions) on both sides"
     return "aformat=channel_layouts=stereo", f"{channels} channel(s): downmixed to stereo"
-
-
-def best_offset(a, b, max_lag: int) -> int:
-    """I3: how many samples later `b` plays what `a` plays: b[n + d] ~ a[n], |d| <= max_lag.
-    The peak of the cross-correlation; of equal peaks, the smallest shift. 0 when either signal
-    is empty or silent."""
-    import numpy as np
-    a = np.asarray(a, dtype=np.float64).ravel()
-    b = np.asarray(b, dtype=np.float64).ravel()
-    max_lag = max(0, min(int(max_lag), max(a.size, b.size) - 1))
-    if a.size == 0 or b.size == 0 or not a.any() or not b.any():
-        return 0
-    a, b = a - a.mean(), b - b.mean()
-    n = 1 << int(np.ceil(np.log2(a.size + b.size)))
-    corr = np.fft.irfft(np.fft.rfft(b, n) * np.conj(np.fft.rfft(a, n)), n)     # corr[d] = sum b[n + d] a[n]
-    lags = sorted(range(-max_lag, max_lag + 1), key=abs)
-    vals = np.array([corr[d % n] for d in lags])
-    best = float(vals.max())
-    tol = 1e-9 * max(1.0, abs(best))
-    return int(next(d for d, v in zip(lags, vals) if v >= best - tol))
-
-
-def analyse_on(choice: str, proxy_width: int | None, want: int) -> str:
-    """"proxy" or "master": what faces are looked for on. proxy_width: how wide the proxy is as a
-    360 picture (None: there is no usable proxy); want: the width faces are looked for at.
-    A real proxy is 1024 wide - under 3 pixels per degree, a face across the room is 25 pixels and
-    its mouth a smudge - so "auto" only takes a proxy that is at least `want` wide."""
-    if proxy_width is None or choice == "master":
-        return "master"
-    return "proxy" if choice == "proxy" or proxy_width >= want else "master"
-
-
-def proxy_plan(master_s: float, proxy_s: float, offset_s: float | None, tol: float = 0.5) -> tuple[str, float]:
-    """What to analyse faces on: ("proxy", shift) to use the LRV moved `shift` seconds onto the
-    master's timeline, or ("master", 0.0) to fall back to a downscale of the master.
-    Same length (within tol): the proxy as it is. Different: only with a measured audio offset
-    that explains the difference (|offset| <= difference + tol)."""
-    diff = abs(master_s - proxy_s)
-    if diff <= tol:
-        return "proxy", 0.0
-    if offset_s is not None and abs(offset_s) <= diff + tol:
-        return "proxy", float(offset_s)
-    return "master", 0.0
-

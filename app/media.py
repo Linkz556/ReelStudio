@@ -78,19 +78,27 @@ def video_info(path: Path) -> dict:
             "aspect": round(w / h, 4)}
 
 
+def sound_file(ingest_dir: Path) -> Path:
+    """Where a project's sound is after Ingest: in normalized.mp4 - or, for 360 footage, which
+    has no normalized video (it is never stitched as a whole), in sound.m4a."""
+    video = ingest_dir / "normalized.mp4"
+    return video if video.exists() else ingest_dir / "sound.m4a"
+
+
 _TIME = re.compile(r"time=(\d+):(\d+):(\d+\.?\d*)")
 
 
 def run_ffmpeg(args: list[str], duration: float | None = None,
                progress: Callable[[float], None] | None = None,
-               log: Callable[[str], None] = print) -> None:
-    """Run ffmpeg, streaming progress from its stderr."""
+               log: Callable[[str], None] = print, cwd: Path | None = None) -> None:
+    """Run ffmpeg, streaming progress from its stderr. cwd: the folder to run it in (for a
+    filter that reads a file by its plain name)."""
     cmd = [need("ffmpeg"), "-y", "-hide_banner", "-loglevel", "info", *args]
     log("$ " + " ".join(cmd))
     from . import audit
     audit.tool("ffmpeg", cmd)
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                            errors="replace", bufsize=1)
+                            errors="replace", bufsize=1, cwd=cwd)
     tail: list[str] = []
     assert proc.stderr
     for line in proc.stderr:

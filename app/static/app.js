@@ -326,7 +326,8 @@ function reviewHtml(st, cutsJson, hooksJson) {
 const mmss = (t) => `${Math.floor(num(t) / 60)}:${String(Math.floor(num(t) % 60)).padStart(2, "0")}`;
 function clipsHtml(st, data) {
   if (!data || !Array.isArray(data.clips)) return html`<div data-for="${st.slug}"><p class="hint">&gt; finding clips… _</p></div>`;
-  const norm = fileUrl(st.slug, artifact(st, "ingest", "normalized.mp4") || "missing/normalized.mp4");
+  // 360 footage has no normalized video (it is never stitched as a whole): its parts are previewed by sound
+  const norm = fileUrl(st.slug, artifact(st, "ingest", "normalized.mp4") || artifact(st, "ingest", "sound.m4a") || "missing/normalized.mp4");
   const bySlug = Object.fromEntries(S.projects.map((p) => [p.slug, p]));
   const rows = data.clips.filter((c) => c && Array.isArray(c.pieces)).map((c) => {
     const kid = c.slug && bySlug[c.slug];

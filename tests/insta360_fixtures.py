@@ -23,7 +23,7 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parent.parent
 CLIP = "clip-ollama-vs-llamacpp.mp4"
-FOV = 193                      # what the stitcher assumes by default (settings insta360.fisheye_fov)
+FOV = 193                      # near the camera's (settings insta360.fisheye_fov is 195)
 STAMP = "20261220_120000"
 
 

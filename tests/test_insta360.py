@@ -1,18 +1,15 @@
 """Insta360 X-series intake: the pure rules of app/insta360.py against random input.
 
-IN1-IN5 (names, groups, layouts), E1 (the Inbox list), I1-I3 (stitch filter, equirect size,
-audio offset). No files, no ffmpeg."""
+IN1-IN5 (names, groups, layouts), E1 (the Inbox list), I1-I2 (stitch filter, equirect size).
+No files, no ffmpeg."""
 from __future__ import annotations
 
-
-import numpy as np
 import pytest
 from hypothesis import given, settings, strategies as st
 
-from app.insta360 import (LAYOUTS, InstaName, audio_filter, best_offset, classify_layout, equirect_size,
+from app.insta360 import (LAYOUTS, InstaName, audio_filter, classify_layout, equirect_size,
                           fisheye_size, format_name, group_files, inbox_entries, is_insta360, parse_name,
-                          proxy_plan, stitch_filter, stitch_settings)
-from app.insta360 import analyse_on
+                          stitch_filter, stitch_settings)
 
 VIDEO_EXT = (".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi", ".insv", ".lrv")
 digits = lambda n: st.text("0123456789", min_size=n, max_size=n)
@@ -230,40 +227,7 @@ def test_I2_examples():
     assert equirect_size(1024, 512) == (1024, 512) and equirect_size(642, 320) == (640, 320)
 
 
-# --------------------------------------------------------------------------- I3 audio offset
-
-@settings(max_examples=60, deadline=None)
-@given(st.integers(0, 2 ** 31), st.integers(-4000, 4000), st.integers(8000, 20000), st.floats(0.0, 0.2))
-def test_I3_best_offset_finds_a_known_shift(seed, shift, n, noise):
-    rng = np.random.default_rng(seed)
-    base = rng.standard_normal(n + 8000)
-    a = base[4000:4000 + n]
-    b = base[4000 - shift:4000 - shift + n] + noise * rng.standard_normal(n)       # b[k + shift] == a[k]
-    assert abs(best_offset(a, b, 4000) - shift) <= 1                                 # I3
-    assert best_offset(a, a, 4000) == 0
-
-
-@given(st.lists(st.floats(-1, 1, allow_nan=False), max_size=50), st.lists(st.floats(-1, 1, allow_nan=False), max_size=50),
-       st.integers(-3, 200))
-def test_I3_best_offset_is_total(a, b, max_lag):
-    d = best_offset(a, b, max_lag)
-    assert isinstance(d, int) and abs(d) <= max(0, max_lag)
-    assert best_offset(a, a, max_lag) == 0 and best_offset([], b, max_lag) == 0 and best_offset([0.0] * 9, b, max_lag) == 0
-
-
-@given(st.floats(0, 4000), st.floats(0, 4000), st.one_of(st.none(), st.floats(-100, 100)))
-def test_proxy_plan(master, proxy, offset):
-    what, shift = proxy_plan(master, proxy, offset)
-    assert what in ("proxy", "master")
-    if abs(master - proxy) <= 0.5:
-        assert (what, shift) == ("proxy", 0.0)            # same length: same timeline
-    elif offset is None:
-        assert (what, shift) == ("master", 0.0)           # different and not explained: do not trust the proxy
-    elif what == "proxy":
-        assert shift == offset and abs(shift) <= abs(master - proxy) + 0.5
-    else:
-        assert shift == 0.0
-
+# --------------------------------------------------------------------------- sound
 
 def test_audio_filter():
     assert audio_filter(4)[0] == "pan=stereo|c0=c0|c1=c0" and "W" in audio_filter(4)[1]
@@ -274,14 +238,15 @@ def test_audio_filter():
 # --------------------------------------------------------------------------- ST1 settings
 
 @given(st.one_of(junk, st.fixed_dictionaries({"insta360": st.one_of(junk, st.dictionaries(
-    st.sampled_from(["fisheye_fov", "swap_lenses", "yaw", "pitch", "roll", "view_vfov", "max_width", "analysis", "other"]),
-    st.one_of(junk, st.sampled_from(["auto", "proxy", "master", "Proxy"]), st.floats(-500, 20000), st.booleans()), max_size=8))})))
+    st.sampled_from(["fisheye_fov", "swap_lenses", "yaw", "pitch", "roll", "view_vfov", "wide_vfov", "max_width", "analysis", "other"]),
+    st.one_of(junk, st.floats(-500, 20000), st.booleans()), max_size=8))})))
 def test_ST1_any_settings_give_usable_values(settings_):
     from app.insta360 import DEFAULTS
     s = stitch_settings(settings_)
     assert s.keys() == DEFAULTS.keys() and all(type(s[k]) is type(DEFAULTS[k]) for k in s)
-    assert 150 <= s["fisheye_fov"] <= 240 and 30 <= s["view_vfov"] <= 120 and 640 <= s["max_width"] <= 16384
-    assert all(-360 <= s[k] <= 360 for k in ("yaw", "pitch", "roll")) and s["analysis"] in ("auto", "proxy", "master")
+    assert 150 <= s["fisheye_fov"] <= 240 and 30 <= s["view_vfov"] <= 120 and 30 <= s["wide_vfov"] <= 150
+    assert all(-360 <= s[k] <= 360 for k in ("yaw", "pitch", "roll"))
+    assert "max_width" not in s and "analysis" not in s             # settings of the stitched-video days: ignored
     stitch_filter("sbs", s["fisheye_fov"], s["yaw"], s["pitch"], s["roll"], s["swap_lenses"])       # and they stitch
     given = settings_.get("insta360") if isinstance(settings_, dict) and isinstance(settings_.get("insta360"), dict) else {}
     for k, v in given.items():                                      # a usable value is used as it is
@@ -291,10 +256,9 @@ def test_ST1_any_settings_give_usable_values(settings_):
 
 def test_ST1_defaults_and_examples():
     assert stitch_settings({}) == stitch_settings(None) == {"fisheye_fov": 195.0, "swap_lenses": False, "yaw": 0.0,
-                                                           "pitch": 0.0, "roll": 0.0, "view_vfov": 80.0, "max_width": 7680,
-                                                           "analysis": "auto", "wide_vfov": 110.0}
-    s = stitch_settings({"insta360": {"fisheye_fov": 200, "swap_lenses": True, "yaw": "90", "max_width": 3840.0, "view_vfov": 500}})
-    assert (s["fisheye_fov"], s["swap_lenses"], s["yaw"], s["max_width"], s["view_vfov"]) == (200.0, True, 0.0, 3840, 80.0)
+                                                           "pitch": 0.0, "roll": 0.0, "view_vfov": 80.0, "wide_vfov": 110.0}
+    s = stitch_settings({"insta360": {"fisheye_fov": 200, "swap_lenses": True, "yaw": "90", "wide_vfov": 120, "view_vfov": 500}})
+    assert (s["fisheye_fov"], s["swap_lenses"], s["yaw"], s["wide_vfov"], s["view_vfov"]) == (200.0, True, 0.0, 120.0, 80.0)
 
 
 def test_the_real_shoot_groups_by_date_time_and_number_not_by_lens_digits():
@@ -307,19 +271,6 @@ def test_the_real_shoot_groups_by_date_time_and_number_not_by_lens_digits():
     assert b.masters == (card[0], card[1]) and b.proxy == card[2] and b.badge == "Insta360 · 2 lenses+LRV"
     assert c.name == "LRV_20261216_181309_11_083.lrv" and c.badge == "Insta360 · LRV only (low quality)"
     assert [e.name for e in inbox_entries(card, VIDEO_EXT)] == [a.name, c.name, "Movie on 12-11-26 at 8.49 PM.mov", b.name]
-
-
-@given(st.sampled_from(["auto", "proxy", "master"]), st.one_of(st.none(), st.integers(4, 8000)), st.sampled_from([1280, 1920]))
-def test_analyse_on(choice, proxy_width, want):
-    use = analyse_on(choice, proxy_width, want)
-    assert use in ("proxy", "master")
-    if proxy_width is None or choice == "master":
-        assert use == "master"                                       # no proxy, or told not to
-    elif choice == "proxy":
-        assert use == "proxy"
-    else:
-        assert (use == "proxy") == (proxy_width >= want)             # auto: only a proxy that is big enough
-    assert analyse_on("auto", 1024, 1920) == "master" and analyse_on("auto", 1920, 1920) == "proxy"   # the real 1024-wide .lrv
 
 
 def test_the_shipped_settings_are_the_defaults_in_the_code():

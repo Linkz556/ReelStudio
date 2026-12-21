@@ -62,9 +62,11 @@ def paint_map(W: int, H: int, yaw: float, pitch: float, vfov: float, w: int, h: 
 
 
 def make_equirect(out: Path, clip: Path, yaw: float, seconds: float = 6.0, start: float = 2.0, size: int = 1920,
-                  pitch: float = 5.0, vfov: float = 60.0, listener_yaw: float | None = None, fps: int = 30) -> Path:
+                  pitch: float = 5.0, vfov: float = 60.0, listener_yaw: float | None = None, fps: int = 30,
+                  pauses: tuple = ()) -> Path:
     """A 360 video (equirect, size x size/2) of a room with the clip's talker at `yaw`, with the
-    clip's sound. listener_yaw: a second person there who never moves (a frozen frame)."""
+    clip's sound. listener_yaw: a second person there who never moves (a frozen frame).
+    pauses: [(from, to)] seconds in which the talker holds still too (says nothing)."""
     import cv2
     W, H = size, size // 2
     cap = cv2.VideoCapture(str(clip))
@@ -81,12 +83,16 @@ def make_equirect(out: Path, clip: Path, yaw: float, seconds: float = 6.0, start
                            "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "14",
                            "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(out)], stdin=subprocess.PIPE)
     frozen = None
-    for _ in range(int(seconds * fps)):
+    held = None
+    for k in range(int(seconds * fps)):
         ok, frame = cap.read()
         if not ok:
             break
         frame = cv2.resize(frame, (w, h), interpolation=cv2.INTER_AREA)
         frozen = frame if frozen is None else frozen
+        if any(a <= k / fps < b for a, b in pauses):
+            frame = held if held is not None else frame
+        held = frame
         pic = room.copy()
         layers = [(talker, frame)] + ([(still, cv2.flip(frozen, 1))] if still is not None else [])
         for (mx, my), src in layers:

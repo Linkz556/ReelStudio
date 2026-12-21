@@ -28,10 +28,11 @@ def rooms(tmp_path_factory):
     made: dict = {}
     folder = tmp_path_factory.mktemp("rooms")
 
-    def room(yaw: float, listener: float | None = None) -> Path:
-        key = (yaw, listener)
+    def room(yaw: float, listener: float | None = None, pauses: tuple = ()) -> Path:
+        key = (yaw, listener, pauses)
         if key not in made:
-            made[key] = fx.make_equirect(folder / f"room-{yaw:g}-{listener}.mp4", CLIP, yaw, SECONDS, listener_yaw=listener)
+            made[key] = fx.make_equirect(folder / f"room-{len(made)}.mp4", CLIP, yaw, SECONDS, listener_yaw=listener,
+                                         pauses=pauses)
         return made[key]
     return room
 
@@ -179,3 +180,107 @@ def test_one_lens_of_an_x3_recording_is_explained_not_stitched(ws, rooms):
     fx.make_recording(ws.inbox, rooms(200.0), "two_files", proxy=False, seq=2)
     (ws.inbox / fx.names("two_files", 2)["masters"][0]).unlink()    # only the _10_ file: not even offered
     assert queue(ws) == []
+
+
+# ------------------------------------------------------------------ reframe: follow the talker round the sphere
+
+def reframe(project, voices=None, monkeypatch=None, transcript=None) -> dict:
+    """Ingest, a canned transcript (no WhisperX here), then the real Reframe step."""
+    from app import pipeline
+    from app.core import write_json
+    from app.steps import reframe as step
+    from tests.fakes import fake_transcript
+    ingest(project)
+    names = pipeline.STEP_NAMES
+    write_json(project.step_dir(names.index("transcribe") + 1, "transcribe") / "transcript.json", transcript or fake_transcript(SECONDS))
+    if monkeypatch is not None:
+        import app.voices
+        monkeypatch.setattr(app.voices, "sentence_voices", lambda src, segments, log: voices(segments) if voices else None)
+    step.run(pipeline.Ctx(project, names.index("reframe") + 1, "reframe"))
+    return json.loads((project.dir / "steps" / f"{names.index('reframe') + 1:02d}_reframe" / "crop_track.json").read_text())
+
+
+def yaw_errors(track: dict, yaw: float) -> list[float]:
+    from app.sphere import arc
+    return [abs(arc(p["yaw"], yaw)) for p in track["track"] if p["speaker"] is not None]
+
+
+def face_in(video: Path, t: float):
+    """(x, y, width) of the largest face in a frame of the reel, as fractions - or None."""
+    import cv2
+
+    from app.core import ASSETS
+    cap = cv2.VideoCapture(str(video))
+    cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
+    ok, img = cap.read()
+    cap.release()
+    assert ok
+    h, w = img.shape[:2]
+    small = cv2.resize(img, (360, 640))
+    det = cv2.FaceDetectorYN.create(str(ASSETS / "models" / "yunet.onnx"), "", (360, 640), 0.6, 0.3, 50)
+    _, faces = det.detect(small)
+    if faces is None:
+        return None
+    f = max(faces, key=lambda f: f[2])
+    return (f[0] + f[2] / 2) / 360, (f[1] + f[3] / 2) / 640, f[2] / 360
+
+
+@pytest.mark.parametrize("layout, yaw", [("sbs", 200.0), ("two_streams", 355.0), ("two_files", 182.0)])
+def test_reframe_follows_the_talker_wherever_they_sit(ws, rooms, layout, yaw, record_property):
+    """The talker at yaw 200 (behind the camera), at 355 (across the tracker's seam: x wraps there)
+    and at 182 (across the edge of the 360 picture itself) - one per layout."""
+    fx.make_recording(ws.inbox, rooms(yaw), layout)
+    p = queue(ws)[0]
+    track = reframe(p)
+    assert track["projection"] == "equirect" and track["vfov"] == 80 and (track["width"], track["height"]) == (1920, 960)
+    errors = yaw_errors(track, yaw)
+    assert len(errors) >= 0.9 * len(track["track"]) > 25            # the face was found (on the 640-wide proxy) ...
+    record_property("max_yaw_error_deg", round(max(errors), 2))
+    print(f"\n{layout}: talker at yaw {yaw:g}, camera yaw error max {max(errors):.2f} deg, mean {np.mean(errors):.2f} deg")
+    assert max(errors) <= 15                                        # ... and the camera stays on it
+    assert {p_["speaker"] for p_ in track["track"]} <= {None, 0}
+    assert all(0 <= p_["x"] < 1 and abs(p_["x"] * 360 - p_["yaw"]) < 0.05 for p_ in track["track"])
+
+    out = p.dir / "steps" / "04_reframe" / "reframed.mp4"
+    v = next(s for s in streams(out) if s["codec_type"] == "video")
+    assert (v["width"], v["height"]) == (1080, 1920) and abs(float(v["duration"]) - SECONDS) < 0.3
+    assert any(s["codec_type"] == "audio" for s in streams(out))
+    for t in (1.0, 3.0, 5.0):                                       # the reel shows the talker, upright, at the headroom line
+        face = face_in(out, t)
+        assert face is not None, f"no face in the reel at {t}s"
+        assert abs(face[0] - 0.5) < 0.12 and abs(face[1] - 0.36) < 0.10 and face[2] > 0.15, face
+
+
+def test_a_still_listener_elsewhere_in_the_room_does_not_get_the_camera(ws, rooms, monkeypatch):
+    """Two people, 150 degrees apart; only one of them talks: three sentences with a second of
+    silence between (the talker holds still then - a mouth is measured against its own silence).
+    One voice, linked to the face that moves with it."""
+    yaw, listener = 200.0, 350.0
+    said = [(0.2, 1.4), (2.4, 3.6), (4.6, 5.8)]
+    fx.make_recording(ws.inbox, rooms(yaw, listener, ((1.4, 2.4), (3.6, 4.6))), "sbs")
+    transcript = {"language": "en", "duration": SECONDS, "segments": [
+        {"id": i, "start": a, "end": b, "text": "one two three four",
+         "words": [{"w": w, "s": round(a + k * 0.3, 2), "e": round(a + k * 0.3 + 0.28, 2)} for k, w in enumerate("one two three four".split())]}
+        for i, (a, b) in enumerate(said)]}
+    p = queue(ws)[0]
+    track = reframe(p, voices=lambda segments: [0] * len(segments), monkeypatch=monkeypatch, transcript=transcript)
+    errors = yaw_errors(track, yaw)
+    print(f"\nwith a listener at yaw {listener:g}: camera yaw error max {max(errors):.2f} deg")
+    assert len(errors) > 25 and max(errors) <= 15
+    log = (p.dir / "steps" / "04_reframe" / "log.txt").read_text()
+    assert "2 person track(s) round the sphere" in log and "voice 0 = person" in log and "at most 2 at once" in log
+
+
+def test_a_locked_track_is_honoured_on_360_footage(ws, rooms):
+    fx.make_recording(ws.inbox, rooms(200.0), "sbs", proxy=False)
+    p = queue(ws)[0]
+    track = reframe(p)
+    path = p.dir / "steps" / "04_reframe" / "crop_track.json"
+    track["locked"] = True
+    track["track"] = [{"t": 0.0, "x": 350 / 360, "y": 0.47, "speaker": 0}]      # look at the empty wall instead
+    path.write_text(json.dumps(track))
+    from app import pipeline
+    from app.steps import reframe as step
+    step.run(pipeline.Ctx(p, 4, "reframe"))
+    assert json.loads(path.read_text())["track"] == track["track"]
+    assert face_in(p.dir / "steps" / "04_reframe" / "reframed.mp4", 3.0) is None

@@ -266,3 +266,23 @@ def test_voice_similarities_are_listed_per_pair_of_speakers():
     assert text == "voice 0 / voice 1: 0.00, voice 0 / voice 2: 0.00, voice 1 / voice 2: 0.00"
     assert voice_similarities(E, [0, 0, 1, None, 1]).startswith("voice 0 / voice 1: 0.3")
     assert voice_similarities(E, [None] * 5) == "only one voice"
+
+
+# ------------------------------------------------------------------ MR1: where the mouth patch is cut
+
+@given(st.one_of(st.floats(-1e6, 1e6), st.just(float("nan"))))
+def test_mouth_rows_MR1_always_the_same_height_and_inside_the_strip(mouth_at):
+    from app.steps import reframe as r
+    top, bottom = r.mouth_rows(mouth_at)
+    assert 0 <= top < bottom <= r.STRIP_ROWS
+    assert bottom - top == round(r.MOUTH_HIGH * r.STRIP_ROWS / (r.STRIP_BOTTOM - r.STRIP_TOP))
+
+
+@given(st.floats(0.62, 0.80))
+def test_mouth_rows_MR1_centred_a_little_below_the_mouth_corners(mouth_at):
+    from app.steps import reframe as r
+    top, bottom = r.mouth_rows(mouth_at)
+    per_box = r.STRIP_ROWS / (r.STRIP_BOTTOM - r.STRIP_TOP)
+    centre = r.STRIP_TOP + (top + bottom) / 2 / per_box              # as a share of the face box
+    assert abs(centre - (mouth_at + r.JAW)) <= 1 / per_box
+    assert r.mouth_rows(mouth_at + 0.05)[0] >= top                    # a lower mouth never moves the patch up

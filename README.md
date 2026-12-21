@@ -182,6 +182,13 @@ the llama.cpp server and models, and prints the fix for each problem.
   `.venv/bin/python -m playwright install --with-deps chromium`.
 - **"ComfyUI is not installed":** `./setup.sh` stopped before (or skipped) the ComfyUI part -
   re-run it, or set the **Overlays** model to `none`.
+- **Started the wrong video, or one is taking too long?** Every project that is running or
+  queued has a **STOP** button beside its status in the Projects list (and in its header). A
+  queued one leaves the queue at once; a running one asks first (**STOP?**), then ends the step
+  it is in - ffmpeg, melt and the model call included - and shows **STOPPED**, never an error.
+  The queue goes on with the next video. **RESUME ▶** (or *RE-RUN FROM HERE* on any step) starts
+  it again from that step; the raw footage is never touched by a stop. A step that is inside
+  one long model call can take a moment to let go: it says **STOPPING…** until it has.
 - **"Port 8765 is already in use":** put `{"server": {"port": 8766}}` in
   `config/settings.local.json`.
 - **Every model load waits for "the GPU to free up":** other programs hold VRAM. ReelStudio
@@ -396,6 +403,7 @@ folders. Parts that need a tool this machine lacks (melt, Chromium, bash) are sk
 | `test_invariants.py`, `test_motion.py`, `test_speaker.py`, `test_split.py`, `test_overlay_*.py`, `test_sweeps.py`, `test_audit.py`, `test_llm.py` | The timing / geometry / text **math**: every invariant in the docstrings, against hundreds of random inputs (Hypothesis). |
 | `test_server_api.py` | Every HTTP call the browser makes, on the real server: missing folders, bad input, path traversal, no desktop, no GPU, a broken settings file. |
 | `test_state_and_queue.py`, `test_settings.py` | Project files under concurrent writes; the job queue (one job at a time, no duplicates, renames); defaults + your local settings. |
+| `test_stop.py`, `test_gui_stop.py` (`-m browser`) | The **STOP** button (`app/cancel.py`, invariants C1-C5 and ST1-ST6): a stopped job's programs are gone within seconds even when they ignore SIGTERM, the next job starts, nothing stopped ever runs, half-made outputs are dropped and raw footage is not; any mix of submit and stop against a model of the queue; and in the browser, a real hour-long ingest stopped by clicking. |
 | `test_llm_server.py` | The LLM layer against a fake llama.cpp server: no `nvidia-smi`, a plain server, other model names, a busy GPU, streaming. |
 | `test_pipeline_e2e.py` (`-m e2e`) | **All 15 steps for real** - ffmpeg, OpenCV, headless Chromium, melt - on a generated clip; only WhisperX and the LLM are replaced by canned answers. Also: missing tools, no browser, corrupt footage. |
 | `test_gui.py` (`-m browser`) | The GUI in headless Chromium: review, approve, reject, captions, settings, live errors, the setup banner. |

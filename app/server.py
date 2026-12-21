@@ -51,6 +51,9 @@ async def _lifespan(_app: FastAPI):
 
 def _mark_interrupted(p: Project) -> None:
     st = p.state
+    if st["status"] == "stopping":                  # the user had pressed STOP: that is what it is
+        from .pipeline import mark_stopped
+        return mark_stopped(p.slug)
     if st["status"] not in ("running", "queued"):
         return
     for name, s in st["steps"].items():
@@ -145,7 +148,7 @@ def _inbox_entries(waiting: bool | None = False) -> list:
     taken: set[Path] = set()
     for p in Project.all():
         st = p.state
-        if st.get("status") not in ("queued", "running"):
+        if st.get("status") not in ("queued", "running", "stopping"):
             continue
         src = Path(st.get("source_path") or "")
         taken.add(src)
@@ -379,6 +382,33 @@ def rerun(slug: str, step: str = Body(..., embed=True)):
     _not_busy(slug)
     jobs().submit(slug, step)
     return {"ok": True}
+
+
+STOP_WAIT = 10.0        # seconds the stop request waits for the running step to let go
+
+
+@app.post("/api/projects/{slug}/stop")
+def stop(slug: str):
+    """The STOP button (pipeline.JobQueue.stop, invariants ST1-ST6).
+    Waiting -> out of the queue, "stopped". Running -> the step is told to stop and the programs
+    it started are ended; the answer comes when nothing runs for the project any more
+    ("stopped") or, when the step is inside something that cannot be interrupted, after
+    STOP_WAIT seconds ("stopping" - it becomes "stopped" by itself, and the page is told over
+    the live stream). Neither running nor waiting -> 409. The queue goes on with the next one."""
+    p = _project(slug)
+    was = jobs().stop(slug)
+    if was == "stopping":
+        raise HTTPException(409, "this project is already stopping - the current step is letting go")
+    if was is None:
+        if p.state.get("status") not in ("running", "queued", "stopping"):
+            raise HTTPException(409, "this project is not running or queued - there is nothing to stop")
+        from .pipeline import mark_stopped
+        mark_stopped(slug)                         # ST1: it only said so; nothing runs for it
+        was = "stale"
+    elif was == "running":
+        jobs().wait_until_idle(slug, STOP_WAIT)
+    from .pipeline import current_slug
+    return {"ok": True, "was": was, "status": Project(current_slug(slug) or slug).state.get("status")}
 
 
 @app.post("/api/projects/{slug}/hook")

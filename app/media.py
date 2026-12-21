@@ -93,10 +93,12 @@ def run_ffmpeg(args: list[str], duration: float | None = None,
                log: Callable[[str], None] = print, cwd: Path | None = None, stdout=None) -> None:
     """Run ffmpeg, streaming progress from its stderr. cwd: the folder to run it in (for a
     filter that reads a file by its plain name); stdout: where its standard output goes (a
-    pipe into another program, when it writes raw frames to "-")."""
+    pipe into another program, when it writes raw frames to "-").
+    Inside a job the process is one the STOP button ends (app/cancel.py tracks every Popen of
+    the job's thread); an ffmpeg we ended ourselves is reported as Stopped, not as a failure."""
     cmd = [need("ffmpeg"), "-y", "-hide_banner", "-loglevel", "info", *args]
     log("$ " + " ".join(cmd))
-    from . import audit
+    from . import audit, cancel
     audit.tool("ffmpeg", cmd)
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                             errors="replace", bufsize=1, cwd=cwd, stdout=stdout)
@@ -109,4 +111,5 @@ def run_ffmpeg(args: list[str], duration: float | None = None,
             t = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
             progress(min(t / duration, 1.0))
     if proc.wait() != 0:
+        cancel.check()
         raise RuntimeError("ffmpeg failed:\n" + "\n".join(tail))

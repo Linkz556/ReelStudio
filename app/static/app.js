@@ -60,7 +60,7 @@ let selected = null;
 let detail = null;           // {state, logs, caption} of the selected project
 let reviewFor = null;        // what the review panel currently shows (see reviewKey)
 let captionBase = "";        // the caption as last loaded or saved: anything else in the box is a draft
-const BUSY = ["running", "queued"];
+const BUSY = ["running", "queued", "stopping"];
 const label = (status) => String(status || "").replace("_", " ");
 
 async function loadState() {
@@ -92,6 +92,38 @@ function projDate(st) {
   const d = new Date(num(st.created) * 1000);
   return d.toLocaleDateString([], { weekday: "short", year: "numeric", month: "short", day: "numeric" }).toUpperCase();
 }
+/* The STOP button beside the status of a project that is running or queued. A waiting project
+   stops on one click; a running one asks first (STOP? for 3 s) because the step in progress is
+   thrown away. STOPPING… stays until the server says it has let go (status "stopped").
+   STOP[slug] is "confirm" or "stopping"; the button's text is drawn from it, so a re-render
+   of the list in between changes nothing. */
+const STOP = {}, STOP_CONFIRM_MS = 3000;
+const stopPhase = (p) => (p.status === "stopping" || STOP[p.slug] === "stopping" ? "stopping" : STOP[p.slug] === "confirm" ? "confirm" : "");
+const stopBtn = (p) => BUSY.includes(p.status) && html`<button class="btn small stop ${stopPhase(p)}" data-stop="${p.slug}"
+  aria-label="${stopPhase(p) === "confirm" ? "Really stop" : "Stop"} ${projTitle(p)}" title="${p.status === "queued" ? "take it out of the queue" : "stop this run - the step in progress is thrown away"}"
+  ${raw(stopPhase(p) === "stopping" ? "disabled" : "")}>${{ stopping: "STOPPING…", confirm: "STOP?" }[stopPhase(p)] || "STOP"}</button>`;
+const drawStops = () => { renderLists(); renderHead(); };
+async function stopClick(slug) {
+  const p = S.projects.find((x) => x.slug === slug);
+  if (!p || stopPhase(p) === "stopping") return;
+  if (p.status === "running" && STOP[slug] !== "confirm") {
+    STOP[slug] = "confirm"; drawStops();
+    setTimeout(() => { if (STOP[slug] === "confirm") { delete STOP[slug]; drawStops(); } }, STOP_CONFIRM_MS);
+    return;
+  }
+  STOP[slug] = "stopping"; drawStops();
+  try {
+    const r = await api(`/api/projects/${encodeURIComponent(slug)}/stop`, {});
+    toast(r.status === "stopping" ? "stopping — the current step is letting go" : r.was === "queued" ? "taken out of the queue" : "stopped");
+  } finally { delete STOP[slug]; await loadState().catch(() => {}); }
+}
+const onStop = (e) => {
+  const ctl = e.target.closest("[data-stop]");
+  if (!ctl) return false;
+  e.stopPropagation(); act(ctl, () => stopClick(ctl.dataset.stop));
+  return true;
+};
+
 function renderLists() {
   // an Insta360 recording is one line for all of its files (VID [+VID] [+LRV]); the badge says which
   const info = (f) => (S.inbox_info || {})[f], waiting = Array.isArray(S.inbox_waiting) ? S.inbox_waiting : [];
@@ -103,7 +135,7 @@ function renderLists() {
   setHtml($("#projects"), S.projects.length ? html`${S.projects.map((p) => html`<li>
       <button class="proj ${p.slug === selected && "sel"}" data-slug="${p.slug}" aria-current="${p.slug === selected}" title="${p.slug}">
         <span>${p.parent && html`<small class="kid">↳ CLIP ${num(p.clip_index) + 1}</small>`}${projTitle(p)}<small class="t">${p.kind === "source" && "LONG VIDEO · "}${projDate(p)}</small></span>
-        <em class="chip ${p.status}">${label(p.status).toUpperCase()}</em></button></li>`)}`
+        <em class="chip ${p.status}">${label(p.status).toUpperCase()}</em></button>${stopBtn(p)}</li>`)}`
     : html`<li class="empty"><span class="hint">no projects yet</span></li>`);
 }
 
@@ -117,11 +149,16 @@ function renderHead() {
   const st = detail?.state, head = $("#projHead");
   head.dataset.slug = st?.slug ?? "";
   if (!st) return setHtml(head, html`<h1>NO PROJECT<span class="red">?</span></h1><p class="mono">&gt; pick a project or press RUN ALL _</p>`);
+  const live = S.projects.find((p) => p.slug === st.slug) || st;      // the list's copy is never older
+  const stepTitle = S.steps.find((x) => x.name === st.stopped_step)?.title;
   setHtml(head, html`<h1>${projTitle(st)}<span class="red">${st.status === "awaiting_review" ? "!" : st.status === "error" ? "?" : "."}</span></h1>
     <p class="date">${projDate(st)}</p>
     <p class="mono">&gt; ${st.source_name} · ${label(st.status)}${st.current_step && ` · ${st.current_step}`} _
+      ${BUSY.includes(st.status) && stopBtn({ ...st, status: BUSY.includes(live.status) ? live.status : st.status })}
       <button class="btn small fold-all" data-act="fold-all">${openSet().size ? "COLLAPSE ALL ▲" : "EXPAND ALL ▼"}</button></p>
-    ${st.status === "error" && st.note && html`<p class="mono why">&gt; stopped: ${st.note}</p>`}`);
+    ${st.status === "error" && st.note && html`<p class="mono why">&gt; stopped: ${st.note}</p>`}
+    ${st.status === "stopped" && html`<p class="mono why">&gt; stopped by you${stepTitle && ` at ${stepTitle.toUpperCase()}`} _
+      <button class="btn small" data-act="resume" data-step="${st.stopped_step || "ingest"}" title="run again from the step it was stopped at">RESUME ▶</button></p>`}`);
 }
 
 function buildSteps() {                          // the cards are built once; renderStep only updates them
@@ -146,14 +183,14 @@ function renderStep(s) {
   const st = detail?.state, d = st?.steps?.[s.name] || {};
   let status = d.status || "pending";
   // a step can only be running while its project is running (stale state after a stop/crash)
-  if (status === "running" && st?.status !== "running") status = "error";
+  if (status === "running" && !["running", "stopping"].includes(st?.status)) status = "error";
   const open = isOpen(s.name);
   el.className = `step ${status}${open ? "" : " folded"}`;
   $(".fold", el).setAttribute("aria-expanded", String(open));
   el.dataset.started = d.started || "";
   $(".status", el).textContent = statusText(status, d);
   const activity = $(".activity", el);
-  if (status !== "running") activity.textContent = status === "error" ? (d.error || "") : "";
+  if (status !== "running") activity.textContent = status === "error" ? (d.error || "") : status === "stopped" ? "stopped by you" : "";
   else if (!activity.textContent) activity.textContent = d.activity || "";
   $(".bar > div", el).style.width = `${Math.round((status === "done" ? 1 : num(d.progress)) * 100)}%`;
   $(".bar", el).classList.toggle("busy", status === "running" && !(d.progress > 0.01));
@@ -213,7 +250,14 @@ $("#pipeline").addEventListener("change", (e) => {
     (S.settings.think ||= {})[step] = think; toast(`${s.title}: thinking ${think ? "on" : "off"}`);
   });
 });
-$("#projHead").addEventListener("click", (e) => { if (e.target.closest("[data-act=fold-all]")) toggleAll(); });
+$("#projHead").addEventListener("click", (e) => {
+  if (onStop(e)) return;
+  if (e.target.closest("[data-act=fold-all]")) toggleAll();
+  const again = e.target.closest("[data-act=resume]"), slug = e.currentTarget.dataset.slug;
+  if (again && slug) act(again, async () => {
+    await api(`/api/projects/${encodeURIComponent(slug)}/rerun`, { step: again.dataset.step }); toast("queued again");
+  });
+});
 
 // ---------------------------------------------------------------- step timers + folding
 function fmtSecs(t) { t = Math.max(0, Math.round(t)); return t < 60 ? `${t}s` : `${Math.floor(t / 60)}m ${String(t % 60).padStart(2, "0")}s`; }
@@ -409,6 +453,7 @@ $("#inbox").addEventListener("click", (e) => {
   });
 });
 $("#projects").addEventListener("click", (e) => {
+  if (onStop(e)) return;                         // STOP is not "select this project"
   const ctl = e.target.closest("[data-slug]");
   if (ctl) act(ctl, () => select(ctl.dataset.slug));
 });

@@ -118,6 +118,17 @@ textarea { width: 100%; min-height: 170px; resize: vertical; font-size: 13px; li
 .chip.running, .chip.queued { color: var(--red-ink); }
 .chip.awaiting_review { background: var(--red); color: #fff; border-color: var(--red); }
 .chip.error { background: var(--ink); color: var(--paper); }
+.chip.stopping { color: var(--red-ink); border-style: dashed; }
+.chip.stopped { color: var(--muted); }
+.proj.sel .chip.running, .proj.sel .chip.queued, .proj.sel .chip.stopping, .proj.sel .chip.stopped { color: var(--paper); }
+/* STOP beside the status of a running / queued project: a small red key with the hard shadow */
+.btn.stop { flex: none; background: var(--red); color: #fff; margin-right: 4px; min-width: 52px; text-align: center; }
+.btn.stop.confirm { background: var(--panel); color: var(--red-ink); border-color: var(--red); box-shadow: 3px 3px 0 var(--red); }
+.btn.stop.stopping { background: var(--panel); color: var(--muted); border-color: var(--muted); border-style: dashed;
+  box-shadow: none; opacity: 1; transform: none; }
+.proj-head .btn.stop { margin: 0 6px; }
+.step.stopped .step-title { color: var(--muted); border-style: dashed; }
+.step.stopped .status::before { content: "■ "; color: var(--red-ink); }
 
 /* ---------- project head */
 .proj-head { color: var(--on-bg); }

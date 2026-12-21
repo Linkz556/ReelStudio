@@ -296,6 +296,13 @@ pairs them. One recording is one line in the Inbox (`Insta360 · 2 lenses+LRV`) 
   whoever is **talking** by voice, and cuts the 9:16 reel out of the sphere in that direction;
   a change of speaker is a cut, never a pan across the room. Everything after that is the same
   as for any video.
+- **Who is talking:** each voice is given the person who moves most while it is heard - hands,
+  shoulders, a pen on a whiteboard, and the mouth where it can be seen - so someone who talks with
+  their face turned away is still found. A voice gets a face only when one person clearly leads.
+  Otherwise its sentences are shown **wide**: both likely people in one picture (up to
+  `wide_vfov` degrees tall); if they stand too far apart for one picture, the likelier one at the
+  widest setting. The Reframe log and `AUDIT.md` say for every wide shot why nobody was named,
+  and `crop_track.json` (editable, `"wide": [people]`, `vfov` per sample) shows where they are.
 - **Single-lens recordings** (an ordinary 16:9 picture under the same kind of name) are noticed
   and handled like any other video.
 - **Only the `.lrv`?** It is accepted, but it is the camera's small preview copy: the reel will
@@ -306,15 +313,18 @@ pairs them. One recording is one line in the Inbox (`Insta360 · 2 lenses+LRV`) 
 - **Settings (`insta360`):** `fisheye_fov` (195: degrees each lens sees - nudge it by 1-2 if
   things at the seam show double or go missing), `swap_lenses`, `yaw` / `pitch` / `roll` (turn
   the stitched sphere, e.g. for a camera mounted upside down: `roll` 180), `view_vfov` (80:
-  degrees the reel shows from top to bottom - smaller = closer), `max_width` (7680: widest 360
+  degrees the reel shows from top to bottom - smaller = closer), `wide_vfov` (110: how far that
+  may open for a wide shot; more shows mostly stretch and the hand on the camera), `max_width` (7680: widest 360
   picture kept; 3840 halves the stitching time), `analysis` (`auto`: faces are looked for on
   the `.lrv` when it is at least 1920 wide as a 360 picture, otherwise on a small copy of the
   master).
 - **Good to know:** there is no stabilisation, so a tripod or a table gives a calmer reel than a
   hand. The stitch is not calibrated per camera: things closer than about a metre to the seam
   (the hand holding the camera) do not line up. Faces are found up to about 50 degrees above and
-  below the horizon. Someone who talks with their back or side to the camera cannot be seen
-  talking - the camera may stay on, or cut to, somebody else.
+  below the horizon. Nothing is measured while the camera is swung round or a person walks, and a
+  sentence in a voice heard too little to be known (a single remark) is shown wide on whoever
+  moves most then - that can be a listener. People more than about 60 degrees apart do not fit one
+  9:16 picture.
 
 ## Fixing mistakes
 - **In Kdenlive:** "Open in Kdenlive" in the GUI → edit → render from Kdenlive, or save and

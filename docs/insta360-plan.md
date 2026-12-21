@@ -61,19 +61,68 @@ as written and the difference is listed in "What the real shoot changed".
   "80% down the box" is beard and chin from a low camera), compared by pattern (brightness and
   contrast evened out: a dark beard in a dim room), and not measured at all while the face is in
   profile (the patch is half moving background). A face in profile is still in shot for cuts.
-- Handheld: `link_tracks(wrap=True)` keeps every identity while the whole sphere turns (property
-  test, up to 18 degrees a second); the three real people are three tracks over the excerpt.
+- Handheld: `link_tracks(wrap=True)` keeps every identity while the whole sphere turns slowly
+  (property test, up to 18 degrees a second); the three real people are three tracks over the
+  excerpt. A second excerpt showed what that misses - the hand swinging the camera 100 degrees
+  in a second: see "Who is who" below.
 
-## Result on the real excerpt (40 s of shoot 079, WhisperX on CPU) - not good enough yet
+## Result with mouths alone (40 s of shoot 079 from 2:00, WhisperX on CPU) - not good enough
 
-Ingest, stitch, face tracking and the 9:16 render work: three people, three steady tracks, upright
-faces at the headroom line, cuts at sentence starts. **Who is talking is only half right.** Two
-voices are heard. The voice of the man holding the camera is linked to his face (correct, checked
-on frames). The presenter's voice is linked to the silent bystander: the presenter talks facing the
-whiteboard, in profile or with his back to the camera, so his mouth is not seen moving, and the
-one-face-per-voice match then gives his voice to the remaining face. For the presenter's sentences
-the reel shows the wrong man. Fixing this needs something better than mouth motion for small or
-turned faces (see Open items); it was not tuned further on a single clip.
+Ingest, stitch, face tracking and the 9:16 render worked; **who is talking was only half right.**
+The camera holder's voice was linked to his face; the presenter's voice went to the silent
+bystander: the presenter talks facing the whiteboard, so his mouth is not seen moving, and the
+one-face-per-voice match gave his voice to the remaining face.
+
+## Body motion, confident links, wide shots (2026-12-21) - what replaced it
+
+Decided by the user: (a) body / gesture motion as evidence for people whose mouth cannot be seen,
+(c) a wide shot whenever the talker cannot be named with confidence; never show a person who is not
+talking. 360 path only - flat footage is byte-identical (tests/test_reframe_flat_unchanged.py:
+tracks, cuts and logs equal to what the code before any Insta360 work answered; the whole flat step
+also gave the same crop_track.json and the same decoded video on two clips, old code against new).
+
+| Piece | What it does | Where, invariants |
+|---|---|---|
+| Camera turning | how far the whole picture turned between two samples, from the horizon as a ring of 720 columns | `sphere.turn_between` TB1-TB3 |
+| Who is who | a face keeps its id while it keeps its place in the picture (the holder) OR in the room (everybody else); fresh tracks first; distances even in yaw and pitch; "faces" under 4 degrees dropped | `speaker.link_tracks(also=)` LT6, `reframe.people_360` |
+| Body activity | change of a 48x64 patch hung on the face (3 face widths wide, 0.6 face heights above the face centre to 4 below, never below pitch -55 = the grip), at the best of +-2 px offsets | `reframe.body_box` BB1, `patch_change` PC1-PC3 |
+| Gates | nothing is measured in a sample where the camera turned > 3 degrees or the person moved > 3 degrees (in the room and in the picture) | `reframe._evidence_360` |
+| Normalising | each person against their own silence, as for mouths, with a floor of 0.3 under the spread (two frozen people are both nobody) | `speaker.normalize_by_silence(floor=)` NS5 |
+| Mix | per sentence: (0.25 x mouth + body) / 1.25 where the mouth was measurable for at least half the sentence, otherwise the body alone; people seen for under half a sentence are not weighed | `speaker.combine_evidence` CE1-CE4 |
+| Confidence | a voice is linked to its best face only if that score is > 0 and leads the second best by 0.25 | `speaker.confident_links` WV1, WV2, WV4 |
+| Wide shot | unlinked voice: its two likeliest faces; unknown voice (sentence >= 1 s) or a linked person out of sight: everybody seen. Centred on their circular mean, opened just far enough, capped at `insta360.wide_vfov` (110); if the cap cannot hold them the least likely is dropped, one person alone is shown at the cap | `sphere.wide_view` WV3, WV5, WV6, `wide_shots` WV7 |
+| Track / render | every sample carries `vfov`; a wide sample has `speaker: null, wide: [people]`; position and field of view are interpolated inside a shot and cut where speaker or wide changes | `speaker.zoom_at` ZA1-ZA3, `reframe.shot_key` |
+
+### How the constants were chosen (three excerpts, six voice-to-face links, hand-checked)
+
+Truth from face close-ups of every sentence: 2:00 presenter + camera holder talk, bystander silent;
+5:00 presenter, then the bystander walks to the whiteboard and takes over (camera swung through
+100 degrees, people walking); 10:00 the presenter now HOLDS the camera, the former bystander
+explains at the whiteboard in profile.
+
+- Mouths alone: 1 of 6 links right. Body alone (no gates): 4 of 6. "Mouth where measurable, else
+  body": 3 of 6 - a listener who laughs out-moves a talking mouth 35 pixels wide.
+- Mouth weight, with both gates anywhere in 2-4 degrees (six settings): weight 0 and 0.25: 6 of 6
+  in all six; 0.5 and 1.0: 5 of 6 in all six. Chosen 0.25 (the mouth stays the tie-breaker when
+  bodies are still, as on a couch).
+- Gates: without them, or at 5-6 degrees, one or two links went to a listener. Chosen 3 and 3.
+- Margin: over the whole sweep with mouth weight <= 0.25, every WRONG best face led by at most
+  0.23; with the chosen settings the six right ones lead by 0.51-1.02. Chosen 0.25.
+- This is one shoot, one room, three men. The numbers are measured, not proven.
+- How firm the links are: with sentence times instead of word times as the silence mask, or a
+  wider pad, the 2:00 and 10:00 links do not change; at 5:00 the second speaker's link (+0.18)
+  falls under 0 and his sentences go wide. Stitched at 2880 instead of 5760 wide, the presenter's
+  lead at 2:00 shrinks from +0.68/+0.17 to +0.41/+0.31 - under the margin, so his sentences are
+  shown wide, centred on him (tests/test_insta360_real.py runs exactly this). In no variant did a
+  voice get the wrong face: when the evidence thins out, the answer becomes "wide", not "him".
+
+### Result on the three excerpts (same settings; frames looked at at every cut and mid-shot)
+
+| Excerpt | Voice -> face (score, next best) | Shots | Wrong |
+|---|---|---|---|
+| 2:00 | presenter +0.68 (bystander +0.17); holder +0.85 (-0.17) - both right | presenter / holder close on their sentences; one wide (6.8-10.8 s, unknown voice) on the holder at 110 | bystander never shown. The wide is on the holder alone: the three stand 70-90 degrees apart, no pair fits a 9:16 picture |
+| 5:00 | presenter +1.36 (holder +0.35); bystander-turned-speaker +0.18 (-0.35) - both right | presenter close 1.5-8.0 and 11.7-17.5; second speaker close from 19.7; three wides | **0.0-1.3 s: wide on the holder while the presenter finishes a sentence** (voice unknown: the excerpt starts mid-sentence). 8.2-11.5 wide on the holder, probably the one talking (not certain). 17.7-19.5 wide on the man walking past the seam (he is the one talking; the stitch seam and the hand show) |
+| 10:00 | presenter (now holding the camera) +0.55 (-0.01); explainer at the whiteboard, in profile, +0.53 (+0.01) - both right | holder close 0-1.8, explainer close 2.0-30.2 (found by body motion: his mouth was measurable in 3% of samples), holder close from 30.3 | none seen |
 
 ## Where the current code stands
 
@@ -258,10 +307,15 @@ Invariants (`tests/test_sphere.py`, Hypothesis):
 
 ## Open items / risks
 
-- **Voice -> face on real 360 footage** (see the result above): the next thing to do. Candidates:
-  an audio-visual active-speaker model on the face crops (they can be cut from the full-size
-  master, 4-5x the pixels of the analysis copy); or, with a tripod, a one-off "who is where"
-  step. Sound direction is not available (dual mono).
+- **Voice -> face on real 360 footage**: right on the three excerpts checked (see above), on one
+  shoot. Still open: a sentence in an unknown voice is shown wide on whoever moves most then, and
+  when the people do not fit one picture that is one person - who can be a listener (seen once,
+  1.3 s). A split picture (one half per candidate) would name nobody at any distance. An
+  audio-visual active-speaker model on face crops from the full-size master remains the stronger
+  tool; sound direction is not available (dual mono).
+- A person who walks fast close to the camera gets a new id (seen once: one man, two tracks); a
+  voice then finds whichever track was in sight for at least half of its sentences.
+- Without voices (the voice model unavailable) 360 footage still follows mouths alone.
 - Not seen on a real file: one .insv with both lenses (X4 / X5; `sbs` and `two_streams` are
   tested on synthetic files only), 4-channel sound, a proxy whose length differs from its master.
 - Stitching 40 s at 5760x2880 took 75 s (CPU x264); a 12 minute recording is about 23 minutes

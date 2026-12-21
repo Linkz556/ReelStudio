@@ -26,6 +26,8 @@ Invariants
   I2   equirect_size(w, h, cap) = (W, H) with W == 2 * H, both even, W <= max(cap, 4).
   I3   best_offset(a, b, max_lag) recovers a known shift of a signal within 1 sample, and is 0
        for identical signals.
+  ST1  stitch_settings: whatever the settings file holds, every value is of its type and in
+       range (the default otherwise).
   E1   inbox_entries: every name is in at most one entry; a plain video is its own entry; the
        files of an Insta360 group are one entry, named after its first master (the LRV when
        there is no master), and never an entry of their own.
@@ -224,6 +226,39 @@ def fisheye_size(layout: str, files) -> tuple[int, int]:
     """Size of the side-by-side dual-fisheye picture the layout gives (both circles in one frame)."""
     w, h = _sizes(files[0])[0]
     return (w, h) if layout == "sbs" else (2 * w, h)
+
+
+# --------------------------------------------------------------------------- settings
+
+DEFAULTS = {"fisheye_fov": 193.0, "swap_lenses": False, "yaw": 0.0, "pitch": 0.0, "roll": 0.0,
+            "view_vfov": 80.0, "max_width": 7680}
+_RANGES = {"fisheye_fov": (150.0, 240.0), "yaw": (-360.0, 360.0), "pitch": (-180.0, 180.0), "roll": (-360.0, 360.0),
+           "view_vfov": (30.0, 120.0), "max_width": (640, 16384)}
+
+
+def stitch_settings(settings) -> dict:
+    """ST1: the "insta360" section of the settings with every value usable: a missing, mistyped or
+    out-of-range value is the default (the settings file is hand-edited, so it is input).
+      fisheye_fov  degrees each lens sees (193 fits the X-series closely enough to start with)
+      swap_lenses  the other lens is the front one
+      yaw/pitch/roll  turn the stitched sphere (a camera that was mounted tilted or backwards)
+      view_vfov    degrees the 9:16 reel shows from top to bottom
+      max_width    widest 360 picture kept (the full 8K is 7680)"""
+    given = settings.get("insta360") if isinstance(settings, dict) else None
+    given = given if isinstance(given, dict) else {}
+    out = dict(DEFAULTS)
+    for key, default in DEFAULTS.items():
+        v = given.get(key)
+        if isinstance(default, bool):
+            if isinstance(v, bool):
+                out[key] = v
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v:
+            continue
+        lo, hi = _RANGES[key]
+        if lo <= v <= hi:
+            out[key] = int(v) if isinstance(default, int) else float(v)
+    return out
 
 
 # --------------------------------------------------------------------------- stitching

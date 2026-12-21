@@ -11,7 +11,7 @@ from hypothesis import given, settings, strategies as st
 
 from app.insta360 import (LAYOUTS, InstaName, audio_filter, best_offset, classify_layout, equirect_size,
                           fisheye_size, format_name, group_files, inbox_entries, is_insta360, parse_name,
-                          proxy_plan, stitch_filter)
+                          proxy_plan, stitch_filter, stitch_settings)
 
 VIDEO_EXT = (".mp4", ".mov", ".mkv", ".m4v", ".webm", ".avi", ".insv", ".lrv")
 digits = lambda n: st.text("0123456789", min_size=n, max_size=n)
@@ -260,3 +260,28 @@ def test_audio_filter():
     assert audio_filter(4)[0] == "pan=stereo|c0=c0|c1=c0" and "W" in audio_filter(4)[1]
     for ch in (1, 2, 6):
         assert audio_filter(ch)[0] == "aformat=channel_layouts=stereo"
+
+
+# --------------------------------------------------------------------------- ST1 settings
+
+@given(st.one_of(junk, st.fixed_dictionaries({"insta360": st.one_of(junk, st.dictionaries(
+    st.sampled_from(["fisheye_fov", "swap_lenses", "yaw", "pitch", "roll", "view_vfov", "max_width", "other"]),
+    st.one_of(junk, st.floats(-500, 20000), st.booleans()), max_size=8))})))
+def test_ST1_any_settings_give_usable_values(settings_):
+    from app.insta360 import DEFAULTS
+    s = stitch_settings(settings_)
+    assert s.keys() == DEFAULTS.keys() and all(type(s[k]) is type(DEFAULTS[k]) for k in s)
+    assert 150 <= s["fisheye_fov"] <= 240 and 30 <= s["view_vfov"] <= 120 and 640 <= s["max_width"] <= 16384
+    assert all(-360 <= s[k] <= 360 for k in ("yaw", "pitch", "roll"))
+    stitch_filter("sbs", s["fisheye_fov"], s["yaw"], s["pitch"], s["roll"], s["swap_lenses"])       # and they stitch
+    given = settings_.get("insta360") if isinstance(settings_, dict) and isinstance(settings_.get("insta360"), dict) else {}
+    for k, v in given.items():                                      # a usable value is used as it is
+        if k in ("yaw", "roll") and isinstance(v, float) and -360 <= v <= 360:
+            assert s[k] == v
+
+
+def test_ST1_defaults_and_examples():
+    assert stitch_settings({}) == stitch_settings(None) == {"fisheye_fov": 193.0, "swap_lenses": False, "yaw": 0.0,
+                                                           "pitch": 0.0, "roll": 0.0, "view_vfov": 80.0, "max_width": 7680}
+    s = stitch_settings({"insta360": {"fisheye_fov": 200, "swap_lenses": True, "yaw": "90", "max_width": 3840.0, "view_vfov": 500}})
+    assert (s["fisheye_fov"], s["swap_lenses"], s["yaw"], s["max_width"], s["view_vfov"]) == (200.0, True, 0.0, 3840, 80.0)

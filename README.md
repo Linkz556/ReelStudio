@@ -290,12 +290,21 @@ Drop the camera's files into `Inbox/` straight from the SD card - the `.insv` fi
 `VID_..._10_079.insv`, `LRV_..._11_079.lrv`): the date, time and number in the name are what
 pairs them. One recording is one line in the Inbox (`Insta360 · 2 lenses+LRV`) and one project.
 
-- **What happens:** Ingest stitches the two fisheye lenses into one 360 picture with ffmpeg
-  (no Insta360 Studio export needed) and shows it on the Ingest card - things should appear once
-  and unbroken where the two lenses meet. Reframe finds every face round the camera, follows
-  whoever is **talking** by voice, and cuts the 9:16 reel out of the sphere in that direction;
-  a change of speaker is a cut, never a pan across the room. Everything after that is the same
-  as for any video.
+- **What happens:** nothing is stitched up front (no Insta360 Studio export needed either).
+  Ingest moves the files, takes the sound out for Transcribe and stitches ONE still picture of
+  the two fisheye lenses, shown on the Ingest card - things should appear once and unbroken where
+  the two lenses meet. That takes seconds, whatever the length of the recording. Reframe finds
+  every face round the camera, follows whoever is **talking** by voice, and renders the 9:16
+  reel in that direction straight from the two fisheye pictures; a change of speaker is a cut,
+  never a pan across the room. Everything after that is the same as for any video.
+- **Stitch only what becomes a reel:** a long recording is split into clips by Find Clips as
+  usual, but a clip of 360 footage is not a video file: it is the camera's own files again (hard
+  links in the clip's `source/` folder - no copy, no extra disk space) plus the list of pieces it
+  is made of, exact to the camera's frame (`insta360.pieces` in `project.json`). Only Reframe
+  computes pixels, and only for those pieces: about a second of work per second of reel, instead
+  of two seconds per second of *recording* before anything else could start. Keep the `.insv`
+  files in the project until its reels are done - there is no stitched copy to fall back on.
+  (Planned, not switched on: decoding and encoding on the GPU - NVDEC / NVENC - by a setting.)
 - **Who is talking:** each voice is given the person who moves most while it is heard - hands,
   shoulders, a pen on a whiteboard, and the mouth where it can be seen - so someone who talks with
   their face turned away is still found. A voice gets a face only when one person clearly leads.
@@ -312,12 +321,12 @@ pairs them. One recording is one line in the Inbox (`Insta360 · 2 lenses+LRV`) 
   than `transfer.max_upload_gb` (20) - raise it, or copy the files into `Inbox/` directly.
 - **Settings (`insta360`):** `fisheye_fov` (195: degrees each lens sees - nudge it by 1-2 if
   things at the seam show double or go missing), `swap_lenses`, `yaw` / `pitch` / `roll` (turn
-  the stitched sphere, e.g. for a camera mounted upside down: `roll` 180), `view_vfov` (80:
+  the sphere, e.g. for a camera mounted upside down: `roll` 180), `view_vfov` (80:
   degrees the reel shows from top to bottom - smaller = closer), `wide_vfov` (110: how far that
-  may open for a wide shot; more shows mostly stretch and the hand on the camera), `max_width` (7680: widest 360
-  picture kept; 3840 halves the stitching time), `analysis` (`auto`: faces are looked for on
-  the `.lrv` when it is at least 1920 wide as a 360 picture, otherwise on a small copy of the
-  master).
+  may open for a wide shot; more shows mostly stretch and the hand on the camera). They are read
+  when Reframe runs: change one and re-run from Reframe, nothing has to be ingested again.
+  (`max_width` and `analysis` belonged to the stitched video and are ignored now; the `.lrv` is
+  kept with the recording but only used when it is all there is.)
 - **Good to know:** there is no stabilisation, so a tripod or a table gives a calmer reel than a
   hand. The stitch is not calibrated per camera: things closer than about a metre to the seam
   (the hand holding the camera) do not line up. Faces are found up to about 50 degrees above and

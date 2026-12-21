@@ -1,8 +1,13 @@
 # Insta360 X-series (.insv / .lrv) intake and 360° speaker tracking: plan
 
 Status: **implemented** on branch `worktree-insta360-intake` (2026-12-20), and checked against a
-real card the same day. Where the real files disagreed with this plan, the plan below was left
+real card the same day; reworked on `worktree-insta360-lazy-stitch` (2026-12-21) so that nothing is stitched up front. Where the real files disagreed with this plan, the plan below was left
 as written and the difference is listed in "What the real shoot changed".
+
+**2026-12-21: the full stitch is gone.** Everything below that speaks of a stitched `normalized.mp4`
+/ `analysis.mp4`, of `insta360.max_width` / `insta360.analysis`, or of the proxy as the place faces
+are looked for describes the first version and is kept as history. What the code does now is the
+section "Stitch only what becomes a reel" (after the results on the three excerpts).
 
 ## Decisions (from the user, 2026-12-20)
 
@@ -124,7 +129,115 @@ explains at the whiteboard in profile.
 | 5:00 | presenter +1.36 (holder +0.35); bystander-turned-speaker +0.18 (-0.35) - both right | presenter close 1.5-8.0 and 11.7-17.5; second speaker close from 19.7; three wides | **0.0-1.3 s: wide on the holder while the presenter finishes a sentence** (voice unknown: the excerpt starts mid-sentence). 8.2-11.5 wide on the holder, probably the one talking (not certain). 17.7-19.5 wide on the man walking past the seam (he is the one talking; the stitch seam and the hand show) |
 | 10:00 | presenter (now holding the camera) +0.55 (-0.01); explainer at the whiteboard, in profile, +0.53 (+0.01) - both right | holder close 0-1.8, explainer close 2.0-30.2 (found by body motion: his mouth was measurable in 3% of samples), holder close from 30.3 | none seen |
 
-## Where the current code stands
+## Stitch only what becomes a reel (2026-12-21)
+
+A real "Run all" on shoot 079 (12.4 minutes, two 2880x2880 lenses) showed what the first version
+cost: Ingest stitched the whole recording to a 5760x2880 x264 video plus a 1920x960 copy - about
+28 minutes at ~1870% CPU on 20 cores, ~9 GB of memory, heading for ~21 GB on disk - before
+Transcribe could even start. A 9:16 view shows about a seventh of the sphere, and Find Clips keeps
+a few minutes of a long recording. Decided by the user: skip the full stitch; pixels of the sphere
+are computed after Find Clips, only for the time ranges that become reels.
+
+### What each step does now (360 path only; flat footage byte-identical, golden tests unchanged)
+
+| Step | 360 footage |
+|---|---|
+| Ingest | moves the group (crash-safe, as before), classifies the layout, writes `sound.m4a` (stereo AAC; all Transcribe and Find Clips need), ONE stitched still `equirect.jpg` (lens order / seam check) and `probe.json`: `projection: "dfisheye"`, `layout`, `lenses`, `fisheye`, `rate` (exact, e.g. `[30000, 1001]`), `frames`, `pieces` (`[[0, frames]]` = the whole recording), `duration`. No video is written. |
+| Transcribe | reads `sound.m4a` (`media.sound_file`: `normalized.mp4` when there is one). |
+| Find Clips | unchanged. A child (`clips.make_child`, also the hand-made ones from the GUI list) is NOT a video: the recording's files are hard-linked into its `source/` (same disk: no copy; when the disk cannot link, `insta360.dir` names the recording's folder instead) and `project.json` gets `insta360.pieces` - the clip's time ranges as frame ranges `[fs, fe)` on the camera's own grid (29.97, not 30). The transcript is re-timed with `remap_segments` as before, with the camera's rate. |
+| Ingest of a child | nothing to move; cuts the clip's sound for its pieces (no picture decoded), one still, `probe.json` with the pieces. |
+| Reframe | the only place pixels of the sphere are computed, for the clip's pieces only, read one piece at a time: (1) every 5th frame, each lens shrunk to 1440x1440 in ffmpeg right after decoding, piped as raw frames; the six face views, the per-face views, the body patches and the horizon ring are cut STRAIGHT out of the two fisheye pictures (`sphere.fisheye_maps`, no stitched picture in between); voices from the clip's `sound.m4a`; the tracker (body motion, confident links, wide shots) is untouched. (2) ffmpeg renders 1080x1920 from the same files in one resampling: accurate seek per piece -> `hstack` -> `fps` -> `v360=input=dfisheye:output=flat` (cubic) steered by a `sendcmd` script per piece (`view-NN.cmd`) -> raw frames piped into one x264 encoder with the sound. `crop_track.json` is as before (editable, lockable; `t` = seconds into the clip). |
+
+A short recording that is not split is one clip = the whole recording (`pieces: [[0, frames]]`).
+
+### The math (pure, property-tested)
+
+| Piece | Where, invariants |
+|---|---|
+| Lens model = ffmpeg's `v360` `dfisheye` (equidistant; right circle forward, left backward and mirrored; hard seam at 90 degrees), checked against the filter itself to 0.1 px | `sphere.angles_to_fisheye` / `fisheye_to_angles` FE1, FE2; `tests/test_sphere_fisheye.py` |
+| Direct view = old stitch-then-view: same fisheye pixel for every view pixel (pure: 0.001 px for any stitched size; with real ffmpeg + OpenCV doing the old way: 0.25 px, the old way's own interpolation error) | FE3, `fisheye_maps` FM1 |
+| Stitch settings yaw / pitch / roll as one rotation, and the Euler angles `v360` must be told for a view on a turned sphere | `turn_matrix`, `v360_view` FV1 |
+| Pieces: clip frame <-> master frame, clip time <-> master time (exact fractions), monotonic, round trip | `reel360.to_master` / `to_clip` / `master_time` / `clip_time` PT1-PT3 |
+| Frame-exact reading: each seek holds exactly its piece's frames with half a frame to spare (on real 29.97 files: frame for frame equal to the whole file at `to_master`) | `reel360.seeks` PT4; `tests/test_insta360_real.py` |
+| Samples per piece when each piece is read on its own; the pieces' shares of the reel's 30 fps frames (no gap, no drift against the sound) | `sample_phases` SM1, `out_plan` OP1 |
+| View schedule: the view in force is within 0.05 degrees of the camera path at every frame and set exactly AT the frame of a cut; only changed options are sent; per-piece scripts replay to the whole | `held` CS1-CS2, `commands` CS3, `sendcmd` CS4, `piece_changes` CS5; frame-exact against real ffmpeg in `tests/test_sphere_fisheye.py` |
+
+`v360` commands: `reset_rot=1` makes yaw / pitch / roll commands absolute (the default adds them up).
+Each command makes v360 rebuild its table (~15 ms at 1080x1920, cubic), so only what changed is sent.
+
+### ffmpeg or Python for the render - measured (10 s of shoot 079 at 2:00, 20 cores)
+
+| | view stands still | view moves every frame |
+|---|---|---|
+| (a) ffmpeg: seek -> hstack -> v360 flat -> x264 | 4.9 s | 9.5 s (one option changes) / 13.1 s (two) |
+| (b) Python: frames piped as yuv420p (25 MB each), `cv2.remap` with `fisheye_maps`, piped to x264 | 5.3 s | 34.7 s (31 s of it the exact lookup tables, 0.1 s each) |
+
+Chosen: (a). (b) would need coarse, seam-aware tables to keep up, for no gain.
+
+Decoding and encoding arguments are one helper each (`reel360.decode_args`, `encode_args`): GPU
+decode (NVDEC) and encode (NVENC) are switched in there.
+
+### Measured on shoot 079 (2026-12-21, REELSTUDIO_HOME in a scratch folder, CPU only)
+
+| | before (full stitch) | now |
+|---|---|---|
+| Ingest, 12.4 min recording: wall | ~28 min (seen in the real run); the stitch alone measured here at 1.98 s per second of footage = 24.5 min | **10.2 s** |
+| ... CPU | ~1870% (measured here: 1659% average, 1948% peak) | 110% average, 185% peak |
+| ... memory (process tree) | ~9 GB (measured here: 8.4 GB) | 0.6 GB |
+| ... disk written | ~21 GB (measured here: 22.5 MB per second of footage = 16.7 GB without the small copy) | 18 MB (sound 17.8 MB, still 0.16 MB) |
+| Transcribe (WhisperX on the GPU) / Find Clips (gemma-4, 10 sweeps) | same | 22 s / 126 s |
+| Making 3 clips (48 / 58 / 71 s; 5 / 5 / 8 pieces) | cut + x264 at 5760x2880, ~1.5 GB each | < 1 s, 0 bytes (hard links) |
+| Ingest of the 71 s clip | 145 s, 1544% CPU, 7.6 GB memory, 1.5 GB written | 3.1 s, 1.9 MB |
+| Reframe of the 71 s clip (8 pieces): wall | 65.6 s | 64.6 s (faces 21 s, voices 5 s, render 37 s) |
+| ... CPU / memory | 988% average, 1306% peak / 3.7 GB | 1254% average, 1796% peak / 4.2 GB |
+| From "Run all" to the first reframed clip | ~28 min + 22 s + 126 s + clip cut + 145 s + 66 s = over 34 min | 10 s + 22 s + 126 s + 3 s + 65 s = **3.8 min** |
+
+The old numbers for the clip were measured with the old code (7e02ff6) on the clip's own pieces
+stitched the old way (140 s for 71 s of footage); the old clip cut (one more x264 pass at 5760x2880)
+was not measured. Reading all 8 pieces in one ffmpeg (16 decoders open at once) took 87 s and
+13.7 GB of memory - hence one piece at a time.
+
+Quality, same clip, same camera path (the old code rendering the new `crop_track.json`, locked):
+no shift between the pictures (0.02 px by phase correlation), brightness and contrast equal
+(after `scale=out_range=tv`: the camera records full-range levels, and without that the reel came
+out too contrasty), PSNR-Y 38.9 dB, SSIM-Y 0.976 - and the new picture is sharper (variance of the
+Laplacian 2.2-2.3 times the old one's on four frames): one cubic resampling of the camera's
+pixels instead of bilinear stitch -> x264 -> bilinear view.
+
+### The tracker on the new path
+
+- The three people of the 6 s excerpt are three steady tracks at yaw 45 / 128 / 201 (as before).
+- 40 s from 2:00 (`tests/test_insta360_real.py`, the hand-checked voices): presenter +0.67
+  (bystander +0.10), camera holder +0.77 (-0.10); one wide shot 6.8-10.8 s on the holder at 110
+  degrees; the silent bystander never shown. The stitched version had +0.68 / +0.17 and +0.85 / -0.17
+  and the same shots.
+- The 71 s Find Clips clip ("Securing Your Home AI Network", 2:19-3:20 + 4:29-5:10 in 8 pieces):
+  old and new code give the same track (cuts within 0.1 s, yaw within 1 degree). **Both are wrong
+  for most of it:** the presenter talks at the whiteboard throughout, and the camera shows the
+  silent bystander from 0-9.8 s and 11.5-68.2 s (the holder's two remarks are right). Seen in the
+  samples: the presenter is one person id in the first piece and another from the second on (he
+  moves between pieces; the bystander does not), and his voice scores +0.13 against the
+  bystander's +1.25. Not caused by this rework and not fixed in it (the tracker was to stay as it
+  is). Likely reasons, not yet tested: a clip cut down to one person's sentences has almost no
+  silence to measure each person against (NS1-NS5 assume some) and no second voice to contrast
+  with; and at every piece boundary the "sample right before" is seconds or minutes earlier
+  (body change, camera turning and identity are all measured across the jump). The stronger fix is
+  to link voices to faces on the RECORDING's timeline (which has silence and every voice) and
+  hand each clip its links.
+
+### What went with the stitch
+
+- Settings `insta360.max_width` and `insta360.analysis` (ignored when present).
+- The `.lrv` as the place faces are looked for, and with it the sound alignment of proxy and master
+  (`best_offset` I3, `proxy_plan`, `analyse_on`): the proxy is moved along and only used when it
+  is all there is. The real proxy (1024 wide) was never good enough to be used anyway.
+- An old project (`projection: "equirect"`) says so when re-run from Reframe: re-run it from
+  Ingest; an old clip of a stitched video must be made again from its recording.
+- New to know: the `.insv` files must stay in the project until its reels are rendered (there is
+  no stitched copy), stitch settings take effect on a re-run from Reframe, and a clip made by
+  path reference (no hard links) needs its recording's project to stay where it is.
+
+## Where the current code stands (first version, history)
 
 | Place | Today | Needs |
 |---|---|---|
@@ -318,8 +431,10 @@ Invariants (`tests/test_sphere.py`, Hypothesis):
 - Without voices (the voice model unavailable) 360 footage still follows mouths alone.
 - Not seen on a real file: one .insv with both lenses (X4 / X5; `sbs` and `two_streams` are
   tested on synthetic files only), 4-channel sound, a proxy whose length differs from its master.
-- Stitching 40 s at 5760x2880 took 75 s (CPU x264); a 12 minute recording is about 23 minutes
-  and ~5 GB. `insta360.max_width: 3840` roughly halves that.
+- ~~Stitching a 12 minute recording takes over 20 minutes~~ - gone: see "Stitch only what becomes
+  a reel".
+- **The talker on clips made of several pieces** (the usual Find Clips result): wrong on the one
+  real clip checked, in the stitched version and now alike - see "The tracker on the new path".
 
 - **Needs a real sample**: one short X-series clip (`.insv` + `.lrv`, ~20 s, two or three people
   talking) dropped in the Inbox. It settles the layout, lens order, fisheye FOV and audio channels,

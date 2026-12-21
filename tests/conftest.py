@@ -74,6 +74,16 @@ def no_jobs(monkeypatch):
         def busy(self, slug):
             return slug in self.busy_slugs
 
+        def stop(self, slug):
+            if slug not in self.pending():
+                return None
+            self.submitted = [j for j in self.submitted if j[0] != slug]
+            pipeline.mark_stopped(slug)
+            return "queued"
+
+        def wait_until_idle(self, slug, timeout):
+            return True
+
     rec = Recorder()
     monkeypatch.setattr(pipeline, "JOBS", rec)
     monkeypatch.setattr(pipeline, "jobs", lambda: rec)

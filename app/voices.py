@@ -27,6 +27,18 @@ def _audio(src: str):
     return np.frombuffer(pcm, np.float32).copy()
 
 
+def voice_similarities(E, labels) -> str:
+    """Cosine similarity between the average voice of every two speakers, as text for the log.
+    E: one unit-length embedding per row; labels: the voice id of each row (None = no voice)."""
+    import numpy as np
+    cents = {}
+    for v in sorted({l for l in labels if l is not None}):
+        c = np.mean([e for e, l in zip(E, labels) if l == v], axis=0)
+        cents[v] = c / (np.linalg.norm(c) + 1e-12)
+    return ", ".join(f"voice {a} / voice {b}: {float(cents[a] @ cents[b]):.2f}"
+                     for a in cents for b in cents if a < b) or "only one voice"
+
+
 def sentence_voices(src: str, segments: list[dict], log) -> list[int | None] | None:
     """Voice id per sentence (None = too short / outlier), or None if voices can't be used."""
     try:
@@ -65,6 +77,9 @@ def sentence_voices(src: str, segments: list[dict], log) -> list[int | None] | N
         k = len({v for v in out if v is not None})
         log(f"voices: {k} speaker(s) heard in {len(idx)} sentences "
             f"({sum(v is None for v in out) - (len(segments) - len(idx))} outlier sentence(s) ignored)")
+        if k > 2:                                # MAX_SIM was measured on two people: show the numbers for more
+            log("voice similarity between speakers: " + voice_similarities(E, [out[i] for i in idx])
+                + f" (below {MAX_SIM} = different people)")
         del inf, model
         if dev.type == "cuda":
             torch.cuda.empty_cache()

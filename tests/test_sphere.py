@@ -179,3 +179,90 @@ def test_SP4_a_face_on_the_seam_seen_in_two_views_is_one_person():
     b = {"yaw": 0.3, "pitch": 5.2, "ang_w": 11.0, "off": 31.0}
     c = {"yaw": 40.0, "pitch": 5.0, "ang_w": 12.0, "off": 20.0}       # the person beside them
     assert merge_detections([b, c, a]) == [c, a]
+
+
+# --------------------------------------------------------------------------- the tracker on the sphere (SP5, SP6)
+
+from app.speaker import camera_path, crop_at, link_tracks, match_voices, sentence_scores, speaker_by_segment  # noqa: E402
+
+MAX_JUMP = 12 / 360          # as reframe.py links faces on 360 footage
+
+
+def _scene(k, n, talk, rnd, turn=0.0):
+    """k people evenly round the camera (first one at yaw 20), n samples at 6/s; talk[i] = who
+    says sentence i (one every 2 s, with silence between). Faces jitter a little; the talker's
+    mouth moves while they talk."""
+    base = [20 + 360 * p / k for p in range(k)]
+    samples, activity, speech = [], [], []
+    for s in range(n):
+        who = talk[s // 12] if 3 <= s % 12 <= 9 else None
+        faces = []
+        for p in range(k):
+            x, y = angles_to_xy(base[p] + rnd.uniform(-2, 2) + turn, 5 + rnd.uniform(-1, 1))
+            faces.append({"x": x, "y": y, "w": 0.03})
+        samples.append({"t": s / 6, "faces": faces})
+        activity.append({p: (1.0 if p == who else 0.1) + rnd.uniform(0, 0.05) for p in range(k)})
+        speech.append(who is not None)
+    segments = [{"start": 2.0 * i + 0.45, "end": 2.0 * i + 1.55} for i in range(len(talk))]
+    return samples, activity, segments, speech
+
+
+def _track(samples, activity, segments, speech, voices):
+    ids = link_tracks([s["faces"] for s in samples], MAX_JUMP, wrap=True)
+    times = [s["t"] for s in samples]
+    act = [{pid: a[k] for k, pid in enumerate(row)} for a, row in zip(activity, ids)]
+    link = match_voices(voices, sentence_scores(times, act, segments, speech))
+    assigned = [link.get(v) for v in voices]
+    speaker = speaker_by_segment(times, act, segments, [row[0] if row else None for row in ids], assigned=assigned)
+    return ids, speaker, camera_path(samples, ids, speaker, 0.018, 0.15, wrap=True)
+
+
+@settings(max_examples=60, deadline=None)
+@given(st.integers(2, 6), st.lists(st.integers(0, 5), min_size=3, max_size=6), st.integers(0, 2 ** 31),
+       st.floats(0, 360, exclude_max=True))
+def test_SP5_turning_the_whole_room_changes_nothing_but_the_yaw(k, talk, seed, turn):
+    import random
+    talk = [t % k for t in talk]
+    n = 12 * len(talk)
+    voices = list(talk)                                             # the voice of sentence i is its talker
+    a = _track(*_scene(k, n, talk, random.Random(seed)), voices)
+    b = _track(*_scene(k, n, talk, random.Random(seed), turn=turn), voices)
+    assert a[0] == b[0] == [list(range(k))] * n                     # the same people ...
+    assert a[1] == b[1]                                             # ... the same speaker ...
+    for p, q in zip(a[2], b[2]):                                    # ... and the camera path, turned
+        assert abs(arc(p["x"] * 360 + turn, q["x"] * 360)) < 0.1 and abs(p["y"] - q["y"]) < 2e-4
+        assert p["speaker"] == q["speaker"]
+    # and the camera is on whoever talks: N people, anywhere round the sphere
+    for s, p in enumerate(a[2]):
+        if 3 <= s % 12 <= 9:
+            who = talk[s // 12]
+            assert p["speaker"] == who
+            assert abs(arc(p["x"] * 360, 20 + 360 * who / k)) < 4 + 0.018 * 360 + 0.1
+
+
+@settings(max_examples=100)
+@given(st.lists(st.tuples(st.floats(0, 360, exclude_max=True), st.floats(-40, 40)), min_size=2, max_size=40),
+       st.floats(0, 0.05), st.floats(0.05, 1.0))
+def test_SP6_the_camera_goes_the_short_way_round(path, deadzone, smooth):
+    """One speaker whose face may be anywhere from one sample to the next."""
+    samples = [{"t": k / 6, "faces": [dict(zip("xy", angles_to_xy(yaw, pitch)), w=0.03)]} for k, (yaw, pitch) in enumerate(path)]
+    out = camera_path(samples, [[0]] * len(path), [0] * len(path), deadzone, smooth, wrap=True)
+    assert abs(arc(out[0]["x"] * 360, path[0][0])) < 0.02
+    for prev, cur, (yaw, _) in zip(out, out[1:], path[1:]):
+        step, gap = arc(prev["x"] * 360, cur["x"] * 360), arc(prev["x"] * 360, yaw)
+        assert abs(step) <= abs(gap) * smooth + 0.04 and abs(step) <= 180 * smooth + 0.04   # SP6
+        assert abs(step) < 0.04 or step * gap > 0                   # towards the face, the short way
+    for k in range(len(out) - 1):                                   # and between samples the render does the same
+        mid = crop_at([p["t"] for p in out], [p["x"] for p in out], [p["y"] for p in out], [0] * len(out),
+                      (out[k]["t"] + out[k + 1]["t"]) / 2, wrap=True)[0] * 360
+        full = arc(out[k]["x"] * 360, out[k + 1]["x"] * 360)
+        assert abs(arc(out[k]["x"] * 360, mid) - full / 2) < 1e-6
+
+
+def test_voice_similarities_are_listed_per_pair_of_speakers():
+    from app.voices import voice_similarities
+    E = np.array([[1.0, 0, 0], [1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0], [0.6, 0.8, 0]])
+    text = voice_similarities(E, [0, 0, 1, 2, None])
+    assert text == "voice 0 / voice 1: 0.00, voice 0 / voice 2: 0.00, voice 1 / voice 2: 0.00"
+    assert voice_similarities(E, [0, 0, 1, None, 1]).startswith("voice 0 / voice 1: 0.3")
+    assert voice_similarities(E, [None] * 5) == "only one voice"

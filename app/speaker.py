@@ -13,6 +13,10 @@ Pipeline (reframe.py does the video reading and feeds these):
 
 samples: [{"t": seconds, "faces": [{"x", "y", "w"}]}], x/y = face centre, w = face width,
 all as fractions of the frame (0-1), sorted by t.
+
+360 footage (app/sphere.py): x is the yaw as a fraction of the full turn, so it WRAPS - 0.99 and
+0.01 are neighbours. link_tracks, camera_path and crop_at take wrap=True for that; with the
+default wrap=False they do exactly what they did for flat footage.
 """
 from __future__ import annotations
 
@@ -21,7 +25,7 @@ from typing import Sequence
 
 # --------------------------------------------------------------------------- 1. who is who
 
-def link_tracks(frames: Sequence[Sequence[dict]], max_jump: float = 0.08) -> list[list[int]]:
+def link_tracks(frames: Sequence[Sequence[dict]], max_jump: float = 0.08, wrap: bool = False) -> list[list[int]]:
     """Give every face a person id, stable over time.
     A face continues the track whose last known centre is nearest (within max_jump of the
     frame width); otherwise it starts a new track. Greedy, closest pairs first.
@@ -30,12 +34,19 @@ def link_tracks(frames: Sequence[Sequence[dict]], max_jump: float = 0.08) -> lis
       LT2  within one sample, no two faces share an id
       LT3  ids are 0..n-1, numbered in order of first appearance
       LT4  a face that stays put (moves <= max_jump between samples) keeps its id
+      LT5  wrap=True: x is a circle (360 footage) - a face that crosses the seam between
+           x = 1 and x = 0 keeps its id, and LT1-LT4 hold with distances taken the short way round
     """
     last: list[tuple[float, float]] = []          # track id -> last centre
     out: list[list[int]] = []
+
+    def dx(a: float, b: float) -> float:
+        d = a - b
+        return min(abs(d) % 1.0, 1.0 - abs(d) % 1.0) if wrap else d
+
     for faces in frames:
         pairs = sorted(
-            (((f["x"] - lx) ** 2 + (f["y"] - ly) ** 2) ** 0.5, fi, ti)
+            ((dx(f["x"], lx) ** 2 + (f["y"] - ly) ** 2) ** 0.5, fi, ti)
             for fi, f in enumerate(faces) for ti, (lx, ly) in enumerate(last))
         ids: list[int | None] = [None] * len(faces)
         used: set[int] = set()
@@ -373,29 +384,51 @@ def match_voices(voice: Sequence[int | None], seg_scores: Sequence[dict[int, flo
       MV3  optimal: no other one-to-one assignment of positive pairs has a higher total
       MV4  a person whose mouth is the busiest in every sentence of voice v, and not in the
            others, is matched to v - however much of the clip v talks
-      MV5  only people that voice_face_scores scores (VS1) can be matched"""
-    from itertools import permutations
+      MV5  only people that voice_face_scores scores (VS1) can be matched
+      MV6  deterministic: of several assignments with the same total (within 1e-12) the one
+           whose sorted (voice, person) pairs come first is returned
+    Solved as an assignment problem (Hungarian method, scipy), so ten people round a table
+    cost no more than two; tests/test_speaker.py checks it against trying every assignment (MV-H)."""
+    import numpy as np
+    from scipy.optimize import linear_sum_assignment
     sc = voice_face_scores(voice, seg_scores, min_share)
     voices = sorted({v for v, _ in sc})
     people = sorted({p for _, p in sc})
     if not voices:
         return {}
-    best_total, best = 0.0, {}
-    for perm in set(permutations(people + [None] * len(voices), len(voices))):
-        total, pairs = 0.0, {}
-        for v, p in zip(voices, perm):
-            if p is None:
-                continue
-            x = sc.get((v, p))
-            if x is None or x <= 0:
+    nv, npl = len(voices), len(people)
+    # one row per voice; one column per person, then one "no face" column per voice (cost 0).
+    # A pair costs minus its score; pairs that are not allowed (score <= 0, or none) cost infinity.
+    cost = np.zeros((nv, npl + nv))
+    cost[:, :npl] = np.inf
+    for (v, p), x in sc.items():
+        if x > 0:
+            cost[voices.index(v), people.index(p)] = -x
+
+    def best(rows: list[int], free: list[int]) -> float:
+        """Highest total the voices `rows` can still reach with the people `free`."""
+        if not rows or not free:
+            return 0.0
+        sub = cost[np.ix_(rows, free + list(range(npl, npl + len(rows))))]
+        r, c = linear_sum_assignment(sub)
+        return float(-sub[r, c].sum())
+
+    tol = 1e-12
+    target = best(list(range(nv)), list(range(npl)))
+    out: dict[int, int] = {}
+    total, free = 0.0, list(range(npl))
+    for vi in range(nv):                                   # MV6: voice by voice, the first choice that
+        if total >= target - tol:                          # still reaches the best total
+            break                                          # ... nothing more to gain: the shortest list
+        rest = list(range(vi + 1, nv))
+        for pi in free:
+            x = -cost[vi, pi]
+            if np.isfinite(x) and total + x + best(rest, [q for q in free if q != pi]) >= target - tol:
+                out[voices[vi]] = people[pi]
+                total += x
+                free = [q for q in free if q != pi]
                 break
-            total += x
-            pairs[v] = p
-        else:
-            if total > best_total + 1e-12 or (abs(total - best_total) <= 1e-12 and best and
-                                              sorted(pairs.items()) < sorted(best.items())):
-                best_total, best = total, pairs
-    return best
+    return out
 
 
 def normalize_by_silence(activity: Sequence[dict[int, float]], speech: Sequence[bool],
@@ -446,7 +479,7 @@ def sentence_scores(times: Sequence[float], activity: Sequence[dict[int, float]]
 # --------------------------------------------------------------------------- 3. the camera
 
 def camera_path(samples: Sequence[dict], ids: Sequence[Sequence[int]], speaker: Sequence[int | None],
-                deadzone: float = 0.04, smooth: float = 0.15) -> list[dict]:
+                deadzone: float = 0.04, smooth: float = 0.15, wrap: bool = False) -> list[dict]:
     """Crop centre per sample, following the chosen person.
     Within one speaker: dead-zone + exponential smoothing (a calm camera). When the speaker
     changes: jump straight to the new face (a cut). When the speaker is not detected in a
@@ -458,6 +491,9 @@ def camera_path(samples: Sequence[dict], ids: Sequence[Sequence[int]], speaker: 
       CP3  after a speaker change the camera sits exactly on the new speaker's face
            (when that face is visible at the change)
       CP4  samples where the speaker is not visible leave the camera where it was
+      CP5  wrap=True (360 footage, x is a circle): the camera goes the SHORT way round to the
+           face - across the seam when that is nearer, never a 300 degree pan the other way -
+           and x is in [0, 1); CP1-CP4 hold with x distances taken the short way round
     """
     out: list[dict] = []
     cx = cy = None
@@ -473,26 +509,33 @@ def camera_path(samples: Sequence[dict], ids: Sequence[Sequence[int]], speaker: 
             if cx is None or spk != prev_spk:                 # first sight / new speaker: cut
                 cx, cy = face["x"], face["y"]
             else:
-                if abs(face["x"] - cx) > deadzone:
-                    cx += (face["x"] - cx) * smooth
+                dx = face["x"] - cx
+                if wrap:
+                    dx = (dx + 0.5) % 1.0 - 0.5               # CP5: the short way round
+                if abs(dx) > deadzone:
+                    cx += dx * smooth
                 if abs(face["y"] - cy) > deadzone:
                     cy += (face["y"] - cy) * smooth
+            if wrap:
+                cx %= 1.0
             prev_spk = spk
         x = min(1.0, max(0.0, cx)) if cx is not None else 0.5
         y = min(1.0, max(0.0, cy)) if cy is not None else 0.4
-        out.append({"t": s["t"], "x": round(x, 4), "y": round(y, 4), "speaker": prev_spk})
+        x = round(x, 4)
+        out.append({"t": s["t"], "x": x % 1.0 if wrap else x, "y": round(y, 4), "speaker": prev_spk})
     return out
 
 
 def crop_at(ts: Sequence[float], xs: Sequence[float], ys: Sequence[float],
-            speakers: Sequence[int | None], t: float) -> tuple[float, float]:
+            speakers: Sequence[int | None], t: float, wrap: bool = False) -> tuple[float, float]:
     """Crop centre at time t (between ~6/s samples). Within one speaker it is interpolated (smooth);
     across a change of speaker it is a HARD CUT at the first sample of the new speaker - never a
     whip-pan through the space between two people.
     Invariants: HC1 between two samples with different speakers the result is exactly one of the
     two samples' positions (the old one before the later sample's time, the new one from it);
     HC2 between two samples with the same speaker it is the linear interpolation; HC3 outside the
-    sampled range it is the nearest sample."""
+    sampled range it is the nearest sample; HC4 wrap=True (360 footage): x is interpolated the
+    short way round the circle (0.98 -> 0.02 passes 0, not 0.5) and stays in [0, 1)."""
     import bisect
     n = len(ts)
     if n == 0:
@@ -507,6 +550,8 @@ def crop_at(ts: Sequence[float], xs: Sequence[float], ys: Sequence[float],
         return xs[i], ys[i]                        # hold the old speaker until the new sample: cut
     span = ts[j] - ts[i]
     f = (t - ts[i]) / span if span > 0 else 0.0
+    if wrap:
+        return (xs[i] + ((xs[j] - xs[i] + 0.5) % 1.0 - 0.5) * f) % 1.0, ys[i] + (ys[j] - ys[i]) * f
     return xs[i] + (xs[j] - xs[i]) * f, ys[i] + (ys[j] - ys[i]) * f
 
 

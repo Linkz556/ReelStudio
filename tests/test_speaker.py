@@ -474,3 +474,162 @@ def test_silence_baseline_finds_the_only_talker():
     from app.speaker import sentence_scores
     sc = sentence_scores(times, act, segs, speech)
     assert match_voices([0] * len(segs), sc) == {0: 0}
+
+
+# --------------------------------------------------------------------------- more than two people (2026-12-20)
+# match_voices tried every assignment (5+ faces: millions); it now solves the same problem with
+# the Hungarian method. MV-H: the old search, kept here word for word, is the oracle.
+
+import pytest  # noqa: E402
+
+def _match_voices_by_trying_everything(voice, seg_scores, min_share=0.5):
+    sc = voice_face_scores(voice, seg_scores, min_share)
+    voices = sorted({v for v, _ in sc})
+    people = sorted({p for _, p in sc})
+    if not voices:
+        return {}
+    best_total, best = 0.0, {}
+    for perm in set(_perms(people + [None] * len(voices), len(voices))):
+        total, pairs = 0.0, {}
+        for v, p in zip(voices, perm):
+            if p is None:
+                continue
+            x = sc.get((v, p))
+            if x is None or x <= 0:
+                break
+            total += x
+            pairs[v] = p
+        else:
+            if total > best_total + 1e-12 or (abs(total - best_total) <= 1e-12 and best and
+                                              sorted(pairs.items()) < sorted(best.items())):
+                best_total, best = total, pairs
+    return best
+
+
+# quarter steps: equal totals (ties) are common, so the tie-break is tested as well
+_tie_scores = st.dictionaries(st.integers(0, 4), st.integers(-8, 8).map(lambda k: k / 4), max_size=5)
+_any_scores = st.dictionaries(st.integers(0, 4), st.floats(-3, 3, allow_nan=False), max_size=5)
+
+
+@settings(max_examples=500, deadline=None)
+@given(st.lists(st.tuples(st.one_of(st.none(), st.integers(0, 3)), st.one_of(_tie_scores, _any_scores)), max_size=20),
+       st.sampled_from([0.0, 0.5]))
+def test_MV_H_the_hungarian_match_is_the_brute_force_match(rows, share):
+    voice, scores = [r[0] for r in rows], [r[1] for r in rows]
+    assert match_voices(voice, scores, share) == _match_voices_by_trying_everything(voice, scores, share)
+
+
+def test_MV6_equal_totals_give_the_first_assignment():
+    voice = [0, 0, 1, 1]
+    same = [{0: 1.0, 1: 1.0, 2: -2.0}] * 4                 # both voices fit persons 0 and 1 equally well
+    assert match_voices(voice, same) == _match_voices_by_trying_everything(voice, same)
+
+
+def test_ten_people_round_a_table_are_matched_at_once():
+    """Four voices among ten faces: trying everything would be 14 * 13 * 12 * 11 assignments per
+    call and far worse with more voices; each voice still gets the face that moves with it."""
+    import time as _time
+    people, owners = range(10), {0: 7, 1: 2, 2: 9, 3: 4}
+    voice = [v for v in owners for _ in range(5)]
+    scores = [{p: (1.0 if p == owners[v] else -0.1) for p in people} for v in voice]
+    t0 = _time.perf_counter()
+    assert match_voices(voice, scores) == owners
+    assert _time.perf_counter() - t0 < 1.0
+    voice12 = [v for v in range(8) for _ in range(3)]       # 8 voices, 12 faces: brute force is ~10^10 assignments
+    scores12 = [{p: (1.0 if p == v + 2 else 0.0) for p in range(12)} for v in voice12]
+    assert match_voices(voice12, scores12) == {v: v + 2 for v in range(8)}
+
+
+# 360 footage: x is the yaw as a fraction of the full turn and wraps (LT5, CP5, HC4)
+
+@given(frames_st, st.floats(0.01, 0.3))
+def test_link_tracks_LT1_to_LT3_on_a_circle(frames, max_jump):
+    ids = link_tracks(frames, max_jump, wrap=True)
+    assert [len(r) for r in ids] == [len(f) for f in frames]                        # LT1
+    seen = []
+    for row in ids:
+        assert len(set(row)) == len(row)                                            # LT2
+        for i in row:
+            if i not in seen:
+                seen.append(i)
+    assert seen == list(range(len(seen)))                                           # LT3
+
+
+@given(st.integers(1, 5), st.integers(2, 25), st.floats(0, 1, exclude_max=True), st.randoms(use_true_random=False))
+def test_link_tracks_LT5_a_face_crossing_the_seam_keeps_its_id(k, n, start, rnd):
+    """k people evenly round the camera, each jittering by less than the jump - wherever the seam is."""
+    frames = [[{"x": (start + p / k + rnd.uniform(-0.01, 0.01)) % 1.0, "y": 0.5 + rnd.uniform(-0.01, 0.01), "w": 0.03}
+               for p in range(k)] for _ in range(n)]
+    ids = link_tracks(frames, 0.03, wrap=True)
+    assert all(row == list(range(k)) for row in ids)                                # LT5 (LT4 on a circle)
+    if k == 1 and min(f[0]["x"] for f in frames) < 0.02 and max(f[0]["x"] for f in frames) > 0.98:
+        assert len({i for row in link_tracks(frames, 0.03) for i in row}) > 1       # a line would split them
+
+
+def _short(a: float, b: float) -> float:
+    return (b - a + 0.5) % 1.0 - 0.5
+
+
+@settings(max_examples=200)
+@given(st.lists(st.tuples(st.floats(0, 1, exclude_max=True), st.floats(0.2, 0.8), st.booleans(), st.integers(0, 1)),
+                min_size=1, max_size=40), st.floats(0, 0.05), st.floats(0.05, 1.0))
+def test_camera_path_CP5_takes_the_short_way_round(rows, deadzone, smooth):
+    """Two tracks; per sample the speaker's face position, whether it is visible, and who speaks."""
+    samples = [{"t": k / 6, "faces": [{"x": x, "y": y, "w": 0.05}] if vis else []} for k, (x, y, vis, _) in enumerate(rows)]
+    ids = [[spk] if vis else [] for (_, _, vis, spk) in rows]
+    speaker = [r[3] for r in rows]
+    out = camera_path(samples, ids, speaker, deadzone, smooth, wrap=True)
+    assert len(out) == len(samples) and all(0 <= p["x"] < 1 and 0 <= p["y"] <= 1 for p in out)   # CP1
+    prev = None
+    for k, (p, (x, y, vis, spk)) in enumerate(zip(out, rows)):
+        if prev is not None and not vis:
+            assert p["x"] == prev["x"] and p["y"] == prev["y"]                      # CP4
+        elif prev is not None and prev["speaker"] == spk and p["speaker"] == spk:
+            step, gap = _short(prev["x"], p["x"]), _short(prev["x"], x)
+            assert abs(step) <= abs(gap) * smooth + 1.01e-4                         # CP2 / SP6: along the short way
+            assert abs(step) <= 0.5 * smooth + 1.01e-4                              # never more than half a turn
+            if abs(step) > 1.01e-4:
+                assert step * gap > 0                                               # and towards the face
+        elif vis and p["speaker"] == spk:
+            assert abs(_short(p["x"], x)) <= 0.5e-4 + 1e-12 and abs(p["y"] - y) <= 0.5e-4 + 1e-12   # CP3: a cut
+        prev = p
+
+
+def test_camera_path_CP5_example_across_the_seam():
+    frames = [[{"x": 0.98, "y": 0.5, "w": 0.05}]] + [[{"x": 0.03, "y": 0.5, "w": 0.05}]] * 40
+    samples = [{"t": k / 6, "faces": f} for k, f in enumerate(frames)]
+    xs = [p["x"] for p in camera_path(samples, link_tracks(frames, wrap=True), [0] * 41, wrap=True)]
+    assert all(x >= 0.98 or x <= 0.03 for x in xs)                      # through 0, not through 0.5
+    assert xs[1] > 0.98 and abs(_short(xs[-1], 0.03)) <= 0.04 + 1e-4    # and it settles within the dead-zone of the face
+    flat = [p["x"] for p in camera_path(samples, [[0]] * 41, [0] * 41)]
+    assert any(0.1 < x < 0.9 for x in flat)                 # what a line does: pans back across the whole picture
+
+
+@given(st.lists(st.tuples(st.floats(0.01, 1), st.floats(0, 1, exclude_max=True), st.floats(0, 1), st.integers(0, 1)),
+                min_size=1, max_size=12), st.floats(-1, 14))
+def test_crop_at_HC4_on_a_circle(rows, t):
+    ts, acc = [], 0.0
+    for dt, *_ in rows:
+        acc += dt
+        ts.append(acc)
+    xs, ys, sp = [r[1] for r in rows], [r[2] for r in rows], [r[3] for r in rows]
+    x, y = crop_at(ts, xs, ys, sp, t, wrap=True)
+    assert 0 <= x < 1 or x == pytest.approx(1.0)
+    if t < ts[0] or t >= ts[-1]:
+        assert (x, y) == ((xs[0], ys[0]) if t < ts[0] else (xs[-1], ys[-1]))        # HC3
+        return
+    i = max(k for k in range(len(ts)) if ts[k] <= t)
+    if sp[i] != sp[i + 1]:
+        assert (x, y) == (xs[i], ys[i])                                             # HC1
+    else:
+        f = (t - ts[i]) / (ts[i + 1] - ts[i])
+        gap = _short(xs[i], xs[i + 1])
+        assert abs(_short(xs[i], x) - gap * f) < 1e-9                               # HC4: on the short arc
+        assert y == pytest.approx(ys[i] + (ys[i + 1] - ys[i]) * f)
+    assert crop_at(ts, xs, ys, sp, t) == crop_at(ts, xs, ys, sp, t, wrap=False)     # the default is the flat rule
+
+
+def test_crop_at_HC4_example():
+    assert crop_at([0, 1], [0.98, 0.02], [0.5, 0.5], [0, 0], 0.5, wrap=True)[0] == pytest.approx(0.0, abs=1e-9) \
+        or crop_at([0, 1], [0.98, 0.02], [0.5, 0.5], [0, 0], 0.5, wrap=True)[0] == pytest.approx(1.0, abs=1e-9)
+    assert crop_at([0, 1], [0.98, 0.02], [0.5, 0.5], [0, 0], 0.5)[0] == pytest.approx(0.5)

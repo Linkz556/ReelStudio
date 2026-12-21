@@ -90,15 +90,16 @@ _TIME = re.compile(r"time=(\d+):(\d+):(\d+\.?\d*)")
 
 def run_ffmpeg(args: list[str], duration: float | None = None,
                progress: Callable[[float], None] | None = None,
-               log: Callable[[str], None] = print, cwd: Path | None = None) -> None:
+               log: Callable[[str], None] = print, cwd: Path | None = None, stdout=None) -> None:
     """Run ffmpeg, streaming progress from its stderr. cwd: the folder to run it in (for a
-    filter that reads a file by its plain name)."""
+    filter that reads a file by its plain name); stdout: where its standard output goes (a
+    pipe into another program, when it writes raw frames to "-")."""
     cmd = [need("ffmpeg"), "-y", "-hide_banner", "-loglevel", "info", *args]
     log("$ " + " ".join(cmd))
     from . import audit
     audit.tool("ffmpeg", cmd)
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                            errors="replace", bufsize=1, cwd=cwd)
+                            errors="replace", bufsize=1, cwd=cwd, stdout=stdout)
     tail: list[str] = []
     assert proc.stderr
     for line in proc.stderr:

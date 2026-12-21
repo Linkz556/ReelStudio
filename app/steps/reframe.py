@@ -20,8 +20,8 @@ The recording is never stitched into a 360 video. This step is the only place wh
 the sphere are computed, and only for the clip's pieces (app/reel360.py): ~6 frames a second are
 read from the camera's files and the flat views cut STRAIGHT out of the two fisheye pictures
 (sphere.fisheye_maps); then ffmpeg renders the 1080x1920 view from the same files in one
-resampling (v360, fisheye -> flat), steered frame by frame by view.cmd (a sendcmd script made
-from the camera track: a cut stays a cut, reel360 CS1-CS4).
+resampling (v360, fisheye -> flat), piece by piece, steered frame by frame by view-NN.cmd
+(sendcmd scripts made from the camera track: a cut stays a cut, reel360 CS1-CS5).
 What is different there (all of it only on 360 footage; flat footage is tracked byte for byte as
 before - tests/test_reframe_flat_unchanged.py):
   - who is who: a face keeps its id by its place in the picture OR in the room (a hand turns the
@@ -790,17 +790,17 @@ def _run_360(ctx, whole: dict) -> None:
     ys = [float(p["y"]) for p in track] if track else [0.5]
     shots = [shot_key(p) for p in track] if track else [None]      # a shot is a speaker or a wide group ...
     vfl = [float(p.get("vfov", vfov)) for p in track] if track else [float(vfov)]      # ... and has a field of view
-    n_out = int(total * fps / rate) + 2
+    plan = reel360.out_plan(pieces, rate, fps)                                            # OP1
+    n_out = plan[-1][0] + plan[-1][1]
     views = reel360.view_path(ts, xs, ys, shots, vfl, n_out, fps, HEADROOM)               # HC1-HC4, ZA1-ZA3, AP1
-    first, cmds = reel360.commands(reel360.held(views), turn, OUT_W, OUT_H)               # CS1-CS3
-    script = ctx.dir / "view.cmd"
-    script.write_text(reel360.sendcmd(cmds, fps))                                          # CS4
+    changes = reel360.held(views)                                                          # CS1, CS2
     ctx.log(f"360° footage {fw}x{fh} (two fisheye pictures) -> flat view {vfov:g}° high, "
             f"{sphere.View.of(0, 0, OUT_W, OUT_H, vfov=vfov).hfov:.0f}° wide -> {OUT_W}x{OUT_H}; {total} frames of the "
-            f"camera's files in {len(pieces)} piece(s), the view is set anew at {len(cmds) + 1} of ~{n_out - 2} frames")
+            f"camera's files in {len(pieces)} piece(s) -> {n_out} frames, the view is set anew at {len(changes)} of them")
     ctx.status("rendering the 9:16 view straight from the two fisheye pictures")
     out = ctx.dir / "reframed.mp4"
-    insta360_io.render(files, layout, pieces, rate, cfg, first, script.name if cmds else None, sound, out,
-                       (OUT_W, OUT_H), fps, ctx.dir, duration=float(total / rate),
+    for old in ctx.dir.glob("view*.cmd"):
+        old.unlink()
+    insta360_io.render(files, layout, pieces, rate, cfg, changes, turn, sound, out, (OUT_W, OUT_H), fps, ctx.dir,
                        progress=lambda f: ctx.progress(0.3 + 0.7 * f), log=ctx.log)
     ctx.artifact(out, "reframed 9:16 video")

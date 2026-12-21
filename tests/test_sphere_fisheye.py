@@ -122,6 +122,13 @@ def through_ffmpeg(vf: str, w: int, h: int, frames: int = 1, extra: list | None 
     return np.frombuffer(out.stdout, "<u2").reshape(frames, 3, h, w)[:, :2].astype(np.float64) / 64
 
 
+def view_filters(graph: str) -> str:
+    """The part of reel360.render_graph that makes the view, for the coordinates picture: linear
+    instead of cubic (a place read back must be a blend of neighbours, nothing sharpened) and
+    without the change to 8-bit video levels."""
+    return graph.split(";[df]")[1].replace(":interp=cubic", ":interp=linear").replace(",scale=out_range=tv,format=yuv420p[v]", "")
+
+
 def away_from_seam(view: View, turn) -> np.ndarray:
     """Pixels of the view that are not within a few degrees of where the lenses change (there
     ffmpeg blends the coordinates of two circles: no place can be read back)."""
@@ -143,8 +150,8 @@ def test_ffmpeg_v360_cuts_the_view_exactly_where_the_lens_model_says(yaw, pitch,
     turn = turn_matrix(*turned) if turned else NO_TURN
     view = View.of(yaw, pitch, 54, 96, vfov=vfov)
     first = r3.view_numbers((yaw, pitch, vfov), turn, view.w, view.h)
-    graph = r3.render_graph("sbs", 1, False, 30, FOV, first, view.w, view.h, None)
-    vf = graph.split(";[df]")[1].replace(":interp=cubic", ":interp=linear").replace(",format=yuv420p[v]", "")
+    graph = r3.render_graph("sbs", False, 30, 1, FOV, first, view.w, view.h, None)
+    vf = view_filters(graph)
     got = through_ffmpeg(vf, view.w, view.h)[0]
     mx, my = fisheye_maps(view, 2 * S, S, FOV, turn)
     ok = away_from_seam(view, turn)
@@ -190,8 +197,8 @@ def test_timed_commands_move_the_view_on_exactly_their_frame(tmp_path):
     first, cmds = r3.commands(changes, NO_TURN, 54, 96)
     assert [j for j, _ in changes] == [0, 3, 4, 5, 6, 9]
     (tmp_path / "view.cmd").write_text(r3.sendcmd(cmds, 30))
-    graph = r3.render_graph("sbs", 1, False, 30, FOV, first, 54, 96, "view.cmd")
-    vf = graph.split(";[df]")[1].replace(":interp=cubic", ":interp=linear").replace(",format=yuv420p[v]", "")
+    graph = r3.render_graph("sbs", False, 30, len(views), FOV, first, 54, 96, "view.cmd")
+    vf = view_filters(graph)
     got = through_ffmpeg(vf, 54, 96, frames=len(views), cwd=tmp_path)
     now = dict(changes)
     in_force = [now[max(j for j in now if j <= k)] for k in range(len(views))]

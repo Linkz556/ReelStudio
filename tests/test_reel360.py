@@ -101,32 +101,54 @@ def test_frame_rate_and_count_read_what_ffprobe_says():
 
 # --------------------------------------------------------------------------- the graphs
 
-@given(st.sampled_from(["sbs", "two_streams", "two_files"]), st.integers(1, 7), st.booleans())
-def test_the_graphs_read_every_piece_of_every_lens_once(layout, pieces, swap):
+@given(piece_lists(), st.integers(1, 12))
+def test_SM1_each_piece_read_alone_gives_the_clips_samples(pieces, every):
+    """A piece is read by its own ffmpeg run, which counts its frames from 0."""
+    phases = r3.sample_phases(pieces, every)
+    picked, before = [], 0
+    for (fs, fe), ph in zip(pieces, phases):
+        assert 0 <= ph < every
+        picked += [before + n for n in range(fe - fs) if (n + ph) % every == 0]
+        before += fe - fs
+    assert picked == r3.samples(r3.clip_frames(pieces), every)
+
+
+@given(piece_lists(), RATES, st.sampled_from([24, 25, 30, 60]))
+def test_OP1_the_pieces_share_the_reels_frames_without_gap_or_drift(pieces, rate, fps):
+    plan = r3.out_plan(pieces, rate, fps)
+    assert len(plan) == len(pieces) and plan[0][0] == 0 and all(n >= 0 for _, n in plan)
+    assert all(a + n == b for (a, n), (b, _) in zip(plan, plan[1:]))                   # one after the other, no gap
+    total = r3.clip_frames(pieces)
+    assert plan[-1][0] + plan[-1][1] == round(total * Fraction(fps) / rate)            # the reel's length
+    before = 0
+    for (fs, fe), (a, n) in zip(pieces, plan):
+        assert abs(Fraction(a, fps) - Fraction(before) / rate) <= Fraction(1, 2 * fps)  # the picture stays with its sound
+        assert abs(n - (fe - fs) * Fraction(fps) / rate) <= 1
+        before += fe - fs
+
+
+# --------------------------------------------------------------------------- the graphs
+
+@given(st.sampled_from(["sbs", "two_streams", "two_files"]), st.booleans(), st.integers(0, 4), st.integers(1, 900))
+def test_the_graphs_read_every_lens_of_the_piece_once(layout, swap, phase, frames):
     lenses = 1 if layout == "sbs" else 2
-    for graph, out in ((r3.analysis_graph(layout, pieces, swap, 5, 1440), "v"),
-                       (r3.render_graph(layout, pieces, swap, 30, 195, {"yaw": "1", "pitch": "2", "roll": "0", "h_fov": "50",
-                                                                        "v_fov": "80"}, 1080, 1920, "view.cmd"), "v")):
+    first = {"yaw": "1", "pitch": "2", "roll": "0", "h_fov": "50", "v_fov": "80"}
+    render = r3.render_graph(layout, swap, 30, frames, 195, first, 1080, 1920, "view-01.cmd")
+    for graph in (r3.analysis_graph(layout, swap, 5, phase, 1440), render):
         pads = re.findall(r"\[(\d+):v:(\d)\]", graph)
-        assert len(pads) == len(set(pads)) == pieces * lenses          # each piece of each lens read exactly once
-        files = 2 * pieces if layout == "two_files" else pieces
-        assert {int(i) for i, _ in pads} == set(range(files))          # ... and every input is used
-        assert graph.endswith(f"[{out}]") and graph.count("hstack") == (1 if lenses == 2 or swap else 0)
-        assert graph.count("concat=") == (lenses if pieces > 1 else 0)
-    assert graph.count("v360=") == 1 and "sendcmd=f=view.cmd,v360" in graph and "reset_rot=1" in graph
-    still = r3.render_graph(layout, pieces, swap, 30, 195, {"yaw": "1", "pitch": "2", "roll": "0", "h_fov": "50", "v_fov": "80"},
-                            1080, 1920, None)
-    assert "sendcmd" not in still
+        assert len(pads) == len(set(pads)) == lenses                   # each lens read exactly once
+        assert {int(i) for i, _ in pads} == set(range(2 if layout == "two_files" else 1))      # ... every input used
+        assert graph.endswith("[v]") and graph.count("hstack") == (1 if lenses == 2 or swap else 0)
+        assert ("[l1][l0]hstack" in graph) == (swap and lenses == 2)   # the other lens in front
+    assert f"select='not(mod(n+{phase}\\,5))'" in r3.analysis_graph(layout, swap, 5, phase, 1440)
+    assert render.count("v360=") == 1 and "sendcmd=f=view-01.cmd,v360" in render and "reset_rot=1" in render
+    assert f"trim=end_frame={frames}," in render and render.index("fps=30") < render.index("trim=") < render.index("v360=")
+    assert "sendcmd" not in r3.render_graph(layout, swap, 30, frames, 195, first, 1080, 1920, None)
 
 
-@given(piece_lists(4), RATES)
-def test_inputs_come_piece_by_piece_with_their_seeks(pieces, rate):
-    args = r3.lens_inputs(["a.insv", "b.insv"], "two_files", pieces, rate)
-    assert args[5::6] == ["a.insv", "b.insv"] * len(pieces) and args.count("-i") == 2 * len(pieces)
-    for k, (start, length) in enumerate(r3.seeks(pieces, rate)):
-        for lens in (0, 1):
-            one = args[(2 * k + lens) * 6:(2 * k + lens) * 6 + 6]
-            assert one[:5] == ["-ss", f"{start:.6f}", "-t", f"{length:.6f}", "-i"]
+def test_inputs_are_the_piece_of_every_lens_file_with_its_seek():
+    args = r3.lens_inputs(["a.insv", "b.insv"], 12.5, 3.25)
+    assert args == ["-ss", "12.500000", "-t", "3.250000", "-i", "a.insv", "-ss", "12.500000", "-t", "3.250000", "-i", "b.insv"]
     assert r3.decode_args("x.mp4") == ["-i", "x.mp4"]
     assert r3.encode_args()[:2] == ["-c:v", "libx264"]                # one place each: a GPU can be switched in there
 
@@ -212,6 +234,28 @@ def test_CS4_every_command_is_timed_between_its_frame_and_the_one_before(views, 
         assert rest[:-1].split(", ") == [f"v360 {k} {v}" for k, v in diff]
         times.append(float(t))
     assert times == sorted(set(times))
+
+
+@given(paths(), st.lists(st.integers(0, 12), min_size=1, max_size=8))
+def test_CS5_the_pieces_views_played_in_order_are_the_reels(views, counts):
+    """The reel is rendered piece by piece: each piece gets the view in force at its first frame
+    and the changes inside it. One after the other they tell v360 exactly what the whole did."""
+    changes = r3.held(views)
+    total = len(views)
+    plan, at = [], 0
+    for n in counts:                                                 # any split of the frames into pieces
+        n = min(n, total - at)
+        plan.append((at, n))
+        at += n
+    plan.append((at, total - at))
+    whole = r3.replay(*r3.commands(changes, sphere.NO_TURN, 1080, 1920), total)
+    told = []
+    for start, count in plan:
+        if count:
+            local = r3.piece_changes(changes, start, count)
+            assert local[0][0] == 0 and all(0 < j < count for j, _ in local[1:])
+            told += r3.replay(*r3.commands(local, sphere.NO_TURN, 1080, 1920), count)
+    assert told == whole
 
 
 def test_view_path_cuts_between_shots_and_interpolates_inside_one():

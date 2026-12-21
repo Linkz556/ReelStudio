@@ -81,44 +81,71 @@ def analysis_frames(files: Sequence[Path], layout: str, pieces: Sequence[Sequenc
                     every: int, side: int) -> Iterator:
     """Every `every`-th frame of the clip as a BGR picture of the two fisheye circles side by side
     (2*side x side), straight from the camera's files: frames are dropped right after decoding,
-    and nothing is written to disk."""
+    and nothing is written to disk. One ffmpeg run per piece, one after the other."""
     import numpy as np
 
     from . import audit
-    cmd = [need("ffmpeg"), "-v", "error", "-nostdin", *reel360.lens_inputs(files, layout, pieces, rate),
-           "-filter_complex", reel360.analysis_graph(layout, len(pieces), swap, every, side), "-map", "[v]",
-           "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
-    audit.tool("ffmpeg", cmd, purpose="read ~6 small frames a second of the clip's pieces (to look for faces)")
     size = 2 * side * side * 3
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
-        while True:
-            raw = proc.stdout.read(size)
-            if len(raw) < size:
-                break
-            yield np.frombuffer(raw, np.uint8).reshape(side, 2 * side, 3)
-        err = proc.stderr.read().decode(errors="replace").strip()
-        if proc.wait() != 0:
-            raise RuntimeError("ffmpeg failed while reading the camera's files:\n" + "\n".join(err.splitlines()[-10:]))
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        proc.stdout.close()
-        proc.stderr.close()
+    phases = reel360.sample_phases(pieces, every)                                             # SM1
+    for (start, length), phase in zip(reel360.seeks(pieces, rate), phases):                   # PT4
+        cmd = [need("ffmpeg"), "-v", "error", "-nostdin", *reel360.lens_inputs(files, start, length),
+               "-filter_complex", reel360.analysis_graph(layout, swap, every, phase, side), "-map", "[v]",
+               "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+        audit.tool("ffmpeg", cmd, purpose="read ~6 small frames a second of one piece of the clip (to look for faces)")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            while True:
+                raw = proc.stdout.read(size)
+                if len(raw) < size:
+                    break
+                yield np.frombuffer(raw, np.uint8).reshape(side, 2 * side, 3)
+            err = proc.stderr.read().decode(errors="replace").strip()
+            if proc.wait() != 0:
+                raise RuntimeError("ffmpeg failed while reading the camera's files:\n" + "\n".join(err.splitlines()[-10:]))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
 
 
 def render(files: Sequence[Path], layout: str, pieces: Sequence[Sequence[int]], rate: Fraction, cfg: dict,
-           first: dict[str, str], script: str | None, sound_file: Path, out: Path, size: tuple[int, int], fps: float,
-           folder: Path, duration: float | None = None, progress: Callable[[float], None] | None = None,
-           log: Callable[[str], None] = print) -> None:
+           changes: Sequence, turn, sound_file: Path, out: Path, size: tuple[int, int], fps: float,
+           folder: Path, progress: Callable[[float], None] | None = None, log: Callable[[str], None] = print) -> None:
     """The reel's picture: the flat view of the clip's pieces, straight from the two fisheye
-    pictures (reel360.render_graph), with the clip's sound copied in. script: the sendcmd file in
-    `folder` that steers the view (ffmpeg runs there, so its name needs no escaping)."""
-    graph = reel360.render_graph(layout, len(pieces), cfg["swap_lenses"], fps, cfg["fisheye_fov"], first,
-                                 size[0], size[1], script)
-    inputs = reel360.lens_inputs(files, layout, pieces, rate)
-    sound_at = inputs.count("-i")
-    run_ffmpeg([*inputs, "-i", str(sound_file), "-filter_complex", graph, "-map", "[v]", "-map", f"{sound_at}:a:0",
-                *reel360.encode_args(), "-c:a", "copy", "-shortest", "-movflags", "+faststart", str(out)],
-               duration=duration, progress=progress, log=log, cwd=folder)
+    pictures, with the clip's sound copied in. The pieces are read one after the other (one
+    ffmpeg each: reel360.render_graph, steered by its own sendcmd file in `folder`) and their
+    frames piped into ONE encoder. changes: reel360.held of the camera path, for the whole reel."""
+    from . import audit
+    plan = reel360.out_plan(pieces, rate, fps)                                                # OP1
+    total = max(1, plan[-1][0] + plan[-1][1])
+    enc_cmd = [need("ffmpeg"), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+               "-s", f"{size[0]}x{size[1]}", "-r", str(fps), "-i", "-", "-i", str(sound_file), "-map", "0:v", "-map", "1:a",
+               *reel360.encode_args(), "-c:a", "copy", "-shortest", "-movflags", "+faststart", str(out)]
+    audit.tool("ffmpeg", enc_cmd, purpose="encode the 9:16 view (frames piped from the pieces, one after the other)")
+    log("$ " + " ".join(enc_cmd))
+    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE)
+    try:
+        for k, ((start, length), (first_frame, count)) in enumerate(zip(reel360.seeks(pieces, rate), plan)):
+            if count <= 0:
+                continue
+            first, cmds = reel360.commands(reel360.piece_changes(changes, first_frame, count), turn, size[0], size[1])   # CS3, CS5
+            script = None
+            if cmds:
+                script = f"view-{k + 1:02d}.cmd"
+                (folder / script).write_text(reel360.sendcmd(cmds, fps))                       # CS4
+            graph = reel360.render_graph(layout, cfg["swap_lenses"], fps, count, cfg["fisheye_fov"], first,
+                                         size[0], size[1], script)
+            run_ffmpeg([*reel360.lens_inputs(files, start, length), "-filter_complex", graph, "-map", "[v]",
+                        "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"], duration=count / fps,
+                       progress=(lambda f, a=first_frame, n=count: progress((a + f * n) / total)) if progress else None,
+                       log=log, cwd=folder, stdout=enc.stdin)
+    except BaseException:
+        enc.kill()
+        raise
+    finally:
+        enc.stdin.close()
+        code = enc.wait()
+    if code != 0:
+        raise RuntimeError("ffmpeg failed while writing " + out.name)

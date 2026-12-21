@@ -28,7 +28,11 @@ Invariants
   PT4  seeks: the frames whose time lies in [start, start + length) of piece k's seek are exactly
        fs .. fe - 1 - with half a frame to spare on either side, so the rounding of a printed
        number can never move a cut
-  SM1  samples: every `every`-th clip frame from 0, each inside the clip
+  SM1  samples: every `every`-th clip frame from 0, each inside the clip; sample_phases gives each
+       piece the count-from that picks exactly those frames when the piece is read on its own
+  OP1  out_plan: the pieces' shares of the reel's frames follow each other without a gap from
+       frame 0, add up to the reel's length (the clip's length at the output rate, rounded), and
+       every piece starts within half an output frame of where its sound starts
   CS1  held: at every output frame the view in force is within `still` degrees of the camera
        path's view (yaw the short way round, pitch, field of view), and equal to it at the frame
        where it was set
@@ -38,6 +42,13 @@ Invariants
        the view in force (only what changed is sent: each command makes v360 rebuild its table)
   CS4  sendcmd: every command line is timed half a frame BEFORE its frame, strictly after the
        frame before it, and the times strictly increase
+  CS5  piece_changes: the pieces are rendered one after the other, each with its own share of
+       the view changes; played back in order they are the view in force of the whole reel,
+       frame for frame
+
+The pieces are read ONE AT A TIME (one ffmpeg run each, their frames piped into one encoder): a
+decoder of a 2880x2880 lens holds hundreds of megabytes, and a clip of eight pieces opened all
+at once (two lenses each) took 12-14 GB of memory - more than the full stitch it replaces.
 """
 from __future__ import annotations
 
@@ -156,6 +167,30 @@ def samples(total: int, every: int) -> list[int]:
     return list(range(0, max(0, total), max(1, every)))
 
 
+def sample_phases(pieces: Sequence[Sequence[int]], every: int) -> list[int]:
+    """SM1: per piece, the number p (0 <= p < every) such that frame n of the piece (counted from
+    0) is a sample exactly when (n + p) is a multiple of `every`."""
+    every = max(1, every)
+    out, before = [], 0
+    for fs, fe in pieces:
+        out.append(before % every)
+        before += fe - fs
+    return out
+
+
+def out_plan(pieces: Sequence[Sequence[int]], rate: Fraction, fps) -> list[tuple[int, int]]:
+    """OP1: (first output frame, number of output frames) of every piece in the reel, which plays
+    at `fps` (the camera's 29.97 becomes 30: about one frame in a thousand is shown twice).
+    A piece may get no frame at all (a single camera frame that falls on such a seam)."""
+    step = Fraction(fps) / rate
+    out, before = [], 0
+    for fs, fe in pieces:
+        a, b = round(before * step), round((before + fe - fs) * step)
+        out.append((a, b - a))
+        before += fe - fs
+    return out
+
+
 # --------------------------------------------------------------------------- reading the camera's files
 #
 # Decoding and encoding are each described in ONE place, so that a GPU can be switched in later
@@ -174,35 +209,27 @@ def encode_args() -> list[str]:
     return ["-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p"]
 
 
-def lens_inputs(files: Sequence, layout: str, pieces: Sequence[Sequence[int]], rate: Fraction) -> list[str]:
-    """Every piece as its own input(s), in order: one file per piece, or the two lens files of a
-    "two_files" recording (inputs 2k and 2k + 1 are piece k)."""
+def lens_inputs(files: Sequence, start: float, length: float) -> list[str]:
+    """One piece as ffmpeg input(s): the file, or the two lens files of a "two_files" recording."""
     args: list[str] = []
-    for start, length in seeks(pieces, rate):
-        for f in files:
-            args += decode_args(f, start, length)
+    for f in files:
+        args += decode_args(f, start, length)
     return args
 
 
-def lens_graph(layout: str, pieces: int, swap: bool, per_lens: str, out: str = "df") -> str:
-    """The filter graph that plays the pieces one after the other as ONE side-by-side fisheye
-    picture, labelled [out]. per_lens: filters run on each lens's stream before the two are put
-    side by side (dropping frames there keeps the big pictures from being copied for nothing)."""
+def lens_graph(layout: str, swap: bool, per_lens: str, out: str = "df") -> str:
+    """The filter graph that turns one piece (lens_inputs) into ONE side-by-side fisheye picture,
+    labelled [out]. per_lens: filters run on each lens's stream before the two are put side by
+    side (dropping frames there keeps the big pictures from being copied for nothing)."""
     if layout == "sbs":
-        lenses = [[f"[{k}:v:0]" for k in range(pieces)]]
+        lenses = ["[0:v:0]"]
     elif layout == "two_streams":
-        lenses = [[f"[{k}:v:{s}]" for k in range(pieces)] for s in (0, 1)]
+        lenses = ["[0:v:0]", "[0:v:1]"]
     elif layout == "two_files":
-        lenses = [[f"[{2 * k + s}:v:0]" for k in range(pieces)] for s in (0, 1)]
+        lenses = ["[0:v:0]", "[1:v:0]"]
     else:
         raise ValueError(f"no two lenses to read in layout {layout!r}")
-    graph = ""
-    for s, pads in enumerate(lenses):
-        if pieces == 1:
-            graph += f"{pads[0]}setpts=PTS-STARTPTS,{per_lens}[l{s}];"
-        else:
-            graph += "".join(f"{pad}setpts=PTS-STARTPTS[p{s}x{k}];" for k, pad in enumerate(pads))
-            graph += "".join(f"[p{s}x{k}]" for k in range(pieces)) + f"concat=n={pieces}:v=1:a=0,{per_lens}[l{s}];"
+    graph = "".join(f"{pad}setpts=PTS-STARTPTS,{per_lens}[l{s}];" for s, pad in enumerate(lenses))
     if len(lenses) == 2:
         return graph + ("[l1][l0]" if swap else "[l0][l1]") + f"hstack[{out}]"
     if swap:
@@ -210,10 +237,10 @@ def lens_graph(layout: str, pieces: int, swap: bool, per_lens: str, out: str = "
     return graph + f"[l0]null[{out}]"
 
 
-def analysis_graph(layout: str, pieces: int, swap: bool, every: int, side: int) -> str:
-    """Every `every`-th frame of the clip, each fisheye circle shrunk to side x side: [v]."""
+def analysis_graph(layout: str, swap: bool, every: int, phase: int, side: int) -> str:
+    """The samples of one piece (sample_phases), each fisheye circle shrunk to side x side: [v]."""
     size = f"{2 * side}:{side}" if layout == "sbs" else f"{side}:{side}"
-    return lens_graph(layout, pieces, swap, f"select='not(mod(n\\,{max(1, every)}))',scale={size}:flags=area", "v")
+    return lens_graph(layout, swap, f"select='not(mod(n+{int(phase)}\\,{max(1, every)}))',scale={size}:flags=area", "v")
 
 
 def _num(x: float) -> str:
@@ -228,17 +255,21 @@ def view_numbers(view: tuple[float, float, float], turn: sphere.Matrix, w: int, 
     return {"yaw": _num(y), "pitch": _num(p), "roll": _num(r), "h_fov": _num(flat.hfov), "v_fov": _num(fov)}
 
 
-def render_graph(layout: str, pieces: int, swap: bool, fps: float, fisheye_fov: float, first: dict[str, str],
+def render_graph(layout: str, swap: bool, fps: float, frames: int, fisheye_fov: float, first: dict[str, str],
                  w: int, h: int, script: str | None) -> str:
-    """The clip as the flat w x h view, [v]: pieces -> constant `fps` -> the two circles side by
-    side -> v360 straight to the flat picture (one resampling). first: view_numbers of frame 0;
-    script: the sendcmd file that steers the view from then on (a plain file name: ffmpeg is run
-    in its folder, so no path has to be escaped), or None when the view never changes."""
+    """One piece as the flat w x h view, [v]: constant `fps` -> the two circles side by side ->
+    exactly `frames` pictures (out_plan: the last one is held or dropped where the rates do not
+    divide) -> v360 straight to the flat picture (one resampling) -> video levels (the camera
+    records full-range brightness, 0-255; the frames go to the encoder as plain yuv420p, which
+    is read as 16-235 - without the change the reel comes out too contrasty, blacks crushed). first: view_numbers of the
+    piece's first frame; script: the sendcmd file that steers the view from then on (a plain file
+    name: ffmpeg is run in its folder, so no path has to be escaped), or None when it never moves."""
     steer = f"sendcmd=f={script}," if script else ""
-    return (lens_graph(layout, pieces, swap, f"fps={_num(fps)}") + f";[df]{steer}v360=input=dfisheye:output=flat"
+    return (lens_graph(layout, swap, f"fps={_num(fps)}")
+            + f";[df]tpad=stop_mode=clone:stop_duration=1,trim=end_frame={int(frames)},{steer}v360=input=dfisheye:output=flat"
             f":ih_fov={_num(fisheye_fov)}:iv_fov={_num(fisheye_fov)}:h_fov={first['h_fov']}:v_fov={first['v_fov']}"
             f":yaw={first['yaw']}:pitch={first['pitch']}:roll={first['roll']}:w={int(w)}:h={int(h)}"
-            ":interp=cubic:reset_rot=1,format=yuv420p[v]")
+            ":interp=cubic:reset_rot=1,scale=out_range=tv,format=yuv420p[v]")
 
 
 def sound_graph(pieces: int, af: str) -> str:
@@ -278,6 +309,16 @@ def held(views: Sequence[tuple[float, float, float]], still: float = STILL_DEG) 
         if not out or _moved(out[-1][1], v) > still:
             out.append((j, tuple(v)))
     return out
+
+
+def piece_changes(changes: Sequence[tuple[int, tuple[float, float, float]]], start: int, count: int
+                  ) -> list[tuple[int, tuple[float, float, float]]]:
+    """CS5: the view changes of output frames [start, start + count), counted from the piece's own
+    first frame: the view in force at `start` as frame 0, then the changes inside the piece."""
+    before = [v for j, v in changes if j <= start]
+    if not before:
+        raise ValueError("no view in force at the piece's first frame")
+    return [(0, before[-1])] + [(j - start, v) for j, v in changes if start < j < start + count]
 
 
 def commands(changes: Sequence[tuple[int, tuple[float, float, float]]], turn: sphere.Matrix, w: int, h: int

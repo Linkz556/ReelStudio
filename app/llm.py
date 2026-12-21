@@ -371,8 +371,14 @@ def _partial_tag(text: str, tag: str) -> int:
 
 
 def _stream_local(payload: dict, label: str) -> str:
-    """POST a streaming chat completion; forward thinking + answer tokens to the sink."""
+    """POST a streaming chat completion; forward thinking + answer tokens to the sink.
+    A stopped job (app/cancel.py) ends the call: the connection is shut from the stopping
+    thread, so a read that waits for the next token returns at once, and llama.cpp stops
+    generating when its client is gone. Only the wait for the response to BEGIN cannot be cut
+    short; the job then stops at the first byte."""
+    from . import cancel
     hb = _Heartbeat(label)
+    undo = lambda: None
     out, in_think, carry = [], False, ""
     recent, since_check, finish = "", 0, None
     payload = {"max_tokens": token_budget(True), **payload}
@@ -380,6 +386,7 @@ def _stream_local(payload: dict, label: str) -> str:
         with requests.post(f"{_base()}/v1/chat/completions", json={**payload, "stream": True},
                            stream=True, timeout=(10, 900)) as r:
             r.raise_for_status()
+            undo = cancel.on_stop(lambda: _hang_up(r))
             for raw_b in r.iter_lines():          # bytes: decode UTF-8 ourselves (no charset header)
                 raw = raw_b.decode("utf-8", errors="replace") if raw_b else ""
                 if not raw or not raw.startswith("data:"):
@@ -426,11 +433,24 @@ def _stream_local(payload: dict, label: str) -> str:
             if carry and not in_think:
                 out.append(carry)
                 _emit("output", carry)
+    except requests.RequestException:
+        cancel.check()                    # the broken read is our own hang-up
+        raise
     finally:
+        undo()
         hb.stop()
+    cancel.check()                        # a stream cut by a stop is not an answer
     if finish == "length":
         raise ModelLoop(f"{label} hit its {payload['max_tokens']}-token budget before finishing")
     return _strip_think("".join(out))
+
+
+def _hang_up(r) -> None:
+    """Shut the socket under a streaming response so a blocked read in another thread returns."""
+    import socket
+    sock = getattr(getattr(r.raw, "connection", None), "sock", None) or getattr(getattr(r.raw, "_connection", None), "sock", None)
+    if sock is not None:
+        sock.shutdown(socket.SHUT_RDWR)
 
 
 NO_THINK = {"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False}}   # Gemma uses the first, Qwen templates the second

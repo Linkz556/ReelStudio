@@ -8,7 +8,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from . import audit, llm
+from . import audit, cancel, llm
 from .core import BUS, Project, load_settings
 
 # (name, title, model-kind or None, module)
@@ -78,7 +78,10 @@ def _fix_artifact_paths(project: Project) -> None:
 
 
 class Ctx:
-    """What each step's run(ctx) receives."""
+    """What each step's run(ctx) receives.
+    Every method a step calls to report something (log, status, progress, artifact, decide, a
+    model token) first asks whether the job was stopped and raises cancel.Stopped if so: these
+    are the places a running step lets go (see app/cancel.py)."""
 
     def __init__(self, project: Project, index: int, name: str) -> None:
         self.project = project
@@ -97,6 +100,11 @@ class Ctx:
         return self.settings["steps"].get(self.name)
 
     def log(self, msg: str) -> None:
+        cancel.check()
+        self._log(msg)
+
+    def _log(self, msg: str) -> None:
+        """log() without the stop check: for the lines written while a run is being ended."""
         line = f"[{time.strftime('%H:%M:%S')}] {msg}"
         with self.log_path.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
@@ -105,6 +113,7 @@ class Ctx:
 
     def status(self, msg: str) -> None:
         """Current sub-task, shown live on the step card and in its live view."""
+        cancel.check()
         self.project.step_update(self.name, activity=msg)
         BUS.publish({"type": "io", "slug": self.project.slug, "step": self.name,
                      "kind": "status", "text": msg})
@@ -120,6 +129,8 @@ class Ctx:
 
     def model_io(self, kind: str, payload) -> None:
         import json as _json
+        if kind != "call_end":                        # a stop ends a model call at its next token;
+            cancel.check()                            # the call's record is still written
         if kind == "status":
             self.status(payload)
             return
@@ -154,9 +165,11 @@ class Ctx:
 
     def decide(self, what: str, choice, why: str, rule: str | None = None, **evidence) -> None:
         """Record a decision in the audit trail (audit.jsonl) - see app/audit.py."""
+        cancel.check()
         audit.decision(what, choice, why, rule, **evidence)
 
     def progress(self, frac: float) -> None:
+        cancel.check()
         now = time.time()
         if now - self._last_progress > 0.4 or frac >= 1.0:   # throttle UI updates
             self._last_progress = now
@@ -166,6 +179,7 @@ class Ctx:
         return step_path(self.project, step)
 
     def artifact(self, path: Path, label: str | None = None) -> None:
+        cancel.check()
         rel = self.project.rel(path)
         arts = self.project.state.get("steps", {}).get(self.name, {}).get("artifacts", [])
         if not any(a["path"] == rel for a in arts):
@@ -218,11 +232,16 @@ def _rename_by_topic(project: Project) -> Project:
 def run_project(project: Project, start: str = "ingest", keep: tuple[str, ...] = ()) -> None:
     """Run every step from `start` to the end. Steps named in `keep` that already finished are
     left exactly as they are (e.g. keep=("cut", "hooks") re-renders a reel with new overlays or
-    framing without asking the LLM for new cuts or hooks)."""
+    framing without asking the LLM for new cuts or hooks).
+    A stop (JobQueue.stop) ends the run at the step it is in: that step and the project become
+    "stopped" - see _step_stopped. A step that had already finished stays "done"."""
     # a long video's own project only ever runs up to Find Clips (its clips are the reels)
     if project.state.get("kind") == "source" and STEP_NAMES.index(start) > STEP_NAMES.index("split"):
         start = "split"
     start_i = STEP_NAMES.index(start)
+    if cancel.stopped():                              # stopped before it began: nothing is reset
+        mark_stopped(project.slug, start)
+        return
     keep = tuple(k for k in keep if (project.state.get("steps", {}).get(k) or {}).get("status") == "done")
     _remove_stale_dirs(project)
     # reset this step and everything after it (except the kept ones)
@@ -236,6 +255,10 @@ def run_project(project: Project, start: str = "ingest", keep: tuple[str, ...] =
     for i, (name, title, _kind) in enumerate(STEPS):
         if i < start_i or name in keep:
             continue
+        if cancel.stopped():                          # between two steps: the next one never starts
+            mark_stopped(project.slug, name)
+            _write_audit_report(project)
+            return
         ctx = Ctx(project, i + 1, name)
         think = bool(project_settings_think(name))
         audit.begin(ctx.dir, name, ctx.model if _kind else None, think, ctx.settings)   # archives the last run
@@ -246,11 +269,17 @@ def run_project(project: Project, start: str = "ingest", keep: tuple[str, ...] =
         project.update(current_step=name)
         project.step_update(name, status="running", started=time.time(),
                             model=ctx.model if _kind else None)
-        ctx.log(f"── {title} ──")
         try:
+            ctx.log(f"── {title} ──")
             mod = importlib.import_module(f"app.steps.{name}")
             mod.run(ctx)
+        except cancel.Stopped:
+            _step_stopped(project, ctx, name, t_step)
+            return
         except Exception as e:
+            if cancel.stopped():                      # e.g. "ffmpeg failed" - because we ended it
+                _step_stopped(project, ctx, name, t_step)
+                return
             from .tools import explain
             reason = explain(e) or str(e) or e.__class__.__name__
             ctx.log("ERROR: " + (explain(e) or "".join(traceback.format_exception_only(type(e), e)).strip()))
@@ -281,6 +310,58 @@ def run_project(project: Project, start: str = "ingest", keep: tuple[str, ...] =
     project.update(status="awaiting_review", current_step=None)
     _write_audit_report(project)
     BUS.publish({"type": "review_ready", "slug": project.slug})
+
+
+RECORDS = ("log.txt", "model_io.jsonl", "audit.jsonl")
+
+
+def discard_partial(step_dir: Path, since: float) -> list[str]:
+    """Remove what a stopped step wrote into its own folder since `since`, so that a half-written
+    file is never taken for a finished one when the step runs again (it runs from scratch).
+    Kept: the records of the run (log, model I/O, audit) and history/ (AU2), and every file
+    older than `since` (a finished output of an earlier run). Only ever looks inside `step_dir`
+    - raw footage lives in source/ or the Inbox and is out of reach (ST6). Returns the names."""
+    gone = []
+    for p in sorted(step_dir.rglob("*")):
+        rel = p.relative_to(step_dir)
+        if rel.parts[0] == "history" or rel.name in RECORDS and len(rel.parts) == 1:
+            continue
+        try:
+            if p.is_file() and p.stat().st_mtime >= since:
+                p.unlink()
+                gone.append(rel.as_posix())
+        except OSError:
+            continue
+    return gone
+
+
+def _step_stopped(project: Project, ctx: Ctx, name: str, t_step: float) -> None:
+    """The step `name` was stopped while running: wait for the programs it started to be gone
+    (they may still be writing), drop its half-made outputs, and say so on the step and the
+    project. Nothing here can raise Stopped again."""
+    token = cancel.current()
+    if token is not None and not token.exited():
+        ctx._log("a program this step started has not exited yet")
+    gone = discard_partial(ctx.dir, t_step - 1)
+    ctx._log(cancel.NOTE + (f" - dropped the unfinished {', '.join(gone[:8])}" + (" ..." if len(gone) > 8 else "")
+                            if gone else ""))
+    audit.end("stopped", time.time() - t_step)
+    mark_stopped(project.slug, name)
+    _write_audit_report(project)
+
+
+def mark_stopped(slug: str, step: str | None = None) -> None:
+    """The project is "stopped" (by the user, not by an error), remembering the step to start
+    again from; a step still marked running becomes "stopped" with no artifacts and no error."""
+    p = Project(current_slug(slug) or slug)
+    st = p.state
+    for name, s in st.get("steps", {}).items():
+        if s.get("status") == "running":
+            p.step_update(name, status="stopped", error=None, progress=0, artifacts=[],
+                          ended=time.time(), activity=None)
+            step = step or name
+    step = step if step in STEP_NAMES else st.get("current_step") if st.get("current_step") in STEP_NAMES else "ingest"
+    p.update(status="stopped", current_step=step, stopped_step=step, note=cancel.NOTE)
 
 
 def _write_audit_report(project: Project) -> None:
@@ -327,12 +408,27 @@ class JobQueue:
       Q2  submitting a project that already waits keeps the EARLIER start step (nothing it
           was going to redo is skipped)
       Q3  jobs run one at a time, in submission order
-      Q4  a job whose project no longer exists is dropped, never re-created"""
+      Q4  a job whose project no longer exists is dropped, never re-created
+    Stopping (tests/test_stop.py; the mechanism is app/cancel.py):
+      ST1 once stop() has been called for a project it is never shown "running": it is
+          "stopping" while its thread is still inside something that cannot be interrupted,
+          and "stopped" from the moment nothing runs for it
+      ST2 a stopped WAITING project is no longer in the queue, and no file of it was touched
+          (only project.json says "stopped")
+      ST3 stopping the running job lets the next waiting one start; the order of the others
+          is unchanged (Q3)
+      ST4 every program the stopped job started has exited within cancel.GRACE + 2 seconds
+      ST5 stop() of a project that is neither running nor waiting changes nothing and returns
+          None; a second stop of a job that is already stopping returns "stopping"
+      ST6 stop never deletes raw footage: it removes nothing outside the stopped step's own
+          steps/NN_name folder"""
 
     def __init__(self) -> None:
+        cancel.install()
         self._cv = threading.Condition()
         self._waiting: list[tuple[str, str]] = []
         self.current: str | None = None
+        self._token: cancel.CancelToken | None = None
         threading.Thread(target=self._worker, daemon=True).start()
 
     def submit(self, slug: str, start: str = "ingest") -> bool:
@@ -362,6 +458,39 @@ class JobQueue:
         with self._cv:
             return slug == self.current or any(s == slug for s, _ in self._waiting)
 
+    def stop(self, slug: str) -> str | None:
+        """Stop `slug`. Returns what it was: "queued" (taken out of the waiting list, now
+        "stopped"), "running" (told to stop: "stopping" until its thread lets go, then
+        "stopped"), "stopping" (it was told already) or None (neither running nor waiting)."""
+        slug = current_slug(slug) or slug
+        token = None
+        with self._cv:
+            mine = [(s, st) for s, st in self._waiting if (current_slug(s) or s) == slug]
+            self._waiting = [j for j in self._waiting if j not in mine]                     # ST2
+            if self.current == slug and self._token is not None:
+                if self._token.cancelled:
+                    return "stopping"
+                token = self._token
+                token.previous = Project(slug).state.get("status")
+                Project(slug).update(status="stopping", note=cancel.NOTE)                   # ST1
+            elif mine:
+                mark_stopped(slug, mine[0][1])
+            else:
+                return None
+        if token is None:
+            return "queued"
+        token.cancel()                                                                      # ST4
+        return "running"
+
+    def wait_until_idle(self, slug: str, timeout: float) -> bool:
+        """True once `slug` is neither running nor waiting (waits up to `timeout` seconds)."""
+        t0 = time.time()
+        while self.busy(current_slug(slug) or slug):
+            if time.time() - t0 >= timeout:
+                return False
+            time.sleep(0.05)
+        return True
+
     def _worker(self) -> None:
         while True:
             with self._cv:
@@ -370,15 +499,45 @@ class JobQueue:
                 slug, start = self._waiting.pop(0)
                 slug = current_slug(slug) or ""
                 self.current = slug or None
+                self._token = token = cancel.CancelToken()
+            ended = True                                                  # False: it raised
             try:
                 if slug:                                                  # Q4
-                    run_project(Project(slug), start)
+                    with cancel.bind(token):
+                        run_project(Project(slug), start)
+            except cancel.Stopped:
+                ended = False
             except Exception as e:
-                traceback.print_exc()
-                _mark_failed(slug, e)
+                ended = False
+                if not token.cancelled:
+                    traceback.print_exc()
+                    _mark_failed(slug, e)
             finally:
                 with self._cv:
-                    self.current = None
+                    slug = self.current or slug                           # renamed while it ran
+                    self.current = self._token = None
+                if token.cancelled:
+                    token.exited()                                        # ST4, also for a job that ignored the flag
+                    self._settle(slug, token, ended)
+                    with self._cv:                                        # asked for again meanwhile: it waits
+                        if slug and any(s == slug for s, _ in self._waiting) and current_slug(slug) == slug:
+                            Project(slug).update(status="queued")
+
+    @staticmethod
+    def _settle(slug: str, token: cancel.CancelToken, ended: bool) -> None:
+        """ST1: a job that was told to stop has ended - whatever it left on the project, it
+        does not go on saying "running" or "stopping". (A run that finished in the same instant
+        as the stop keeps the status it finished with.)"""
+        try:
+            if not slug or not current_slug(slug):
+                return
+            status = Project(current_slug(slug)).state.get("status")
+            if status == "stopping" and ended and token.previous not in (None, "running", "queued", "stopping"):
+                Project(current_slug(slug)).update(status=token.previous, note=None)
+            elif status in ("running", "stopping"):
+                mark_stopped(slug)
+        except Exception:                   # e.g. project.json is damaged: it says so already
+            traceback.print_exc()
 
 
 JOBS: Any = None

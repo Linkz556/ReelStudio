@@ -292,7 +292,7 @@ def test_ST1_any_settings_give_usable_values(settings_):
 def test_ST1_defaults_and_examples():
     assert stitch_settings({}) == stitch_settings(None) == {"fisheye_fov": 195.0, "swap_lenses": False, "yaw": 0.0,
                                                            "pitch": 0.0, "roll": 0.0, "view_vfov": 80.0, "max_width": 7680,
-                                                           "analysis": "auto"}
+                                                           "analysis": "auto", "wide_vfov": 110.0}
     s = stitch_settings({"insta360": {"fisheye_fov": 200, "swap_lenses": True, "yaw": "90", "max_width": 3840.0, "view_vfov": 500}})
     assert (s["fisheye_fov"], s["swap_lenses"], s["yaw"], s["max_width"], s["view_vfov"]) == (200.0, True, 0.0, 3840, 80.0)
 

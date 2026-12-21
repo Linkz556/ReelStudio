@@ -25,7 +25,8 @@ from typing import Sequence
 
 # --------------------------------------------------------------------------- 1. who is who
 
-def link_tracks(frames: Sequence[Sequence[dict]], max_jump: float = 0.08, wrap: bool = False) -> list[list[int]]:
+def link_tracks(frames: Sequence[Sequence[dict]], max_jump: float = 0.08, wrap: bool = False,
+                also: Sequence[Sequence[dict]] | None = None) -> list[list[int]]:
     """Give every face a person id, stable over time.
     A face continues the track whose last known centre is nearest (within max_jump of the
     frame width); otherwise it starts a new track. Greedy, closest pairs first.
@@ -36,7 +37,15 @@ def link_tracks(frames: Sequence[Sequence[dict]], max_jump: float = 0.08, wrap: 
       LT4  a face that stays put (moves <= max_jump between samples) keeps its id
       LT5  wrap=True: x is a circle (360 footage) - a face that crosses the seam between
            x = 1 and x = 0 keeps its id, and LT1-LT4 hold with distances taken the short way round
+      LT6  also=frames2 (the same faces, placed a second way - 360 footage from a hand: in the
+           picture AND in the room): a face that stays put in EITHER placing keeps its id; the
+           distance between a face and a track is the smaller of the two. Tracks seen within
+           the last `FRESH` samples are served first: a face found once, long ago, cannot take
+           over the person who now stands where it was. LT1-LT3 hold.
+           Without `also` nothing changes.
     """
+    if also is not None:
+        return _link_two_ways(frames, also, max_jump, wrap)
     last: list[tuple[float, float]] = []          # track id -> last centre
     out: list[list[int]] = []
 
@@ -61,6 +70,43 @@ def link_tracks(frames: Sequence[Sequence[dict]], max_jump: float = 0.08, wrap: 
             else:
                 last[ids[fi]] = (f["x"], f["y"])
         out.append([int(i) for i in ids])
+    return out
+
+
+FRESH = 6        # samples (~1 s): a track seen this recently is "fresh" (LT6)
+
+
+def _link_two_ways(frames, also, max_jump: float, wrap: bool) -> list[list[int]]:
+    """link_tracks with two placings per face (LT6): the same greedy closest-pairs-first rule,
+    the distance being the smaller of the two placings' distances; fresh tracks first."""
+    last: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    seen_at: list[int] = []                       # track id -> the sample it was last seen in
+    out: list[list[int]] = []
+
+    def dist(f: dict, at: tuple[float, float]) -> float:
+        d = f["x"] - at[0]
+        if wrap:
+            d = min(abs(d) % 1.0, 1.0 - abs(d) % 1.0)
+        return (d ** 2 + (f["y"] - at[1]) ** 2) ** 0.5
+
+    for k, (faces, faces2) in enumerate(zip(frames, also)):
+        pairs = sorted((k - seen_at[ti] > FRESH, min(dist(f, a), dist(g, b)), fi, ti)
+                       for fi, (f, g) in enumerate(zip(faces, faces2)) for ti, (a, b) in enumerate(last))
+        ids: list[int | None] = [None] * len(faces)
+        used: set[int] = set()
+        for _, d, fi, ti in pairs:
+            if d <= max_jump and ids[fi] is None and ti not in used:
+                ids[fi] = ti
+                used.add(ti)
+        for fi, (f, g) in enumerate(zip(faces, faces2)):
+            if ids[fi] is None:
+                ids[fi] = len(last)
+                last.append(((f["x"], f["y"]), (g["x"], g["y"])))
+                seen_at.append(k)
+            else:
+                last[ids[fi]] = ((f["x"], f["y"]), (g["x"], g["y"]))
+                seen_at[ids[fi]] = k
+        out.append(ids)               # type: ignore[arg-type]
     return out
 
 
@@ -181,11 +227,12 @@ def pauses_from_words(words: Sequence[dict], min_gap: float = 0.15) -> list[tupl
     return out
 
 
-def normalize_activity(activity: Sequence[dict[int, float]]) -> list[dict[int, float]]:
+def normalize_activity(activity: Sequence[dict[int, float]], floor: float = 0.0) -> list[dict[int, float]]:
     """Per-person z-scores: each person's activity relative to their OWN mean and spread, so a
     listener whose face shows more motion (beard, cap, nodding) is not mistaken for the talker.
     Invariants: NA1 same shape as the input; NA2 for every person seen twice or more, their
-    scores have mean 0 (within float error); NA3 order-preserving within a person."""
+    scores have mean 0 (within float error); NA3 order-preserving within a person.
+    floor > 0: a spread smaller than `floor` counts as `floor` (see normalize_by_silence, NS5)."""
     sums: dict[int, list[float]] = {}
     for a in activity:
         for p, v in a.items():
@@ -194,7 +241,7 @@ def normalize_activity(activity: Sequence[dict[int, float]]) -> list[dict[int, f
     for p, vs in sums.items():
         m = sum(vs) / len(vs)
         sd = (sum((v - m) ** 2 for v in vs) / len(vs)) ** 0.5
-        stats[p] = (m, sd if sd > 1e-9 else 1.0)
+        stats[p] = (m, max(sd, floor) if floor > 0 else sd if sd > 1e-9 else 1.0)
     return [{p: (v - stats[p][0]) / stats[p][1] for p, v in a.items()} for a in activity]
 
 
@@ -431,8 +478,106 @@ def match_voices(voice: Sequence[int | None], seg_scores: Sequence[dict[int, flo
     return out
 
 
+# --------------------------------------------------------------------------- 2c. not sure? go wide
+# 360 footage (three people standing round a handheld camera) showed what mouths cannot: someone
+# who talks to a whiteboard has no mouth to measure, and a listener who laughs moves theirs more
+# than the talker. So there a second kind of evidence joins in - how much a person's BODY moves
+# (hands, shoulders, a pen) - and a voice only gets a face when the evidence is clear. A sentence
+# whose voice has no face is shown WIDE: both likely faces in one picture, nobody singled out.
+
+def combine_evidence(mouth: Sequence[dict[int, float]], body: Sequence[dict[int, float]],
+                     mouth_share: Sequence[dict[int, float]], w_mouth: float = 0.25,
+                     min_share: float = 0.5) -> list[dict[int, float]]:
+    """Per sentence: person -> how much they look like the one talking, from two kinds of evidence.
+    mouth[i] / body[i]: person -> score for sentence i (sentence_scores of mouth and of body
+    activity); mouth_share[i]: person -> the share of the sentence in which their mouth could be
+    measured (the face turned to the camera). A mouth that was measurable for at least min_share
+    of the sentence counts with weight w_mouth beside the body (weight 1); otherwise the body
+    speaks alone - so a person turned away can still own a voice.
+    w_mouth = 0.25 was measured on three excerpts of a real handheld shoot (six voice-to-face
+    links, hand-checked): 0 and 0.25 got all six right, 0.5 and 1 five (a listener who laughs
+    out-moves the talker's mouth); 0.25 keeps the mouth as the tie-breaker when bodies are still.
+    Invariants:
+      CE1  same number of sentences; a person is scored iff they have a body score or a usable mouth
+      CE2  no usable mouth -> exactly the body score; no body score -> exactly the mouth score
+      CE3  both -> a value between the two scores (their weighted mean)
+      CE4  raising either score of a person never lowers their evidence"""
+    out: list[dict[int, float]] = []
+    for i in range(len(body)):
+        m, b = (mouth[i] if i < len(mouth) else {}), body[i]
+        share = mouth_share[i] if i < len(mouth_share) else {}
+        e: dict[int, float] = {}
+        for p in set(m) | set(b):
+            usable = p in m and share.get(p, 0.0) >= min_share
+            if p in b and usable:
+                e[p] = (w_mouth * m[p] + b[p]) / (w_mouth + 1.0)
+            elif p in b:
+                e[p] = b[p]
+            elif usable:
+                e[p] = m[p]
+        out.append(e)
+    return out
+
+
+def voice_candidates(scores: dict[tuple[int, int], float], k: int = 2) -> dict[int, list[int]]:
+    """voice -> its k most likely faces, best first (ties: the lower person id). scores:
+    voice_face_scores. Every voice with any scored face is listed."""
+    by: dict[int, list[tuple[float, int]]] = {}
+    for (v, p), x in scores.items():
+        by.setdefault(v, []).append((-x, p))
+    return {v: [p for _, p in sorted(c)[:k]] for v, c in by.items()}
+
+
+def confident_links(scores: dict[tuple[int, int], float], margin: float = 0.25) -> dict[int, int]:
+    """voice -> person, only where the evidence is clear. scores: voice_face_scores.
+    A voice is linked to its best face when that face's score is positive AND beats the voice's
+    second-best face by at least `margin` (a voice with one scored face: the runner-up counts as
+    0). If two voices claim the same face, the higher score keeps it and the other voice stays
+    unlinked. An unlinked voice is shown wide - never guessed.
+    margin = 0.25: on the three real excerpts every wrong best face (over a range of settings
+    round the chosen ones) led by at most 0.23; right ones on steady footage led by 0.29 or more.
+    Invariants:
+      WV1  a voice whose best face does not beat its second best by >= margin, or whose best
+           score is <= 0, is never linked
+      WV2  raising the score of a linked (voice, face) pair never unlinks it
+      WV4  one-to-one: no two voices share a face; every linked face is its voice's best"""
+    claims: dict[int, tuple[float, int]] = {}          # person -> (score, voice)
+    for v in sorted({v for v, _ in scores}):
+        c = sorted((-x, p) for (vv, p), x in scores.items() if vv == v)
+        top, who = -c[0][0], c[0][1]
+        second = -c[1][0] if len(c) > 1 else 0.0
+        if top > 0 and top - second >= margin:                                        # WV1
+            if who not in claims or top > claims[who][0]:
+                claims[who] = (top, v)
+    return {v: p for p, (_, v) in sorted(claims.items(), key=lambda kv: kv[1][1])}
+
+
+def zoom_at(ts: Sequence[float], vs: Sequence[float], shots: Sequence, t: float) -> float:
+    """A per-sample value that belongs to the shot - the field of view of 360 footage - at time
+    t, the way crop_at gives the position: inside one shot it changes smoothly, between two
+    shots it jumps at the first sample of the new one. shots: anything that is equal within a
+    shot and differs between shots.
+    Invariants: ZA1 between two samples of different shots the result is exactly the earlier
+    sample's value; ZA2 between two samples of the same shot it is the linear interpolation;
+    ZA3 outside the sampled range it is the nearest sample's value (no samples: 0)."""
+    import bisect
+    n = len(ts)
+    if n == 0:
+        return 0.0
+    j = bisect.bisect_right(ts, t)
+    if j == 0:
+        return vs[0]
+    if j >= n:
+        return vs[-1]
+    i = j - 1
+    if shots[i] != shots[j]:
+        return vs[i]
+    span = ts[j] - ts[i]
+    return vs[i] + (vs[j] - vs[i]) * ((t - ts[i]) / span if span > 0 else 0.0)
+
+
 def normalize_by_silence(activity: Sequence[dict[int, float]], speech: Sequence[bool],
-                         min_n: int = 5) -> list[dict[int, float]]:
+                         min_n: int = 5, floor: float = 0.0) -> list[dict[int, float]]:
     """Each person's activity measured against their OWN motion while nobody speaks: idle
     motion (a beard, nodding, fidgeting, laughing silently) becomes the zero line, so only a
     mouth that moves MORE when there is speech scores high. People seen in fewer than min_n
@@ -441,7 +586,11 @@ def normalize_by_silence(activity: Sequence[dict[int, float]], speech: Sequence[
     (whole-clip z-scores fail when one person talks the entire clip - that IS their average).
     Invariants: NS1 same shape as the input; NS2 a person with >= min_n silent samples has mean
     0 over those samples (float error); NS3 order-preserving within a person; NS4 adding a
-    constant to one person's activity everywhere changes nothing."""
+    constant to one person's activity everywhere changes nothing.
+    floor > 0 (360 footage): the spread a person's motion is measured in is never taken smaller
+    than `floor`. NS5: someone whose activity stays within d of their silent mean then scores
+    within d / floor - two people who do not move at all are both near 0, instead of the noise
+    of the video compression being blown up into a clear "winner". floor = 0: as before."""
     base: dict[int, list[float]] = {}
     for a, sp in zip(activity, speech):
         if not sp:
@@ -452,18 +601,20 @@ def normalize_by_silence(activity: Sequence[dict[int, float]], speech: Sequence[
         if len(vs) >= min_n:
             m = sum(vs) / len(vs)
             sd = (sum((v - m) ** 2 for v in vs) / len(vs)) ** 0.5
-            stats[p] = (m, sd if sd > 1e-9 else 1.0)
-    fallback = normalize_activity(activity)
+            stats[p] = (m, max(sd, floor) if floor > 0 else sd if sd > 1e-9 else 1.0)
+    fallback = normalize_activity(activity, floor)
     return [{p: (v - stats[p][0]) / stats[p][1] if p in stats else fallback[k][p] for p, v in a.items()}
             for k, a in enumerate(activity)]
 
 
 def sentence_scores(times: Sequence[float], activity: Sequence[dict[int, float]],
-                    segments: Sequence[dict], speech: Sequence[bool] | None = None) -> list[dict[int, float]]:
+                    segments: Sequence[dict], speech: Sequence[bool] | None = None,
+                    floor: float = 0.0) -> list[dict[int, float]]:
     """Per sentence: person -> mean normalised mouth activity while it is said. With `speech`
-    (who-is-speaking mask per sample) activity is measured against each face's silent motion."""
-    z = (normalize_by_silence(activity, speech) if speech is not None        # NS1-NS4
-         else normalize_activity(activity))                                            # NA1-NA3
+    (who-is-speaking mask per sample) activity is measured against each face's silent motion.
+    floor: the smallest spread taken seriously (NS5; 0 = as before)."""
+    z = (normalize_by_silence(activity, speech, floor=floor) if speech is not None    # NS1-NS5
+         else normalize_activity(activity, floor))                                     # NA1-NA3
     out = []
     for g in segments:
         a, b = float(g["start"]), float(g["end"])

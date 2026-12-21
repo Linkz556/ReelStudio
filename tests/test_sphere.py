@@ -114,19 +114,30 @@ def test_angular_width_is_what_the_view_spans(view, fi, fj, w):
         assert a == pytest.approx(2 * math.degrees(math.atan(w / 2 / view.f)), abs=1e-9)
 
 
+# the views reframe.py cuts: the six it looks for faces on (640x800, 90 degrees wide, at the horizon,
+# from the 1920-wide analysis copy) and the reel's own (1080x1920 from the full-size picture: 80
+# degrees tall as a rule, up to insta360.wide_vfov for a wide shot - 110, at most 150)
+cut_views = st.one_of(
+    st.builds(lambda yaw, pitch: (View.of(yaw, pitch, 640, 800, hfov=90.0), 1920), yaws, st.floats(-10, 10)),
+    st.builds(lambda yaw, face, vfov, W: (View.of(yaw, aim_pitch(face, vfov), 1080, 1920, vfov=vfov), W),
+              yaws, st.floats(-45, 45), st.sampled_from([50.0, 80.0, 95.0, 110.0, 130.0, 150.0]), st.sampled_from([5760, 7680])))
+
+
 @settings(max_examples=40, deadline=None)
-@given(yaws, st.floats(-45, 45), st.sampled_from([(640, 640, 90.0, 1920), (1080, 1920, 50.5, 7680), (540, 960, 50.5, 5760)]),   # the views reframe.py cuts
-       st.sampled_from([2, 4]))
-def test_VM1_the_fast_table_agrees_with_the_exact_formula(yaw, pitch, shape, step):
-    w, h, fov, W = shape
-    view, H = View.of(yaw, pitch, w, h, hfov=fov), W // 2
+@given(cut_views, st.sampled_from([2, 4]))
+def test_VM1_the_fast_table_agrees_with_the_exact_formula(cut, step):
+    view, W = cut
+    w, h, H = view.w, view.h, W // 2
     mx, my = view_maps(view, W, H, step)
     ex, ey = view_maps(view, W, H, 1)                                 # every pixel by the formula
     assert mx.shape == my.shape == (h, w) and mx.dtype == np.float32
     assert float(mx.min()) >= -0.5 and float(mx.max()) < W - 0.5 and float(my.min()) >= 0 and float(my.max()) <= H - 1
     dx = np.abs(mx - ex)
     dx = np.minimum(dx, W - dx) * np.cos(np.radians(90 - (ey + 0.5) / H * 180))     # sideways, as an angle
-    assert float(dx.max()) < 0.05 and float(np.abs(my - ey).max()) < 0.05                           # VM1
+    # VM1: within a twentieth of a pixel up to the default wide shot (measured: 0.03 at 110 degrees);
+    # the widest picture the settings allow (150 degrees, all stretch) stays within a fifth (0.13)
+    bound = 0.05 if view.vfov <= 110.5 else 0.2
+    assert float(dx.max()) < bound and float(np.abs(my - ey).max()) < bound
     for i, j in ((0, 0), (w - 1, h - 1), (w // 2, h // 3)):          # and the formula is view_to_angles
         u, v = angles_to_eq(*view_to_angles(view, i + 0.5, j + 0.5), W, H)
         assert circ(float(ex[j, i]) + 0.5, u, W) < 0.02 and abs(float(ey[j, i]) + 0.5 - v) < 0.02
@@ -286,3 +297,188 @@ def test_mouth_rows_MR1_centred_a_little_below_the_mouth_corners(mouth_at):
     centre = r.STRIP_TOP + (top + bottom) / 2 / per_box              # as a share of the face box
     assert abs(centre - (mouth_at + r.JAW)) <= 1 / per_box
     assert r.mouth_rows(mouth_at + 0.05)[0] >= top                    # a lower mouth never moves the patch up
+
+
+# ------------------------------------------------------------------ TB: how far the camera turned
+
+from app.sphere import circular_mean, in_view, shot_view, turn_between, wide_shots, wide_view  # noqa: E402
+
+
+@given(st.integers(0, 2 ** 31), st.sampled_from([90, 360, 720]), st.integers(-40, 40))
+def test_turn_between_TB1_a_ring_turned_by_whole_columns(seed, n, k):
+    ring = np.random.RandomState(seed).uniform(0, 255, n)
+    per = 360.0 / n
+    assume(abs(k) * per <= 44 and abs(k) < n // 2)
+    assert turn_between(ring, np.roll(ring, k)) == pytest.approx(k * per, abs=per * 0.05)      # TB1
+    assert turn_between(ring, np.roll(ring, k) + 40.0) == pytest.approx(k * per, abs=per * 0.05)   # brighter: the same turn
+
+
+@given(st.integers(0, 2 ** 31), st.sampled_from([4, 90, 720]), st.floats(1, 90), st.integers(0, 719))
+def test_turn_between_TB2_TB3(seed, n, max_turn, k):
+    ring = np.random.RandomState(seed).uniform(0, 255, n)
+    assert turn_between(ring, ring) == 0.0 and turn_between(np.full(n, 7.0), np.full(n, 7.0)) == 0.0    # TB2
+    assert turn_between(np.full(n, 7.0), ring) == 0.0 and turn_between(ring[:-1], ring) == 0.0
+    assert -max_turn <= turn_between(ring, np.roll(ring, k), max_turn) <= max_turn                # TB3
+
+
+def test_turn_between_a_fraction_of_a_column():
+    """A smooth room turned by 0.3 degrees, sampled every half degree: found to a tenth of a degree."""
+    yaw = np.arange(720) * 0.5
+    room = lambda d: 100 + 50 * np.sin(np.radians(yaw - d) * 3) + 30 * np.cos(np.radians(yaw - d) * 11) + 10 * np.sin(np.radians(yaw - d) * 40)
+    assert turn_between(room(0.0), room(0.3)) == pytest.approx(0.3, abs=0.1)
+    assert turn_between(room(0.0), room(-17.2)) == pytest.approx(-17.2, abs=0.1)
+
+
+# ------------------------------------------------------------------ WV: the wide shot
+
+@given(st.lists(yaws, min_size=1, max_size=5), any_angle)
+def test_circular_mean_turns_with_the_people(points, turn):
+    m = circular_mean(points)
+    assert 0 <= m < 360
+    x = sum(math.cos(math.radians(a)) for a in points)
+    y = sum(math.sin(math.radians(a)) for a in points)
+    assume(math.hypot(x, y) > 1e-3)                                # opposite directions have no middle
+    assert abs(arc(circular_mean([a + turn for a in points]), m + turn)) < 1e-6
+    if len(points) == 2 and abs(arc(points[0], points[1])) < 179:
+        assert abs(arc(points[0], m) - arc(points[0], points[1]) / 2) < 1e-6        # two people: half way, the short way
+
+
+def test_circular_mean_examples():
+    assert circular_mean([350, 10]) == pytest.approx(0.0, abs=1e-9) or circular_mean([350, 10]) == pytest.approx(360.0)
+    assert circular_mean([90]) == pytest.approx(90) and circular_mean([0, 180]) == 0.0
+
+
+person = st.tuples(yaws, st.floats(-20, 35), st.floats(5, 25))
+
+
+@settings(max_examples=60, deadline=None)
+@given(person, st.floats(0, 120), st.floats(-20, 35), st.floats(5, 25), st.floats(60, 90), st.floats(90, 130))
+def test_wide_view_WV3_both_candidates_are_in_the_picture_whenever_the_cap_can_hold_them(a, apart, pitch_b, width_b, vfov, cap):
+    b = (wrap360(a[0] + apart), pitch_b, width_b)
+    yaw, pitch, v, n = wide_view([a, b], vfov, cap)
+    at_cap = shot_view(circular_mean([a[0], b[0]]), (a[1] + b[1]) / 2, cap, 1080, 1920)
+    fits = in_view(at_cap, *a) and in_view(at_cap, *b)
+    view = shot_view(yaw, pitch, v, 1080, 1920)
+    if fits:
+        assert n == 2 and in_view(view, *a) and in_view(view, *b)                   # WV3
+    assert vfov <= v <= cap and n in (1, 2)                                         # WV5
+    if n == 2:
+        assert in_view(view, *a) and in_view(view, *b)                              # WV5
+        if v > vfov:                                                                # WV6: one step less does not hold them
+            less = shot_view(yaw, pitch, max(v - 1.0, vfov), 1080, 1920)
+            assert not (in_view(less, *a) and in_view(less, *b))
+    else:
+        assert not fits and v == cap and abs(arc(yaw, a[0])) < 1e-9 and pitch == a[1]   # the best candidate, at the cap
+
+
+@settings(max_examples=40, deadline=None)
+@given(st.lists(person, min_size=1, max_size=4), st.floats(60, 90), st.floats(40, 130))
+def test_wide_view_WV5_any_number_of_candidates(people, vfov, cap):
+    yaw, pitch, v, n = wide_view(people, vfov, cap)
+    assert 1 <= n <= len(people) and min(vfov, cap) <= v <= cap and 0 <= yaw < 360
+    if n >= 2:
+        view = shot_view(yaw, pitch, v, 1080, 1920)
+        assert all(in_view(view, *p) for p in people[:n])
+    assert wide_view(people, vfov, cap) == (yaw, pitch, v, n)                       # the same answer every time
+
+
+def test_wide_view_examples():
+    """Two people 40 degrees apart share a picture a little wider than the normal one; 90 degrees
+    apart they cannot share a 9:16 picture at 110 degrees (it is 78 degrees wide): the likelier one, wide."""
+    yaw, pitch, v, n = wide_view([(200, 10, 10), (240, 12, 10)], 80, 110)
+    assert n == 2 and yaw == pytest.approx(220) and 80 <= v < 110
+    assert wide_view([(200, 10, 10), (290, 12, 10)], 80, 110) == (200, 10, 110, 1)
+    assert wide_view([(350, 10, 10), (20, 10, 10)], 80, 110)[0] == pytest.approx(5)          # across the seam
+    assert wide_view([(33, 4, 9)], 80, 110) == (33, 4, 110, 1)
+    with pytest.raises(ValueError):
+        wide_view([], 80, 110)
+
+
+_place = st.dictionaries(st.integers(0, 3), person, max_size=4)
+
+
+@settings(max_examples=60, deadline=None)
+@given(st.lists(st.tuples(st.sampled_from([None, 0, 1, -1, -2]), _place), max_size=30), st.floats(60, 90), st.floats(90, 130),
+       st.floats(0.05, 1))
+def test_wide_shots_WV7(rows, vfov, cap, smooth):
+    shots, places = [r[0] for r in rows], [r[1] for r in rows]
+    groups = {-1: [0, 1], -2: [2, 3, 0]}
+    out = wide_shots(shots, places, groups, vfov, cap, deadzone=0.0, smooth=smooth)
+    assert len(out) == len(shots)
+    k = 0
+    while k < len(shots):
+        e = k
+        while e < len(shots) and shots[e] == shots[k]:
+            e += 1
+        run = out[k:e]
+        visible = shots[k] in groups and any(p in places[j] for j in range(k, e) for p in groups[shots[k]])
+        assert all((w is not None) == visible for w in run)                         # only wide runs with somebody in sight
+        if visible:
+            assert len({w["vfov"] for w in run}) == 1 and len({tuple(w["people"]) for w in run}) == 1
+            assert vfov <= run[0]["vfov"] <= cap and set(run[0]["people"]) <= set(groups[shots[k]])
+            for a, b in zip(run, run[1:]):                                          # the centre moves calmly
+                assert abs(arc(a["yaw"], b["yaw"])) <= 180 * smooth + 1e-6
+        k = e
+
+
+def test_wide_shots_follow_the_people_when_the_camera_turns():
+    """Two people 40 degrees apart; the hand turns the camera 30 degrees during the shot: the wide
+    picture turns with them (calmly) and still holds both at the end."""
+    n = 60
+    places = [{0: (100 + 0.5 * j, 10, 10), 1: (140 + 0.5 * j, 12, 10)} for j in range(n)]
+    out = wide_shots([-1] * n, places, {-1: [0, 1]}, 80, 110)
+    assert all(w["people"] == [0, 1] for w in out) and out[0]["yaw"] == pytest.approx(120, abs=1e-6)
+    last = shot_view(out[-1]["yaw"], out[-1]["pitch"], out[-1]["vfov"], 1080, 1920)
+    assert in_view(last, *places[-1][0], pad=0.5) and in_view(last, *places[-1][1], pad=0.5)
+    assert wide_shots([0, None, 5], [{}, {}, {}], {-1: [0]}, 80, 110) == [None, None, None]
+    assert wide_shots([-1, -1], [{}, {7: (1, 1, 9)}], {-1: [0]}, 80, 110) == [None, None]     # its people never in sight
+
+
+# ------------------------------------------------------------------ the body patch, the room, the shot key
+
+@given(st.floats(-60, 80), st.floats(2, 40), st.floats(2, 60))
+def test_body_box_BB1(pitch, face_w, face_h):
+    from app.steps import reframe as r
+    box = r.body_box(pitch, face_w, face_h)
+    if box is None:
+        assert min(pitch + r.BODY_ABOVE * face_h, 89.0) - r.GRIP_PITCH < 1.0 + 1e-9  # nothing of it above the grip
+        return
+    centre, wide, tall = box
+    assert centre - tall / 2 >= r.GRIP_PITCH - 1e-9 and centre + tall / 2 <= 89.0 + 1e-9
+    assert 1.0 <= wide <= min(r.BODY_WIDE * face_w, 119.0) + 1e-9 and 1.0 <= tall <= min(r.BODY_TALL * face_h, 119.0) + 1e-9
+
+
+@settings(max_examples=40, deadline=None)
+@given(st.integers(0, 2 ** 31), st.integers(-2, 2), st.integers(-2, 2))
+def test_patch_change_PC1_to_PC3(seed, dy, dx):
+    from app.steps import reframe as r
+    rnd = np.random.RandomState(seed)
+    big = rnd.uniform(-20, 20, (40, 40)).astype(np.float32)
+    a, b = big[4:36, 4:36], rnd.uniform(-20, 20, (32, 32)).astype(np.float32)
+    assert r.patch_change(a, a) == 0.0                                              # PC1
+    assert 0.0 <= r.patch_change(a, b) <= float(np.abs(a - b).mean()) + 1e-6        # PC1, PC2
+    assert r.patch_change(a, b) == pytest.approx(r.patch_change(b, a))              # PC3
+    moved = big[4 + dy:36 + dy, 4 + dx:36 + dx]                    # the same picture, off by up to 2 pixels
+    assert r.patch_change(a, moved) == pytest.approx(0.0, abs=1e-6)                 # ... is no change at all
+    assert r.patch_change(a, moved, reach=0) == pytest.approx(float(np.abs(a - moved).mean()))
+
+
+@given(st.lists(st.tuples(st.floats(-400, 400), st.lists(st.tuples(st.floats(0, 1, exclude_max=True), st.floats(0, 1)), max_size=3)),
+                max_size=10))
+def test_room_frames_take_the_cameras_turning_out(rows):
+    from app.steps import reframe as r
+    samples = [{"turned": turned, "faces": [{"x": x, "y": y, "w": 0.03} for x, y in faces]} for turned, faces in rows]
+    room = r.room_frames(samples)
+    assert [len(f) for f in room] == [len(s["faces"]) for s in samples]
+    for s, row in zip(samples, room):
+        for f, g in zip(s["faces"], row):
+            assert 0 <= g["x"] < 1 + 1e-12 and g["y"] == f["y"] / 2
+            assert abs(arc(g["x"] * 360 + s["turned"], f["x"] * 360)) < 1e-6        # room place + turning = picture place
+    assert r.room_frames([{"faces": [{"x": 0.4, "y": 0.5, "w": 0.1}]}]) == [[{"x": 0.4, "y": 0.25, "w": 0.1}]]
+
+
+def test_shot_key_tells_shots_apart():
+    from app.steps.reframe import shot_key
+    assert shot_key({"speaker": 2}) == 2 and shot_key({"speaker": None}) is None and shot_key({}) is None
+    assert shot_key({"speaker": None, "wide": [0, 1]}) == shot_key({"speaker": 5, "wide": [0, 1]}) != shot_key({"speaker": None, "wide": [0]})
+    assert shot_key({"speaker": None, "wide": []}) != shot_key({"speaker": None})

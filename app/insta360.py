@@ -242,10 +242,10 @@ def fisheye_size(layout: str, files) -> tuple[int, int]:
 # --------------------------------------------------------------------------- settings
 
 DEFAULTS = {"fisheye_fov": 195.0, "swap_lenses": False, "yaw": 0.0, "pitch": 0.0, "roll": 0.0,
-            "view_vfov": 80.0, "max_width": 7680, "analysis": "auto"}
+            "view_vfov": 80.0, "wide_vfov": 110.0, "max_width": 7680, "analysis": "auto"}
 _CHOICES = {"analysis": ("auto", "proxy", "master")}
 _RANGES = {"fisheye_fov": (150.0, 240.0), "yaw": (-360.0, 360.0), "pitch": (-180.0, 180.0), "roll": (-360.0, 360.0),
-           "view_vfov": (30.0, 120.0), "max_width": (640, 16384)}
+           "view_vfov": (30.0, 120.0), "wide_vfov": (30.0, 150.0), "max_width": (640, 16384)}
 
 
 def stitch_settings(settings) -> dict:
@@ -256,6 +256,8 @@ def stitch_settings(settings) -> dict:
       swap_lenses  the other lens is the front one
       yaw/pitch/roll  turn the stitched sphere (a camera that was mounted tilted or backwards)
       view_vfov    degrees the 9:16 reel shows from top to bottom
+      wide_vfov    the widest that picture may open when the talker cannot be named (a wide shot
+                   of the likely people; 110: beyond that the picture is mostly stretch and hand)
       max_width    widest 360 picture kept (the full 8K is 7680)
       analysis     what faces are looked for on: "proxy" (the camera's .lrv), "master" (a small
                    copy of the stitched master) or "auto" (the proxy when it is big enough)"""

@@ -240,7 +240,13 @@ def reframe(project, voices=None, monkeypatch=None, transcript=None) -> dict:
     if monkeypatch is not None:
         import app.voices
         monkeypatch.setattr(app.voices, "sentence_voices", lambda src, segments, log: voices(segments) if voices else None)
-    step.run(pipeline.Ctx(project, names.index("reframe") + 1, "reframe"))
+    from app import audit
+    ctx = pipeline.Ctx(project, names.index("reframe") + 1, "reframe")
+    audit.begin(ctx.dir, "reframe", None, False, {})                # the audit trail, as the pipeline keeps it
+    try:
+        step.run(ctx)
+    finally:
+        audit.end("done", 0.0)
     return json.loads((project.dir / "steps" / f"{names.index('reframe') + 1:02d}_reframe" / "crop_track.json").read_text())
 
 
@@ -374,3 +380,94 @@ def test_a_clip_of_an_ordinary_video_stays_ordinary(ws):
     slug = clips.make_child(p, p.step_dir(3, "split"), p.dir / "steps" / "01_ingest", tr,
                             {"title": "x", "pieces": [[0.3, 2.0]], "ids": [0, 1]}, 0, 30, log=lambda m: None)
     assert "projection" not in Project(slug).state and "projection" not in ingest(Project(slug))
+
+
+# ------------------------------------------------------------------ not sure who talks: a wide shot
+
+def faces_in(video: Path, t: float) -> list:
+    """Every face in a frame of the reel: (x, y, width) as fractions, left to right."""
+    import cv2
+
+    from app.core import ASSETS
+    cap = cv2.VideoCapture(str(video))
+    cap.set(cv2.CAP_PROP_POS_MSEC, t * 1000)
+    ok, img = cap.read()
+    cap.release()
+    assert ok
+    det = cv2.FaceDetectorYN.create(str(ASSETS / "models" / "yunet.onnx"), "", (540, 960), 0.6, 0.3, 50)
+    _, faces = det.detect(cv2.resize(img, (540, 960)))
+    return sorted(((f[0] + f[2] / 2) / 540, (f[1] + f[3] / 2) / 960, f[2] / 540) for f in (faces if faces is not None else []))
+
+
+def quiet_scene(ws, rooms, monkeypatch, yaw: float, other: float, margin: float | None = None):
+    """Two people; a voice is heard, but neither of them moves at all (both frozen): there is no way
+    to tell whose voice it is. margin: ask for a lead no evidence can have (the scene is then about
+    the wide picture alone, whatever the video compression does to two still faces)."""
+    if margin is not None:
+        from app.steps import reframe as step
+        monkeypatch.setattr(step, "LINK_MARGIN", margin)
+    said = [(0.2, 1.8), (2.4, 3.8), (4.4, 5.8)]
+    fx.make_recording(ws.inbox, rooms(yaw, other, ((0.0, SECONDS),)), "sbs", proxy=False)
+    transcript = {"language": "en", "duration": SECONDS, "segments": [
+        {"id": i, "start": a, "end": b, "text": "one two three four",
+         "words": [{"w": w, "s": round(a + k * 0.3, 2), "e": round(a + k * 0.3 + 0.28, 2)} for k, w in enumerate("one two three four".split())]}
+        for i, (a, b) in enumerate(said)]}
+    p = queue(ws)[0]
+    track = reframe(p, voices=lambda segments: [0] * len(segments), monkeypatch=monkeypatch, transcript=transcript)
+    return p, track
+
+
+def test_a_voice_without_a_clear_face_gets_a_wide_shot_of_both_people(ws, rooms, monkeypatch):
+    """28 degrees apart: one picture, wider than usual, holds both - nobody is singled out."""
+    from app.sphere import arc, in_view, shot_view
+    yaw, other = 200.0, 228.0
+    p, track = quiet_scene(ws, rooms, monkeypatch, yaw, other)
+    step = p.dir / "steps" / "04_reframe"
+    log = (step / "log.txt").read_text()
+    assert "voice 0 = nobody for sure" in log and "wide shot(s) where the talker could not be named" in log
+    wide = [q for q in track["track"] if q.get("wide") is not None]
+    assert len(wide) >= 0.9 * len(track["track"]) and track["wide_vfov"] == 110
+    assert all(q["speaker"] is None and sorted(q["wide"]) == [0, 1] for q in wide)   # both people, nobody singled out
+    assert len({q["vfov"] for q in wide}) == 1 and 80 <= wide[0]["vfov"] <= 110
+    for q in wide:
+        assert abs(arc(q["yaw"], 214.0)) < 4                                         # half way between them
+        view = shot_view(q["yaw"], q["pitch"], q["vfov"], 1080, 1920)
+        assert in_view(view, yaw, 5.0, 8.0) and in_view(view, other, 5.0, 8.0)        # WV3: both in the picture
+    for t in (1.0, 3.0, 5.0):
+        seen = faces_in(step / "reframed.mp4", t)
+        assert len(seen) == 2 and seen[0][0] < 0.5 < seen[1][0], seen                # the reel really shows both faces
+    from app import audit
+    wides = [e for e in audit.load(step / "audit.jsonl") if e.get("kind") == "decision" and str(e.get("what", "")).startswith("wide shot")]
+    assert len(wides) == 3 and all("no clear face" in e["why"] and e["evidence"]["people"] for e in wides)
+
+
+def test_people_too_far_apart_for_one_picture_get_the_widest_picture_of_the_likelier_one(ws, rooms, monkeypatch):
+    """150 degrees apart: no 9:16 picture holds both. The likelier person is shown at the widest
+    field of view the settings allow (insta360.wide_vfov, here 95) - still not a close shot."""
+    ws.local.write_text(json.dumps({"insta360": {"wide_vfov": 95}}))
+    p, track = quiet_scene(ws, rooms, monkeypatch, 200.0, 350.0, margin=99.0)
+    wide = [q for q in track["track"] if q.get("wide") is not None]
+    assert len(wide) >= 0.9 * len(track["track"]) and track["wide_vfov"] == 95
+    assert all(len(q["wide"]) == 1 and q["vfov"] == 95 and q["speaker"] is None for q in wide)
+    assert len({tuple(q["wide"]) for q in wide}) == 1                               # one steady shot, no jumping between them
+    seen = faces_in(p.dir / "steps" / "04_reframe" / "reframed.mp4", 3.0)
+    assert len(seen) == 1 and seen[0][2] < 0.30                                     # smaller than in a close shot
+
+
+def test_a_hand_edited_wide_track_is_rendered_with_its_field_of_view(ws, rooms):
+    """crop_track.json stays editable: vfov per sample, and a cut wherever speaker or wide changes."""
+    fx.make_recording(ws.inbox, rooms(200.0, 228.0), "sbs", proxy=False)
+    p = queue(ws)[0]
+    track = reframe(p)
+    path = p.dir / "steps" / "04_reframe" / "crop_track.json"
+    track["locked"] = True
+    track["track"] = [{"t": 0.0, "x": 200 / 360, "y": 0.47, "speaker": 0, "vfov": 60},
+                      {"t": 3.0, "x": 214 / 360, "y": 0.47, "speaker": None, "wide": [0, 1], "vfov": 105}]
+    path.write_text(json.dumps(track))
+    from app import pipeline
+    from app.steps import reframe as step
+    step.run(pipeline.Ctx(p, 4, "reframe"))
+    out = p.dir / "steps" / "04_reframe" / "reframed.mp4"
+    close, both = faces_in(out, 1.5), faces_in(out, 4.5)
+    assert len(close) == 1 and len(both) == 2 and close[0][2] > 1.5 * max(f[2] for f in both)
+    assert len(faces_in(out, 2.9)) == 1                                             # a cut at 3.0 s, not a zoom

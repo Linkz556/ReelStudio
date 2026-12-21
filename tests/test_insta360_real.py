@@ -40,6 +40,14 @@ def probe(path: Path) -> list[dict]:
     return insta360_io.streams(path)
 
 
+# 40 s from 2:00 of the real shoot, as WhisperX and the voice model heard it (start, end, voice):
+# voice 0 is the presenter at the whiteboard, voice 1 the man who holds the camera; None = a
+# sentence the voice model could not place. Checked by hand on face close-ups, sentence by sentence.
+HEARD = [(0.331, 1.892, 0), (2.032, 3.153, 1), (3.413, 4.533, 0), (6.794, 10.216, None), (11.037, 14.538, 0),
+         (14.959, 19.781, 0), (19.861, 29.266, 0), (30.9, 32.743, 1), (32.783, 33.945, 1), (33.985, 34.926, None),
+         (35.066, 35.807, None), (37.19, 39.093, 0), (39.493, 39.894, None)]
+
+
 def excerpt(dest: Path, start: float, seconds: float) -> None:
     """The same stretch of both masters and the proxy, cut without re-encoding."""
     for src in need(*SHOOT):
@@ -133,7 +141,7 @@ def test_real_faces_are_found_round_the_camera_and_keep_their_identity(shoot):
     from app.steps import reframe
     step = shoot.project.dir / "steps" / "01_ingest"
     samples, _ = reframe._detect_360(str(step / "analysis.mp4"), 30.0, lambda m: None)
-    ids = link_tracks([s["faces"] for s in samples], reframe.MAX_JUMP_360, True)
+    ids = reframe.people_360(samples)
     seen: dict[int, list[float]] = {}
     for s, row in zip(samples, ids):
         for f, i in zip(s["faces"], row):
@@ -155,3 +163,47 @@ def test_a_real_single_lens_proxy_goes_down_the_ordinary_path(tmp_path, monkeypa
     out = ingest(p)
     assert "projection" not in out and p.state["insta360"]["layout"] == "flat"
     assert (out["normalized"]["width"], out["normalized"]["height"], out["normalized"]["fps"]) == (640, 360, 30)
+
+
+def test_real_voices_find_their_faces_and_the_silent_man_is_never_shown(tmp_path_factory):
+    """The case that failed with mouths alone: the presenter talks to the whiteboard (no mouth to
+    see), a third man stands by and says nothing. With body motion as evidence the camera holder's
+    voice finds the camera holder, and the presenter's voice the presenter - or, when his lead over
+    the bystander is too small to be sure (it is at this reduced size: +0.41 against +0.31; at
+    full size +0.68 against +0.17), a WIDE shot centred on the presenter. Either way the silent
+    man is never the one the camera looks at."""
+    need(*SHOOT)
+    from app.steps import reframe
+    mp = pytest.MonkeyPatch()
+    try:
+        ws = isolate(mp, tmp_path_factory.mktemp("real40"))
+        ws.local.write_text(json.dumps({"insta360": {"max_width": 2880}}))
+        excerpt(ws.inbox, 120.0, 40.0)
+        project = queue(ws)[0]
+        ingest(project)
+        samples, _ = reframe._detect_360(str(project.dir / "steps" / "01_ingest" / "analysis.mp4"), 30.0, lambda m: None)
+    finally:
+        mp.undo()
+    ids = reframe.people_360(samples)
+    yaws: dict[int, list[float]] = {}
+    for s, row in zip(samples, ids):
+        for f, i in zip(s["faces"], row):
+            yaws.setdefault(i, []).append(f["yaw"])
+    steady = {i: float(np.median(y)) for i, y in yaws.items() if len(y) >= 0.8 * len(samples)}
+    who = {name: next(i for i, y in steady.items() if lo < y < hi)
+           for name, (lo, hi) in {"presenter": (15, 75), "silent": (105, 155), "holder": (175, 225)}.items()}
+    segments = [{"id": i, "start": a, "end": b, "text": f"sentence {i}", "words": [{"w": "x", "s": a, "e": b}]}
+                for i, (a, b, _) in enumerate(HEARD)]
+    log: list[str] = []
+    track = reframe._follow_speaker(samples, segments, log.append, [v for _, _, v in HEARD], wrap=True, vfov=80.0, wide_vfov=110.0)
+    print("\n" + "\n".join(log))
+    said = next(line for line in log if line.startswith("voice -> face"))
+    assert f"voice 1 = person {who['holder']}" in said
+    assert f"voice 0 = person {who['presenter']}" in said or "voice 0 = nobody for sure" in said
+    looked_at = lambda p: p["speaker"] if p.get("wide") is None else (p["wide"][0] if p["wide"] else None)
+    assert who["silent"] not in {looked_at(p) for p in track}                          # never the silent man
+    at = lambda t: min(track, key=lambda p: abs(p["t"] - t))
+    assert looked_at(at(20.0)) == who["presenter"] and looked_at(at(25.0)) == who["presenter"]     # mid-sentence, his own
+    assert at(32.0)["speaker"] == who["holder"]
+    assert all(p["vfov"] == 80.0 or p.get("wide") is not None for p in track)                      # wide only where it says so
+    assert all(80.0 <= p["vfov"] <= 110.0 for p in track)

@@ -647,3 +647,205 @@ def test_link_tracks_LT5_a_handheld_camera_turning_keeps_every_identity(k, n, tu
         frames.append([{"x": ((at + 360 * p / k + rnd.uniform(-1.5, 1.5)) % 360) / 360, "y": 0.45 + rnd.uniform(-0.005, 0.005),
                         "w": 0.03} for p in range(k)])
     assert link_tracks(frames, 12 / 360, wrap=True) == [list(range(k))] * n
+
+
+# --------------------------------------------------------------------------- 360: two placings, body evidence, wide
+
+from app.speaker import combine_evidence, confident_links, voice_candidates, zoom_at  # noqa: E402
+
+
+@given(st.lists(st.lists(st.tuples(face, face), max_size=4), max_size=40), st.floats(0.01, 0.3), st.booleans())
+def test_link_tracks_LT6_shape_and_numbering_with_two_placings(both, max_jump, wrap):
+    frames, also = [[a for a, _ in row] for row in both], [[b for _, b in row] for row in both]
+    ids = link_tracks(frames, max_jump, wrap, also=also)
+    assert [len(r) for r in ids] == [len(f) for f in frames]                       # LT1
+    assert all(len(r) == len(set(r)) for r in ids)                                  # LT2
+    order = []
+    for r in ids:
+        for i in r:
+            if i not in order:
+                order.append(i)
+    assert order == sorted(order) == list(range(len(order)))                        # LT3
+
+
+@given(st.integers(1, 4), st.integers(3, 50), st.integers(0, 2 ** 31), st.floats(-25, 25))
+def test_link_tracks_LT6_the_holder_keeps_their_place_in_the_picture_the_others_in_the_room(k, n, seed, swing):
+    """A hand that swings the camera up to 25 degrees between two samples: the person holding it
+    stays where they are in the PICTURE, everybody else where they are in the ROOM - each keeps
+    their id, which neither placing alone could do."""
+    import random
+    rnd = random.Random(seed)
+    picture, room = [], []
+    spots = [60.0 + 240.0 * p / k for p in range(k)]                # in the room, 60+ degrees apart, away from the holder
+    for j in range(n):
+        turned = swing * (j % 2) + rnd.uniform(-1, 1)               # the hand swings there and back
+        holder = rnd.uniform(-1, 1) % 360                           # in the picture: yaw ~0, always
+        yaws = [holder] + [(s + turned + rnd.uniform(-1, 1)) % 360 for s in spots]
+        picture.append([{"x": y / 360, "y": 0.22, "w": 0.03} for y in yaws])
+        room.append([{"x": ((y - turned) % 360) / 360, "y": 0.22, "w": 0.03} for y in yaws])
+    assert link_tracks(picture, 12 / 360, True, also=room) == [list(range(k + 1))] * n
+    if abs(swing) > 14 and n > 3:                                   # ... and one placing alone loses somebody
+        assert link_tracks(picture, 12 / 360, True) != [list(range(k + 1))] * n or \
+            link_tracks(room, 12 / 360, True) != [list(range(k + 1))] * n
+
+
+def test_link_tracks_LT6_a_face_seen_once_long_ago_does_not_take_over_a_person():
+    """Seen on a real shoot: a pattern "detected" as a face for one sample, 4 degrees from a man who
+    later stepped there. The fresh track (the man) is served before the stale one."""
+    man = lambda yaw: {"x": yaw / 360, "y": 0.25, "w": 0.03}
+    frames = [[man(100)], [man(100), man(108)]] + [[man(100)]] * 10 + [[man(102)], [man(105)], [man(108)], [man(111)]]
+    ids = link_tracks(frames, 12 / 360, True, also=frames)
+    assert ids[1] == [0, 1] and all(row == [0] for row in ids[2:])
+
+
+@given(frames_st, st.floats(0.01, 0.3), st.booleans())
+def test_link_tracks_without_a_second_placing_is_the_old_rule(frames, max_jump, wrap):
+    assert link_tracks(frames, max_jump, wrap) == link_tracks(frames, max_jump, wrap, also=None)
+
+
+_sent = st.dictionaries(st.integers(0, 4), st.floats(-5, 5, allow_nan=False), max_size=5)
+_shares = st.dictionaries(st.integers(0, 4), st.floats(0, 1), max_size=5)
+
+
+@given(st.lists(st.tuples(_sent, _sent, _shares), max_size=12), st.floats(0, 2), st.floats(0, 1))
+def test_combine_evidence_CE1_to_CE3(rows, w, min_share):
+    mouth, body, share = [r[0] for r in rows], [r[1] for r in rows], [r[2] for r in rows]
+    out = combine_evidence(mouth, body, share, w, min_share)
+    assert len(out) == len(rows)                                                    # CE1
+    for m, b, sh, e in zip(mouth, body, share, out):
+        usable = {p for p in m if sh.get(p, 0.0) >= min_share}
+        assert set(e) == set(b) | usable                                            # CE1
+        for p, x in e.items():
+            if p not in usable:
+                assert x == b[p]                                                    # CE2: the body alone
+            elif p not in b:
+                assert x == m[p]                                                    # CE2: the mouth alone
+            else:
+                assert min(m[p], b[p]) - 1e-9 <= x <= max(m[p], b[p]) + 1e-9        # CE3
+
+
+@given(st.lists(st.tuples(_sent, _sent, _shares), min_size=1, max_size=8), st.floats(0, 2), st.integers(0, 4),
+       st.floats(0, 3), st.booleans(), st.data())
+def test_combine_evidence_CE4_more_evidence_never_counts_against_a_person(rows, w, p, more, of_mouth, data):
+    mouth, body, share = [dict(r[0]) for r in rows], [dict(r[1]) for r in rows], [r[2] for r in rows]
+    i = data.draw(st.integers(0, len(rows) - 1))
+    before = combine_evidence(mouth, body, share, w)
+    side = mouth if of_mouth else body
+    assume(p in side[i])
+    side[i][p] += more
+    after = combine_evidence(mouth, body, share, w)
+    assert after[i].get(p, 0) >= before[i].get(p, 0) - 1e-9
+    assert all(after[j] == before[j] for j in range(len(rows)) if j != i)
+
+
+def test_combine_evidence_a_person_turned_away_is_judged_by_their_body():
+    out = combine_evidence([{0: 2.0, 1: -1.0}], [{0: -0.5, 1: 1.5}], [{0: 1.0, 1: 0.2}], w_mouth=0.25)
+    assert out == [{0: pytest.approx((0.25 * 2.0 - 0.5) / 1.25), 1: 1.5}]
+
+
+_vf = st.dictionaries(st.tuples(st.integers(0, 3), st.integers(0, 4)), st.floats(-3, 3, allow_nan=False), max_size=14)
+
+
+@given(_vf, st.floats(0, 1.5))
+def test_confident_links_WV1_WV4(scores, margin):
+    link = confident_links(scores, margin)
+    assert len(set(link.values())) == len(link)                                     # WV4: one face per voice
+    for v in {v for v, _ in scores}:
+        mine = sorted((x for (vv, _), x in scores.items() if vv == v), reverse=True)
+        clear = mine[0] > 0 and mine[0] - (mine[1] if len(mine) > 1 else 0.0) >= margin
+        if not clear:
+            assert v not in link                                                    # WV1
+    for v, p in link.items():
+        assert scores[(v, p)] == max(x for (vv, _), x in scores.items() if vv == v)   # WV4: its voice's best face
+        assert scores[(v, p)] > 0
+
+
+@given(_vf, st.floats(0, 1.5), st.floats(0, 5), st.data())
+def test_confident_links_WV2_more_evidence_never_unlinks(scores, margin, more, data):
+    link = confident_links(scores, margin)
+    assume(link)
+    v = data.draw(st.sampled_from(sorted(link)))
+    stronger = {**scores, (v, link[v]): scores[(v, link[v])] + more}
+    assert confident_links(stronger, margin).get(v) == link[v]
+
+
+def test_confident_links_examples():
+    sure = {(0, 0): 0.68, (0, 1): 0.17, (0, 2): -0.85, (1, 2): 0.85, (1, 1): -0.17, (1, 0): -0.68}
+    assert confident_links(sure, 0.25) == {0: 0, 1: 2}
+    close = {(0, 0): 0.67, (0, 3): 0.56, (1, 5): 0.05}              # voice 0: two faces within the margin
+    assert confident_links(close, 0.25) == {}                       # ... and voice 1's only face is barely positive
+    assert confident_links({(0, 0): 0.4, (1, 0): 0.9}, 0.25) == {1: 0}      # one face, two voices: the stronger claim
+    assert confident_links({(0, 0): -0.1}, 0.0) == {} and confident_links({}, 0.25) == {}
+
+
+@given(_vf, st.integers(1, 4))
+def test_voice_candidates_are_the_best_faces_best_first(scores, k):
+    cands = voice_candidates(scores, k)
+    assert set(cands) == {v for v, _ in scores}
+    for v, people in cands.items():
+        mine = {p: x for (vv, p), x in scores.items() if vv == v}
+        assert 1 <= len(people) == min(k, len(mine)) and len(set(people)) == len(people)
+        xs = [mine[p] for p in people]
+        assert xs == sorted(xs, reverse=True) and all(mine[q] <= xs[-1] for q in mine if q not in people)
+
+
+_zoom = st.lists(st.tuples(st.floats(0.05, 2), st.floats(30, 150), st.one_of(st.none(), st.integers(-2, 2))), min_size=1, max_size=20)
+
+
+@given(_zoom, st.floats(-1, 45))
+def test_zoom_at_ZA1_to_ZA3(rows, t):
+    ts, acc = [], 0.0
+    for dt, _, _ in rows:
+        acc += dt
+        ts.append(acc)
+    vs, shots = [r[1] for r in rows], [r[2] for r in rows]
+    v = zoom_at(ts, vs, shots, t)
+    if t < ts[0]:
+        assert v == vs[0]                                                           # ZA3
+    elif t >= ts[-1]:
+        assert v == vs[-1]                                                          # ZA3
+    else:
+        i = max(k for k in range(len(ts)) if ts[k] <= t)
+        if shots[i] != shots[i + 1]:
+            assert v == vs[i]                                                       # ZA1: a cut, the old value until it
+        else:
+            assert v == pytest.approx(vs[i] + (vs[i + 1] - vs[i]) * (t - ts[i]) / (ts[i + 1] - ts[i]))   # ZA2
+    assert min(vs) - 1e-9 <= v <= max(vs) + 1e-9
+    assert zoom_at([], [], [], t) == 0.0
+
+
+@given(_zoom, st.floats(-1, 45))
+def test_zoom_at_cuts_exactly_where_crop_at_cuts(rows, t):
+    """The field of view and the position of a shot change at the same instant: with the value
+    as x, crop_at and zoom_at agree."""
+    ts, acc = [], 0.0
+    for dt, _, _ in rows:
+        acc += dt
+        ts.append(acc)
+    vs, shots = [r[1] for r in rows], [r[2] for r in rows]
+    assert zoom_at(ts, vs, shots, t) == pytest.approx(crop_at(ts, vs, vs, shots, t)[0])
+
+
+@given(_act_s, st.floats(0.05, 3), st.integers(1, 6))
+def test_normalize_by_silence_NS5_a_floor_under_the_spread(rows, floor, min_n):
+    """With a floor, nobody's score is larger than their distance from their own middle divided by
+    the floor: people who hardly move stay near 0 however quiet the video is."""
+    activity, speech = [r[0] for r in rows], [r[1] for r in rows]
+    z = normalize_by_silence(activity, speech, min_n, floor)
+    assert [set(a) for a in z] == [set(a) for a in activity]                        # NS1
+    for a, zz in zip(activity, z):
+        for p in a:
+            vs = [x[p] for x in activity if p in x]
+            assert abs(zz[p]) <= (max(vs) - min(vs)) / floor + 1e-9                 # NS5
+    assert normalize_by_silence(activity, speech, min_n, 0.0) == normalize_by_silence(activity, speech, min_n)   # floor 0: as before
+
+
+def test_normalize_by_silence_NS5_two_frozen_people_are_both_nobody():
+    """Compression noise of 0.01-0.02 on two people who do not move: without a floor one of them
+    "wins" by several standard deviations; with it both stay near 0."""
+    import random
+    rnd = random.Random(3)
+    activity = [{0: 0.02 + rnd.uniform(-0.01, 0.01), 1: 0.02 + rnd.uniform(-0.01, 0.01)} for _ in range(60)]
+    speech = [k % 12 >= 3 for k in range(60)]
+    assert max(abs(x) for a in normalize_by_silence(activity, speech) for x in a.values()) > 1.5
+    assert max(abs(x) for a in normalize_by_silence(activity, speech, floor=0.2) for x in a.values()) < 0.11

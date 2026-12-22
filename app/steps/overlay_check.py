@@ -130,11 +130,11 @@ def _diagram_retry(ctx, spec: str, failed: list[dict], report: dict) -> None:
             s["layout"] = "top"
             s["rect"] = list(graphics.place("top", tuple(s["face"]) if s.get("face") else None))
         x, y, w, h = s.get("rect") or graphics.LAYOUTS.get(s["layout"], graphics.LAYOUTS["top"])
-        try:
-            img = graphics.diagram(dspec, w - 2 * graphics.BORDER,
-                                   h - graphics.TITLE_H - graphics.BORDER - graphics.BORDER // 2)
-        except Exception as e:
-            ctx.log(f'#{s["index"]} diagram render failed: {e}')
+        img, why = _diagram_body(dspec, (x, y, w, h))
+        if img is None:                                                                  # DG4
+            ctx.log(f'#{s["index"]} fallback diagram for "{s["title"]}" not used - {why}')
+            audit.decision(f'#{s["index"]} fallback diagram', "none - window dropped", why, "DG4",
+                           spec=dspec, rect=[x, y, w, h])
             continue
         path = out_dir / f'{s["index"]:02d}_diagram.png'
         img.save(path)
@@ -148,6 +148,76 @@ def _diagram_retry(ctx, spec: str, failed: list[dict], report: dict) -> None:
         ctx.log(f'#{s["index"]} ✓ "{s["title"]}" diagram ({dspec.get("type")})')
         audit.decision(f'#{s["index"]} fallback diagram', dspec.get("type"),
                        "no image passed; this diagram passes the value rules", "CD1-CD6", spec=dspec)
+
+
+NO_FIT = "diagram does not fit its window"
+
+
+def _diagram_body(dspec: dict, rect) -> tuple:
+    """(window body, None) for a diagram in the window at `rect`, or (None, why) when it cannot
+    be shown there. Never raises (DG4): a diagram is dropped, it never fails the step."""
+    try:
+        _, _, w, h = rect
+        body = graphics.diagram(dspec, w - 2 * graphics.BORDER,
+                                h - graphics.TITLE_H - graphics.BORDER - graphics.BORDER // 2)
+    except Exception as e:
+        return None, f"diagram could not be drawn ({type(e).__name__}: {e})"
+    return body, (None if body is not None else NO_FIT)
+
+
+def _diagram_rect(s: dict) -> tuple:
+    """The window of a planned diagram (a diagram reads better in a window than full-bleed)."""
+    if s["layout"] == "full":
+        s["layout"] = "top"
+        s["rect"] = list(graphics.place("top", tuple(s["face"]) if s.get("face") else None))
+    return tuple(s.get("rect") or graphics.LAYOUTS.get(s["layout"], graphics.LAYOUTS["top"]))
+
+
+def _mark_unfit_diagrams(diagrams: list[dict]) -> None:
+    """slot["no_fit"] = why a planned diagram will not be shown in its window (else None), known
+    before the gaps are rescued so a diagram that is about to be dropped covers no time."""
+    for s in diagrams:
+        dspec = clean_diagram(s.get("spec"), s["spoken"])
+        s["no_fit"] = _diagram_body(dspec, _diagram_rect(s))[1] if dspec else None
+
+
+def _frame_diagrams(ctx, diagrams: list[dict], out_dir: Path, kept: list, dropped: list) -> None:
+    """Planned diagrams: real text drawn directly (checked by clean_diagram in the plan).
+    Invariant DG4: a diagram with nothing of value, or one that does not fit its window (the
+    face-avoiding placement can shrink a window to 40%), is dropped with an audit decision and a
+    log line; every other diagram is still shown and this never raises for a diagram."""
+    from .. import sources
+    for s in diagrams:
+        dspec = clean_diagram(s.get("spec"), s["spoken"])
+        if dspec is None:
+            dropped.append({"index": s["index"], "title": s["title"], "spoken": s["spoken"],
+                            "reason": "diagram had nothing of value"})
+            audit.decision(f'#{s["index"]} planned diagram "{s["title"]}"', "dropped",
+                           "nothing of value after re-checking against the speech", "CD1-CD6")
+            continue
+        x, y, w, h = _diagram_rect(s)
+        body, why = _diagram_body(dspec, (x, y, w, h))
+        if body is None:
+            dropped.append({"index": s["index"], "title": s["title"], "spoken": s["spoken"], "reason": why})
+            audit.decision(f'#{s["index"]} planned diagram "{s["title"]}"', "dropped", why, "DG4",
+                           spec=dspec, rect=[x, y, w, h])
+            ctx.log(f'#{s["index"]} dropped diagram "{s["title"]}" ({dspec.get("type")}) - {why} '
+                    f"(window {w}x{h})")
+            continue
+        audit.decision(f'#{s["index"]} planned diagram "{s["title"]}"', f"shown ({dspec.get('type')})",
+                       "planned by the model and passes the value rules", "CD1-CD6", spec=dspec)
+        layer = out_dir / f"{s['index']:02d}.png"
+        graphics.overlay_canvas(body, s["layout"], s["title"], (x, y, w, h)).save(layer)
+        # the window body as its own picture: the motion step animates `raw` (raw=None -> blank window)
+        (out_dir / "cand").mkdir(exist_ok=True)
+        raw = out_dir / "cand" / f"{s['index']:02d}_diagram.png"
+        body.save(raw)
+        kept.append({k: s.get(k) for k in ("index", "start", "end", "layout", "rect", "face", "kind",
+                                           "reason", "spoken")}
+                    | {"label": s["title"], "raw": ctx.project.rel(raw), "layer": ctx.project.rel(layer), "spec": dspec,
+                       "hash": sources.dhash(body), "source": "diagram", "license": "generated",
+                       "query": str(dspec)[:80]})
+        ctx.artifact(layer, f'{s["index"]:02d} {s["title"]} (diagram)')
 
 
 def _full_ok(c: dict, root: Path) -> tuple[bool, str]:
@@ -237,7 +307,8 @@ def _rescue_gaps(ctx, slots, terms, diagrams, dur: float, cfg: dict) -> None:
 
     def live():
         return ([(s["start"], s["end"]) for s in slots if s.get("pick")] + [(s["start"], s["end"]) for s in terms]
-                + [(s["start"], s["end"]) for s in diagrams if clean_diagram(s.get("spec"), s["spoken"])])
+                + [(s["start"], s["end"]) for s in diagrams
+                   if clean_diagram(s.get("spec"), s["spoken"]) and not s.get("no_fit")])
 
     for _ in range(len(slots)):
         holes = uncovered(live(), dur, limit)
@@ -456,6 +527,7 @@ def run(ctx) -> None:
     ctx.progress(0.9)
 
     # ---- never more than max_silence s with nothing on screen (UC1-UC4)
+    _mark_unfit_diagrams(diagrams)
     _rescue_gaps(ctx, slots, terms, diagrams, tl["duration"], cfg)
 
     # ---- frame the winners
@@ -512,35 +584,8 @@ def run(ctx) -> None:
                        "hash": sources.dhash(body), "source": "terminal", "license": "generated",
                        "query": "|".join(l["text"] for l in s.get("lines") or [])[:80]})
         ctx.artifact(layer, f'{s["index"]:02d} {s["title"]} (terminal)')
-    # ---- planned diagrams: real text drawn directly (checked by clean_diagram in the plan)
-    for s in diagrams:
-        dspec = clean_diagram(s.get("spec"), s["spoken"])
-        if dspec is None:
-            dropped.append({"index": s["index"], "title": s["title"], "spoken": s["spoken"],
-                            "reason": "diagram had nothing of value"})
-            audit.decision(f'#{s["index"]} planned diagram "{s["title"]}"', "dropped",
-                           "nothing of value after re-checking against the speech", "CD1-CD6")
-            continue
-        audit.decision(f'#{s["index"]} planned diagram "{s["title"]}"', f"shown ({dspec.get('type')})",
-                       "planned by the model and passes the value rules", "CD1-CD6", spec=dspec)
-        if s["layout"] == "full":
-            s["layout"] = "top"
-            s["rect"] = list(graphics.place("top", tuple(s["face"]) if s.get("face") else None))
-        x, y, w, h = s.get("rect") or graphics.LAYOUTS.get(s["layout"], graphics.LAYOUTS["top"])
-        body = graphics.diagram(dspec, w - 2 * graphics.BORDER,
-                                h - graphics.TITLE_H - graphics.BORDER - graphics.BORDER // 2)
-        layer = out_dir / f"{s['index']:02d}.png"
-        graphics.overlay_canvas(body, s["layout"], s["title"], (x, y, w, h)).save(layer)
-        # the window body as its own picture: the motion step animates `raw` (raw=None -> blank window)
-        (out_dir / "cand").mkdir(exist_ok=True)
-        raw = out_dir / "cand" / f"{s['index']:02d}_diagram.png"
-        body.save(raw)
-        kept.append({k: s.get(k) for k in ("index", "start", "end", "layout", "rect", "face", "kind",
-                                           "reason", "spoken")}
-                    | {"label": s["title"], "raw": ctx.project.rel(raw), "layer": ctx.project.rel(layer), "spec": dspec,
-                       "hash": sources.dhash(body), "source": "diagram", "license": "generated",
-                       "query": str(dspec)[:80]})
-        ctx.artifact(layer, f'{s["index"]:02d} {s["title"]} (diagram)')
+    # ---- planned diagrams: drawn directly; one that does not fit its window is dropped (DG4)
+    _frame_diagrams(ctx, diagrams, out_dir, kept, dropped)
     _hold_gaps(ctx, kept, tl["duration"], cfg)
     kept.sort(key=lambda r: r["start"])
 

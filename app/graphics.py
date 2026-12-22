@@ -64,8 +64,11 @@ def italic(layer: Image.Image, k: float = 0.2) -> Image.Image:
 # ------------------------------------------------------------------ windows
 
 def window(img: Image.Image, w: int, h: int, label: str) -> Image.Image:
-    """Retro OS window: title bar with rules + label, black border, hard drop shadow."""
+    """Retro OS window: title bar with rules + label, black border, hard drop shadow.
+    Invariant WN1: total - any w, h (clamped to >= 1) gives an image of (w + SHADOW, h + SHADOW);
+    a window too small to have a body is just the frame."""
     red, black, white = colors()
+    w, h = max(1, int(w)), max(1, int(h))
     out = Image.new("RGBA", (w + SHADOW, h + SHADOW), (0, 0, 0, 0))
     d = ImageDraw.Draw(out)
     d.rectangle([SHADOW, SHADOW, w + SHADOW - 1, h + SHADOW - 1], fill=black + (255,))
@@ -86,12 +89,16 @@ def window(img: Image.Image, w: int, h: int, label: str) -> Image.Image:
     for k, l in enumerate(lines):
         lw = d.textlength(l, font=f)
         d.text(((w - lw) / 2, top + k * lh), l, font=f, fill=black)
-    inner = cover(img, w - 2 * BORDER, h - TITLE_H - BORDER - BORDER // 2)
-    out.paste(inner, (BORDER, TITLE_H + BORDER // 2))
+    iw, ih = w - 2 * BORDER, h - TITLE_H - BORDER - BORDER // 2
+    if iw >= 1 and ih >= 1:
+        out.paste(cover(img, iw, ih), (BORDER, TITLE_H + BORDER // 2))
     return out
 
 
 def overlay_canvas(img: Image.Image, layout: str, label: str, rect=None) -> Image.Image:
+    """The full-frame transparent layer with `img` in its window at `rect` (or the layout's spot).
+    Invariant OC1: total - any rect (tiny, zero, negative, partly or wholly off the frame) gives
+    an image of exactly (W, H); the window is clipped to the frame."""
     canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     x, y, w, h = rect or LAYOUTS.get(layout, LAYOUTS["top"])
     if layout == "full":
@@ -104,7 +111,8 @@ def overlay_canvas(img: Image.Image, layout: str, label: str, rect=None) -> Imag
         d.rectangle([40, 120, 40 + tw + 40, 180], fill=black)
         d.text((60, 130), tag, font=f, fill=white)
     else:
-        canvas.alpha_composite(window(img, w, h, label), (x, y))
+        # the canvas is empty, so pasting equals compositing - and paste clips at the frame edge
+        canvas.paste(window(img, w, h, label), (int(x), int(y)))
     return canvas
 
 
@@ -193,7 +201,9 @@ def _wrap(words, f, max_w):
 def _fit(text: str, font_fn, max_w: int, max_lines: int, start: int, min_size: int = 16,
          max_h: int | None = None):
     """Largest font size where `text` wraps into <= max_lines lines that fit max_w AND max_h.
-    Never returns lines that overflow: at the minimum size, extra text is cut with '…'."""
+    Never returns lines that overflow: at the minimum size, extra text is cut with '…'.
+    Total for any box (F4): a box too narrow for even '…' gives empty lines, a box lower than
+    one line of min_size text still gives one line - callers that care check _room first."""
     words = str(text).split()
     size = max(start, min_size)
     while size >= min_size:
@@ -280,35 +290,219 @@ def draw_check(d, bx: float, by: float, box: float, fill) -> None:
     d.line(pts, fill=fill, width=max(5, int(box / 6.5)), joint="curve")
 
 
-def diagram(spec: dict, w: int, h: int) -> Image.Image:
-    """Poster-style diagram (real text, no AI): big_number | comparison | flow | list | mapping | checklist."""
+MIN_TEXT = 16                    # px: the smallest font _fit uses; below this nothing is readable
+MIN_TEXT_W = 3 * MIN_TEXT        # px: the narrowest box that still holds a few letters
+FLOW_GAPS = (40, 32, 24, 16)     # px between flow boxes: the planned gap first, then tighter
+
+
+class _NoFit(Exception):
+    """Raised inside _draw_diagram when the window is too small; diagram() turns it into None."""
+
+
+def _need(ok) -> None:
+    if not ok:
+        raise _NoFit()
+
+
+def _mono(size: int):
+    return mono(size)
+
+
+def _line_h(font_fn, size: int = MIN_TEXT) -> int:
+    asc, desc = font_fn(size).getmetrics()
+    return int((asc + desc) * 0.95)
+
+
+def _room(font_fn, max_w, max_h) -> bool:
+    """A box that holds at least one line of the smallest readable text."""
+    return max_w >= MIN_TEXT_W and max_h >= _line_h(font_fn)
+
+
+def _whole(text, font_fn, max_w, max_lines: int, max_h) -> bool:
+    """True when ALL of `text` shows (no '…') at the smallest readable size inside the box."""
+    if not _room(font_fn, max_w, max_h):
+        return False
+    f = font_fn(MIN_TEXT)
+    lines = _wrap(str(text).split(), f, max_w)
+    return (len(lines) <= max_lines and all(f.getlength(l) <= max_w for l in lines)
+            and len(lines) * _line_h(font_fn) <= max_h)
+
+
+def _box(d, size, xy, **kw) -> None:
+    """The only way a diagram draws a rectangle (invariant DG2): ordered corners, inside the
+    canvas - otherwise the diagram does not fit."""
+    x0, y0, x1, y1 = (int(v) for v in xy)
+    _need(0 <= x0 <= x1 <= size[0] - 1 and 0 <= y0 <= y1 <= size[1] - 1)
+    d.rectangle([x0, y0, x1, y1], **kw)
+
+
+def _num(x) -> float:
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return 0.0
+    return v if v == v and 0 <= v < float("inf") else 0.0
+
+
+def _dicts(xs, key: str) -> list[dict]:
+    return [x if isinstance(x, dict) else {key: x} for x in (xs or [])]
+
+
+def flow_layout(steps: list[str], w: int, h: int, pad: int) -> dict | None:
+    """Box geometry of a flow diagram in a w x h body, or None when it cannot be read there.
+
+    Candidates, in order: the orientation the shape asks for (stacked when the body is tall or
+    side-by-side boxes would be under 190 px wide) with gaps 40, 32, 24, 16; then the other
+    orientation with the same gaps. Every step is kept - a flow with a step missing says
+    something else.
+    Invariants (tests/test_diagram_fit.py):
+      FL1  the result is None or a candidate whose boxes all lie inside the body and whose text
+           area holds one line of MIN_TEXT px text (_room)
+      FL2  if some candidate shows every step in full at >= MIN_TEXT px (_whole), the first such
+           candidate is returned
+      FL3  otherwise the planned layout (first candidate) if it is readable - a long step is cut
+           with '…' there, as it always was - else None. A tightened layout is only ever used
+           when it shows everything: windows that drew before draw the same now
+    """
+    n = len(steps)
+    inner = w - 2 * pad
+    if n < 1 or inner < 1:
+        return None
+
+    def inset(gap):                 # text keeps 8 px from the box edge, 6 px once gaps are tightened
+        return 8 if gap == FLOW_GAPS[0] else 6
+
+    def stacked(gap):
+        bh = (h - 2 * pad - gap * (n - 1)) // n
+        return {"vertical": True, "gap": gap, "bw": inner, "bh": bh, "y": pad,
+                "tw": inner - 28, "th": bh - 2 * inset(gap), "lines": 2}
+
+    def side(gap):
+        bw = (inner - gap * (n - 1)) // n
+        bh = int(h * 0.5)
+        return {"vertical": False, "gap": gap, "bw": bw, "bh": bh, "y": (h - bh) // 2,
+                "tw": bw - 20, "th": bh - 2 * inset(gap) - 4, "lines": 3}
+
+    tall = h > w * 0.9 or (inner - FLOW_GAPS[0] * (n - 1)) / n < 190
+    cands = [f(g) for f in ((stacked, side) if tall else (side, stacked)) for g in FLOW_GAPS]
+    for c in cands:
+        if all(_whole(s, anton, c["tw"], c["lines"], c["th"]) for s in steps):
+            return c
+    return cands[0] if _room(anton, cands[0]["tw"], cands[0]["th"]) else None
+
+
+def diagram(spec: dict, w: int, h: int) -> Image.Image | None:
+    """Poster-style diagram (real text, no AI): big_number | comparison | flow | list | mapping |
+    checklist | quote, drawn as a w x h window body. Returns None when it does not fit.
+
+    The window rect comes from face-avoiding placement (place()), so the body can be as small as
+    168 x 111. A diagram that cannot be read there is not drawn at all: the caller drops it.
+    Before giving up the layout gets tighter: flow gaps shrink, then the flow turns the other
+    way (flow_layout); comparison / list / mapping leave their heading out (the window title
+    already names the diagram), mapping also tightens its row gap. The first layout that shows
+    every text in full wins; if none does, the planned one is used when it is readable (long
+    text is cut with '…' there, as before). A tightened layout is never used with cut text - a
+    small diagram of cut words tells the viewer nothing.
+    Invariants (tests/test_diagram_fit.py):
+      DG1  total: never raises, for any w, h (zero and negative too) and any spec
+           clean_diagram can return
+      DG2  every rectangle drawn has x0 <= x1, y0 <= y1 and lies inside the w x h canvas (_box)
+      DG3  the result is None or an image of exactly (w, h)
+      DG4  None means "does not fit": the planned layout cannot hold one line of MIN_TEXT px text
+           per box, no tightened layout shows every text in full, or a box would leave the canvas. overlay_check then drops that window with an audit
+           decision and carries on - a diagram never fails the step
+      DG5  nothing that drew before is lost: every clean spec fits the planned layouts at full
+           size (LAYOUTS, not "full")
+    """
+    try:
+        w, h = int(w), int(h)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(spec, dict) or w < 1 or h < 1:
+        return None
+    try:
+        return _draw_diagram(spec, w, h)
+    except _NoFit:
+        return None
+
+
+def _draw_diagram(spec: dict, w: int, h: int) -> Image.Image:
     red, black, white = colors()
-    img = Image.new("RGB", (w, h), white)
+    size = (w, h)
+    img = Image.new("RGB", size, white)
     d = ImageDraw.Draw(img)
     pad = max(24, w // 18)
     kind = spec.get("type", "big_number")
     inner = w - 2 * pad
+    _need(inner >= MIN_TEXT_W and h >= MIN_TEXT)
+    heading = str(spec.get("heading") or "").upper()
+
+    def head(font_fn, max_lines, start, max_h, after):
+        """(font, lines, y below the heading) - or None when the heading has no room."""
+        if not heading or not _room(font_fn, inner, max_h):
+            return None
+        f, lines = _fit(heading, font_fn, inner, max_lines, start, max_h=max_h)
+        return f, lines, pad + _line_h(font_fn, f.size) * len(lines) + after
+
+    def pick(options):
+        """(planned?, option) pairs, each option once. An option is a heading (or None) or a
+        tuple starting with one; the planned layout is the first - if it has the heading the spec
+        asks for (a heading with no room leaves only tightened layouts)."""
+        seen = []
+        for o in options:
+            if o not in seen:
+                seen.append(o)
+                hd = o[0] if isinstance(o, tuple) and len(o) == 2 else o
+                yield len(seen) == 1 and (hd is not None) == bool(heading), o
+
+    def choose(options, measure):
+        """measure(option) -> (geometry, readable, everything shown in full). Like flow_layout:
+        the first option that shows everything, else the planned one if readable, else no fit."""
+        fallback = None
+        for planned, o in pick(options):
+            geo, room, whole = measure(o)
+            if room and whole:
+                return geo
+            if planned and room:
+                fallback = geo
+        _need(fallback is not None)
+        return fallback
+
+    def draw_head(hd):
+        f, lines, _ = hd
+        lh = _line_h(lambda s: f, f.size)
+        for k, l in enumerate(lines):
+            d.text((pad, pad + k * lh), l, font=f, fill=black)
+
     if kind == "comparison":
-        items = (spec.get("items") or [])[:3] or [{"label": "A", "value": 1}, {"label": "B", "value": 2}]
-        vmax = max(float(i.get("value", 1) or 1) for i in items) or 1
-        y = pad
-        if spec.get("heading"):
-            y = _text_block(d, (pad, y), spec["heading"].upper(), lambda s: mono(s), inner, 1, 34, black,
-                            max_h=int(h * 0.18)) + 10
+        items = _dicts(spec.get("items"), "label")[:3] or [{"label": "A", "value": 1}, {"label": "B", "value": 2}]
+        vmax = max(_num(i.get("value", 1)) for i in items) or 1
         rows = len(items)
-        rh = (h - y - pad) // rows
+        texts = any(i.get("text") for i in items)
+
+        def measure(hd):
+            y = hd[2] if hd else pad
+            rh = (h - y - pad) // rows
+            bh = int(rh * 0.32)
+            return ((hd, y, rh),
+                    _room(anton, inner, int(rh * 0.46)) and bh >= (MIN_TEXT + 2 if texts else 8),
+                    all(_whole(str(i.get("label", "")).upper(), anton, inner, 1, int(rh * 0.46))
+                        and (not i.get("text") or _whole(i["text"], _mono, inner - 20, 1, bh)) for i in items))
+
+        hd, y, rh = choose((head(_mono, 1, 34, int(h * 0.18), 10), None), measure)
+        if hd:
+            draw_head(hd)
         for k, it in enumerate(items):
             ty = y + k * rh
             _text_block(d, (pad, ty), str(it.get("label", "")).upper(), anton, inner, 1, int(rh * 0.38), black,
                         max_h=int(rh * 0.46))
-            bw = int(inner * float(it.get("value", 0) or 0) / vmax)
+            bw = min(inner, int(inner * _num(it.get("value", 0)) / vmax))
             by = ty + int(rh * 0.48)
             bh = int(rh * 0.32)
-            d.rectangle([pad, by, pad + inner, by + bh], outline=black, width=4)
-            d.rectangle([pad, by, pad + max(bw, 8), by + bh], fill=red if k == rows - 1 else black)
+            _box(d, size, [pad, by, pad + inner, by + bh], outline=black, width=4)
+            _box(d, size, [pad, by, pad + max(bw, 8), by + bh], fill=red if k == rows - 1 else black)
             if it.get("text"):
-                f, tl = _fit(str(it["text"]), lambda sz: mono(sz), inner - 20, 1, max(16, int(bh * 0.5)),
-                             max_h=bh)
+                f, tl = _fit(str(it["text"]), _mono, inner - 20, 1, max(16, int(bh * 0.5)), max_h=bh)
                 label_w = f.getlength(tl[0]) if tl else 0
                 inside = bw >= label_w + 30                 # label fits on the filled bar
                 tx = pad + 10 if inside else pad + max(bw, 8) + 12
@@ -319,43 +513,47 @@ def diagram(spec: dict, w: int, h: int) -> Image.Image:
     elif kind == "flow":
         steps = [str(s).upper() for s in (spec.get("steps") or [])[:4]] or ["IN", "OUT"]
         n = len(steps)
-        gap = 40
-        vertical = h > w * 0.9 or (w - 2 * pad - gap * (n - 1)) / n < 190
-        if vertical:
-            bh = (h - 2 * pad - gap * (n - 1)) // n
-            for k, s in enumerate(steps):
-                y = pad + k * (bh + gap)
-                d.rectangle([pad + 8, y + 8, w - pad + 8, y + bh + 8], fill=black)
-                d.rectangle([pad, y, w - pad, y + bh], fill=red if k == n - 1 else white, outline=black, width=5)
-                _text_block(d, (pad + 14, y + 8), s, anton, inner - 28, 2, int(bh * 0.6),
-                            white if k == n - 1 else black, center=True, max_h=bh - 16, vcenter=True)
+        lay = flow_layout(steps, w, h, pad)
+        _need(lay is not None)
+        gap, bw, bh, y0 = lay["gap"], lay["bw"], lay["bh"], lay["y"]
+        tip = min(16, gap * 2 // 5)                     # half-width of the arrow head
+        for k, s in enumerate(steps):
+            ink = white if k == n - 1 else black
+            if lay["vertical"]:
+                x, y = pad, y0 + k * (bh + gap)
+            else:
+                x, y = pad + k * (bw + gap), y0
+            _box(d, size, [x + 8, y + 8, x + bw + 8, y + bh + 8], fill=black)
+            _box(d, size, [x, y, x + bw, y + bh], fill=red if k == n - 1 else white, outline=black, width=5)
+            if lay["vertical"]:
+                _text_block(d, (x + 14, y + (bh - lay["th"]) // 2), s, anton, lay["tw"], 2, int(bh * 0.6), ink,
+                            center=True, max_h=lay["th"], vcenter=True)
                 if k < n - 1:
                     cx = w // 2
-                    d.polygon([(cx - 16, y + bh + 10), (cx + 16, y + bh + 10), (cx, y + bh + gap - 4)], fill=black)
-        else:
-            bw = (w - 2 * pad - gap * (n - 1)) // n
-            bh = int(h * 0.5)
-            y = (h - bh) // 2
-            for k, s in enumerate(steps):
-                x = pad + k * (bw + gap)
-                d.rectangle([x + 8, y + 8, x + bw + 8, y + bh + 8], fill=black)
-                d.rectangle([x, y, x + bw, y + bh], fill=red if k == n - 1 else white, outline=black, width=5)
-                _text_block(d, (x + 10, y + 10), s, anton, bw - 20, 3, int(bh * 0.3),
-                            white if k == n - 1 else black, center=True, max_h=bh - 20, vcenter=True)
+                    d.polygon([(cx - tip, y + bh + min(10, gap // 3)), (cx + tip, y + bh + min(10, gap // 3)),
+                               (cx, y + bh + gap - min(4, gap // 8))], fill=black)
+            else:
+                _text_block(d, (x + 10, y + (bh - lay["th"]) // 2), s, anton, lay["tw"], 3, int(bh * 0.3), ink,
+                            center=True, max_h=lay["th"], vcenter=True)
                 if k < n - 1:
                     ax = x + bw + 6
-                    d.polygon([(ax, h // 2 - 14), (ax, h // 2 + 14), (ax + gap - 10, h // 2)], fill=black)
+                    d.polygon([(ax, h // 2 - tip + 2), (ax, h // 2 + tip - 2), (ax + gap - 10, h // 2)], fill=black)
     elif kind == "list":
-        items = (spec.get("items") or [])[:4] or [{"text": spec.get("heading", ""), "ok": True}]
-        y = pad
-        if spec.get("heading"):
-            y = _text_block(d, (pad, y), spec["heading"].upper(), anton, inner, 2, int(h * 0.14), black,
-                            max_h=int(h * 0.3)) + 14
-        rh = (h - y - pad) // len(items)
+        items = _dicts(spec.get("items"), "text")[:4] or [{"text": spec.get("heading", ""), "ok": True}]
+
+        def measure(hd):
+            y = hd[2] if hd else pad
+            rh = (h - y - pad) // len(items)
+            box = int(min(rh * 0.55, 60))
+            return ((hd, y, rh, box), box >= 14 and _room(_mono, inner - box - 20, rh - 6),
+                    all(_whole(i.get("text", ""), _mono, inner - box - 20, 2, rh - 6) for i in items))
+
+        hd, y, rh, box = choose((head(anton, 2, int(h * 0.14), int(h * 0.3), 14), None), measure)
+        if hd:
+            draw_head(hd)
         for k, it in enumerate(items):
             ty = y + k * rh
-            box = int(min(rh * 0.55, 60))
-            d.rectangle([pad, ty, pad + box, ty + box], outline=black, width=4)
+            _box(d, size, [pad, ty, pad + box, ty + box], outline=black, width=4)
             m = box * 0.22
             if it.get("ok", True):   # drawn check mark (font has no ✓ glyph)
                 d.line([(pad + m, ty + box * 0.52), (pad + box * 0.42, ty + box - m),
@@ -363,71 +561,96 @@ def diagram(spec: dict, w: int, h: int) -> Image.Image:
             else:
                 d.line([(pad + m, ty + m), (pad + box - m, ty + box - m)], fill=red, width=max(4, box // 9))
                 d.line([(pad + m, ty + box - m), (pad + box - m, ty + m)], fill=red, width=max(4, box // 9))
-            _text_block(d, (pad + box + 20, ty), str(it.get("text", "")), lambda s: mono(s),
+            _text_block(d, (pad + box + 20, ty), str(it.get("text", "")), _mono,
                         inner - box - 20, 2, int(box * 0.75), black, max_h=rh - 6)
     elif kind == "checklist":               # black boxes + text, red checks (animated in motion.js)
+        # the animated window lays the same spec out with checklist_layout, so nothing is left
+        # out here: it fits as planned or not at all
         lay = checklist_layout(spec, w, h)
         hd = lay["heading"]
+        _need(lay["rows"])
+        _need(hd is None or hd["y"] + hd["lh"] * len(hd["lines"]) <= lay["rows"][0]["y"])
+        for r in lay["rows"]:
+            _need(r["y"] + r["h"] <= h and r["box"] >= 14 and w - pad - r["tx"] >= MIN_TEXT_W
+                  and r["lh"] * len(r["lines"]) <= r["h"] + 1)
         if hd:
             f = anton(hd["px"])
             for k, l in enumerate(hd["lines"]):
                 d.text((hd["x"], hd["y"] + k * hd["lh"]), l, font=f, fill=black)
         for r in lay["rows"]:
             b = r["box"]
-            d.rectangle([r["bx"], r["by"], r["bx"] + b, r["by"] + b], outline=black, width=max(4, b // 12))
+            _box(d, size, [r["bx"], r["by"], r["bx"] + b, r["by"] + b], outline=black, width=max(4, b // 12))
             f = anton(r["px"])
             for k, l in enumerate(r["lines"]):
                 d.text((r["tx"], r["ty"] + k * r["lh"]), l, font=f, fill=black)
             draw_check(d, r["bx"], r["by"], b, red)
     elif kind == "mapping":                 # an analogy / definition: THIS -> THAT, one row each
-        rows = (spec.get("rows") or [])[:4] or [{"from": "A", "to": "B"}]
-        y = pad
-        if spec.get("heading"):
-            y = _text_block(d, (pad, y), str(spec["heading"]).upper(), anton, inner, 2, int(h * 0.12), black,
-                            max_h=int(h * 0.26)) + 12
+        rows = _dicts(spec.get("rows"), "from")[:4] or [{"from": "A", "to": "B"}]
         n = len(rows)
-        gap = 14
-        rh = max(30, (h - y - pad - gap * (n - 1)) // n)
         aw = max(36, inner // 9)                       # arrow column
         bw = (inner - aw) // 2
+
+        def measure(o):
+            hd, gap = o
+            y = hd[2] if hd else pad
+            rh = (h - y - pad - gap * (n - 1)) // n
+            return ((hd, y, gap, rh), _room(anton, bw - 16, rh - 8),
+                    all(_whole(str(r.get(k, "")).upper(), anton, bw - 16, 2, rh - 8)
+                        for r in rows for k in ("from", "to")))
+
+        hd, y, gap, rh = choose([(hd, gap) for hd in (head(anton, 2, int(h * 0.12), int(h * 0.26), 12), None)
+                                 for gap in (14, 8)], measure)
+        if hd:
+            draw_head(hd)
         for k, r in enumerate(rows):
             ty = y + k * (rh + gap)
             for col, (txt, fill, ink) in enumerate(((r.get("from", ""), white, black), (r.get("to", ""), red, white))):
                 bx = pad + col * (bw + aw)
-                d.rectangle([bx + 6, ty + 6, bx + bw + 6, ty + rh + 6], fill=black)
-                d.rectangle([bx, ty, bx + bw, ty + rh], fill=fill, outline=black, width=4)
+                _box(d, size, [bx + 6, ty + 6, bx + bw + 6, ty + rh + 6], fill=black)
+                _box(d, size, [bx, ty, bx + bw, ty + rh], fill=fill, outline=black, width=4)
                 _text_block(d, (bx + 8, ty + 4), str(txt).upper(), anton, bw - 16, 2, int(rh * 0.5), ink,
                             center=True, max_h=rh - 8, vcenter=True)
             ax, cy = pad + bw + 8, ty + rh // 2
             d.polygon([(ax, cy - 12), (ax, cy + 12), (ax + aw - 16, cy)], fill=black)
     elif kind == "quote":
         y = pad
-        y = _text_block(d, (pad, y), str(spec.get("heading", "")).upper(), anton, inner, 2,
-                        int(min(h * 0.17, 130)), red, max_h=int(h * 0.4)) + 16
+        if heading:
+            _need(_room(anton, inner, int(h * 0.4)))
+            y = _text_block(d, (pad, y), heading, anton, inner, 2,
+                            int(min(h * 0.17, 130)), red, max_h=int(h * 0.4)) + 16
+        _need(_room(_mono, inner - 28, h - pad - y))
         quote = f'"{spec.get("text", "")}"'
-        size = int(min(h * 0.08, 48))
-        while size > 16:                    # shrink until the quote fits the space left
-            f, lines = _fit(quote, lambda sz: mono(sz), inner - 28, 5, size)
+        size_px = int(min(h * 0.08, 48))
+        while size_px > 16:                 # shrink until the quote fits the space left
+            f, lines = _fit(quote, _mono, inner - 28, 5, size_px)
             asc, desc = f.getmetrics()
             if y + len(lines) * (asc + desc) <= h - pad:
                 break
-            size -= 3
-        d.rectangle([pad, y, pad + 8, h - pad], fill=black)
-        _text_block(d, (pad + 28, y), quote, lambda sz: mono(sz), inner - 28, 5, size, black, max_h=h - pad - y)
+            size_px -= 3
+        _box(d, size, [pad, y, pad + 8, h - pad], fill=black)
+        _text_block(d, (pad + 28, y), quote, _mono, inner - 28, 5, size_px, black, max_h=h - pad - y)
     else:  # big_number
         value = str(spec.get("value", "?"))
         y = pad
-        f, _ = _fit(value, anton, inner - int(h * 0.1), 1, int(h * 0.45), max_h=int(h * 0.5))
+        num_w = inner - int(h * 0.1)
+        _need(_room(anton, num_w, int(h * 0.5)))
+        f, _ = _fit(value, anton, num_w, 1, int(h * 0.45), max_h=int(h * 0.5))
+        _need(f.getlength(value) <= num_w)              # the number itself is never cut
         layer = Image.new("RGBA", (int(f.getlength(value)) + 20, f.size + 30), (0, 0, 0, 0))
         ImageDraw.Draw(layer).text((0, 0), value, font=f, fill=red)
         layer = italic(layer)
         img.paste(layer, ((w - layer.width) // 2, y), layer)
         y += layer.height
-        y = _text_block(d, (pad, y), str(spec.get("unit", "")).upper(), anton, inner, 1, int(h * 0.16), black,
-                        center=True, max_h=int(h * 0.18)) + 8
-        if spec.get("note"):
-            _text_block(d, (pad, y), "> " + str(spec["note"]) + " _", lambda s: mono(s), inner, 2,
-                        int(h * 0.07), black, center=True, max_h=max(20, h - pad - y))
+        _need(y <= h)
+        if spec.get("unit"):
+            unit_h = min(max(int(h * 0.18), _line_h(anton)), h - y)
+            _need(_room(anton, inner, unit_h))
+            y = _text_block(d, (pad, y), str(spec["unit"]).upper(), anton, inner, 1, int(h * 0.16), black,
+                            center=True, max_h=unit_h)
+        y += 8
+        if spec.get("note") and _room(_mono, inner, h - pad - y):     # the note is extra: no room, no note
+            _text_block(d, (pad, y), "> " + str(spec["note"]) + " _", _mono, inner, 2,
+                        int(h * 0.07), black, center=True, max_h=h - pad - y)
     return img
 
 

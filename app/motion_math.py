@@ -104,15 +104,16 @@ def envelope(duration: float, enter: float = 0.35, exit: float = 0.18) -> tuple[
 def pick_enters(layouts: Sequence[str], seed: int = 0) -> list[str]:
     """Entrance animation per overlay (in time order).
     Invariants:
-      PE1  len(out) == len(layouts) and every value is in ENTER_STYLES + ["zoom"]
-      PE2  full-screen cutaways always 'zoom', windows never 'zoom'
+      PE1  len(out) == len(layouts) and every value is in ENTER_STYLES + ["zoom", "panel"]
+      PE2  full-screen cutaways always 'zoom', split panels always 'panel' (the panel does not
+           move: its content is revealed), windows never 'zoom' or 'panel'
       PE3  two consecutive windows never share an entrance (variety)
     """
     out: list[str] = []
     prev = None
     for i, lay in enumerate(layouts):
-        if lay == "full":
-            out.append("zoom")
+        if lay in ("full", "split"):
+            out.append("zoom" if lay == "full" else "panel")
             continue
         k = (i * 7 + seed) % len(ENTER_STYLES)
         style = ENTER_STYLES[k]
@@ -156,6 +157,15 @@ def fit_font(text_len: int, base: float, max_w: float, char_w: float, min_size: 
 # --------------------------------------------------------------------------- terminal inserts
 
 MONO_ADVANCE = 0.6   # JetBrains Mono: every glyph is 600/1000 em wide
+
+
+TERM_FONT = (32, 56)   # px: a terminal's text is never smaller than 32 (TX1); up to 56 in a wide body (split panel)
+
+
+def term_font(body_w: float, pad_px: float) -> int:
+    """Font size of a terminal whose body is body_w px wide: about 24 columns' worth, kept
+    readable. Invariant TF1: TERM_FONT[0] <= size <= TERM_FONT[1], non-decreasing in body_w."""
+    return max(TERM_FONT[0], min(TERM_FONT[1], int((body_w - 2 * pad_px) / (MONO_ADVANCE * 24))))
 
 
 def term_cols(width_px: float, font_px: float, pad_px: float) -> int:
@@ -256,15 +266,22 @@ def typed_chars(line: dict, t: float) -> int:
 
 
 # --------------------------------------------------------------------------- window titles
-# The title bar is 48 px tall (graphics.TITLE_H; 42 px inside its bottom rule). A title is never
-# cut off: it shrinks first, then breaks onto two lines, then shrinks further. JetBrains Mono is
-# monospaced: every glyph advances 0.6 em (measured: 0.5998-0.6003), TITLE_CHAR_W adds headroom.
+# The title bar is TITLE_H px tall (the one definition: graphics.py, motion.py and motion.css's
+# --title-h use it; TITLE_INNER_H px inside its bottom rule). A title is never cut off: it shrinks
+# first, then breaks onto two lines, then shrinks further. JetBrains Mono is monospaced: every
+# glyph advances 0.6 em (measured: 0.5998-0.6003), TITLE_CHAR_W adds headroom.
+# Readable (TX1): a real title is drawn at >= TITLE_MIN px in every window the layout rules allow
+# (>= TITLE_MIN_WIN px wide) - the bar is tall enough for two lines of that size.
 
+TITLE_H = 72
 TITLE_CHAR_W = 0.602
-TITLE_INNER_H = 42
+TITLE_INNER_H = TITLE_H - 6
 TITLE_LINE_H = 1.05
-TITLE_ONE_LINE = (24,)      # max size on one line
-TITLE_TWO_LINE = 19         # max size on two lines: 2 * 19 * 1.05 <= 42
+TITLE_ONE_LINE = (38,)      # max size on one line
+TITLE_TWO_LINE = 30         # max size on two lines: 2 * 30 * 1.05 <= 66
+TITLE_MIN = 28              # px: the smallest size a real title is drawn at (FT6)
+TITLE_MIN_WIN = 594         # px: the narrowest window (graphics.RD_W[0])
+TITLE_WORD = 26             # the longest word that fits one line of TITLE_MIN px text in that window
 
 
 def title_space(win_w: float) -> float:
@@ -290,9 +307,14 @@ def fit_title(text: str, win_w: float) -> tuple[int, list[str]]:
     Invariants:
       FT1  every line fits: len(line) * TITLE_CHAR_W * size <= title_space(win_w)
       FT2  nothing is dropped: " ".join(lines) == the normalised upper-case title
-      FT3  1 <= len(lines) <= 2, and the lines fit the bar: len(lines)*size*TITLE_LINE_H <= 42
-      FT4  1 <= size <= 24; the layout (one or two lines) with the bigger font wins, ties -> one
-      FT5  monotone: a wider window never gets a smaller font for the same title"""
+      FT3  1 <= len(lines) <= 2, and the lines fit the bar:
+           len(lines) * size * TITLE_LINE_H <= TITLE_INNER_H
+      FT4  1 <= size <= 38; the layout (one or two lines) with the bigger font wins, ties -> one
+      FT5  monotone: a wider window never gets a smaller font for the same title
+      FT6  readable (TX1): size >= TITLE_MIN (28 px) in every window >= TITLE_MIN_WIN px wide, for
+           a title of at most 28 characters whose words are at most TITLE_WORD characters long -
+           what overlay_rules.short_title returns for anything but a single monster word (that
+           word is still shown whole, smaller: FT2 comes first)"""
     t = " ".join(str(text).upper().split())
     if not t:
         return TITLE_ONE_LINE[0], [""]

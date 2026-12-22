@@ -47,9 +47,13 @@
   // ------------------------------------------------------------------ retro window shell
   function windowShell(item, stage, extraCls) {
     var r = item.rect;
-    var win = el("div", "rs-win" + (extraCls ? " " + extraCls : ""), stage);
+    var win = el("div", "rs-win" + (extraCls ? " " + extraCls : "") + (item.split ? " split" : ""), stage);
     win.style.left = r[0] + "px"; win.style.top = r[1] + "px";
     win.style.width = r[2] + "px"; win.style.height = r[3] + "px";
+    if (item.split) {            // black from the top of the frame down to the panel's title bar
+      var band = el("div", "band", win);
+      band.style.top = -r[1] + "px"; band.style.height = r[1] + "px";
+    }
     var frame = el("div", "frame", win);
     var bar = el("div", "bar", frame);
     el("div", "box", bar);
@@ -111,6 +115,18 @@
     }
   }
 
+  // A window flies in and out. A split panel does neither: it is there, opaque and with its
+  // content, from the first frame to the last (the speaker is moved down behind it for exactly
+  // those frames, and a panel that is still empty would be a blank window). Only its title types
+  // itself and the picture pushes in a little; checklists tick and terminals type as always.
+  function arrive(w, item, rnd, stage, picture) {
+    if (!item.split) { enter(w.win, item, rnd, stage); exit(w.win, item); return; }
+    // not tl.set(..., 0): a paused timeline sought to 0 does not run a set at 0, and frame 0 of
+    // the clip would be empty - one frame of black above the speaker who has already moved down
+    gsap.set(w.win, { visibility: "visible" });
+    tl.set(w.win, { visibility: "hidden" }, item.duration);
+  }
+
   function exit(win, item) {
     var D = item.duration, d = item.exit_d;
     if (d > 0) {
@@ -126,8 +142,7 @@
     // slow push-in keeps a still picture alive
     tl.fromTo(picture, { scale: 1.0 }, { scale: 1.07, duration: item.duration, ease: "none" }, 0);
     typeLabel(w.label, item.label, item.enter_d * 0.5, Math.min(0.45, item.duration * 0.2), item.title_px);
-    enter(w.win, item, rnd, stage);
-    exit(w.win, item);
+    arrive(w, item, rnd, stage, picture);
   }
 
   // checklist template: black boxes + text, red ticks drawn into the boxes one by one.
@@ -170,8 +185,7 @@
       tl.to(b, { scale: 1, duration: d * 0.6, ease: "back.out(3)" }, t[0] + d);
     });
     typeLabel(w.label, item.label, item.enter_d * 0.5, Math.min(0.45, item.duration * 0.2), item.title_px);
-    enter(w.win, item, rnd, stage);
-    exit(w.win, item);
+    arrive(w, item, rnd, stage, null);
   }
 
   function buildTerminal(item, stage, rnd) {
@@ -204,20 +218,27 @@
       rows.forEach(function (row) { var k = row.querySelector(".rs-caret"); if (k) k.remove(); });
       if (lastShown >= 0 && caretOn(t)) el("span", "rs-caret", rows[lastShown], "_");
     });
-    enter(w.win, item, rnd, stage);
-    exit(w.win, item);
+    arrive(w, item, rnd, stage, null);
   }
 
   function buildFull(item, stage) {
     var box = el("div", "rs-full", stage);
     var picture = img(item.image, box);
     var flash = el("div", "flash", box);
-    var tag = el("div", "tag", box);
     var D = item.duration, d = item.enter_d;
     tl.set(box, { visibility: "visible" }, 0);
+    tl.fromTo(flash, { opacity: 0.7 }, { opacity: 0, duration: Math.min(0.15, D * 0.1) }, 0);
+    if (item.plain) {
+      // a full-screen diagram: a finished picture with its own title bar. A short, slight push
+      // from the middle, then still - its text is never cropped for longer than the entrance.
+      picture.style.transformOrigin = "50% 50%";
+      tl.fromTo(picture, { scale: 1.05 }, { scale: 1.0, duration: Math.max(d * 1.6, 0.01), ease: "expo.out" }, 0);
+      tl.set(box, { visibility: "hidden" }, D);
+      return;
+    }
+    var tag = el("div", "tag", box);
     tl.fromTo(picture, { scale: 1.22 }, { scale: 1.04, duration: Math.max(d * 1.6, 0.01), ease: "expo.out" }, 0);
     tl.to(picture, { scale: 1.0, duration: Math.max(D - d * 1.6, 0.01), ease: "none" }, d * 1.6);
-    tl.fromTo(flash, { opacity: 0.7 }, { opacity: 0, duration: Math.min(0.15, D * 0.1) }, 0);
     tl.fromTo(tag, { x: -600 }, { x: 0, duration: Math.max(d, 0.01), ease: "expo.out" }, d * 0.4);
     var text = "> " + String(item.label || "").replace(/\n/g, " ").toUpperCase() + " ";
     hooks.push(function (t) {

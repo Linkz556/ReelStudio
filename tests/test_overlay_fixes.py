@@ -1,5 +1,7 @@
 """Property tests for the 2026-12-17 overlay fixes: window titles are never cut off (FT, ST),
 a window is never animated empty (BB, LB, window_picture). No browser, no GPU.
+2026-12-22 (docs/overlay-readability-plan.md): titles are also READABLE - at least 28 px, on two
+lines in a taller bar when need be (FT6, TX1); FT3 and FT4 were rewritten for the 72 px bar.
 
 Run:  .venv/bin/python -m pytest -q tests/test_overlay_fixes.py
 """
@@ -9,15 +11,17 @@ from hypothesis import given, settings, strategies as st
 from PIL import Image
 
 from app.graphics import TITLE_H, mono, overlay_canvas
+from app.graphics import window as graphics_window
 from app.motion import body_box, looks_blank, window_picture
-from app.motion_math import TITLE_CHAR_W, TITLE_INNER_H, TITLE_LINE_H, fit_title, title_space
+from app.motion_math import (TITLE_CHAR_W, TITLE_INNER_H, TITLE_LINE_H, TITLE_MIN, TITLE_MIN_WIN, TITLE_WORD,
+                             fit_title, title_space)
 from app.overlay_rules import short_title
 
 word_s = st.text(st.sampled_from("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-=:'"), min_size=1, max_size=40)
 raw_title_s = st.lists(word_s, min_size=0, max_size=12).map(" ".join)
-# what reaches fit_title in the pipeline: short_title() output, in windows >= 450 px (graphics.LAYOUTS)
+# what reaches fit_title in the pipeline: short_title() output, in windows >= 594 px (graphics.RD_W)
 title_s = raw_title_s.map(short_title)
-width_s = st.integers(450, 1080)
+width_s = st.integers(TITLE_MIN_WIN, 1080)
 
 
 # --------------------------------------------------------------------------- fit_title (FT1-FT5)
@@ -29,17 +33,46 @@ def test_fit_title_never_cut(text, w):
     norm = " ".join(text.upper().split())
     assert " ".join(lines) == norm                                              # FT2
     assert 1 <= len(lines) <= 2                                                 # FT3
-    assert 1 <= size <= 24                                                      # FT4
+    assert 1 <= size <= 38                                                      # FT4
     assert len(lines) * size * TITLE_LINE_H <= TITLE_INNER_H + 1e-9             # FT3
     for line in lines:
         assert len(line) * TITLE_CHAR_W * size <= title_space(w) + 1e-9        # FT1
 
 
-@settings(max_examples=300)
-@given(title_s.filter(lambda t: len(t) <= 28), width_s)
-def test_fit_title_readable(text, w):
-    """Any real title (<= 28 chars, whole words) is drawn at >= 17 px - readable on a phone."""
-    assert fit_title(text, w)[0] >= 17
+@settings(max_examples=400)
+@given(title_s.filter(lambda t: len(t) <= 28 and all(len(x) <= TITLE_WORD for x in t.split())), width_s)
+def test_fit_title_readable_FT6(text, w):
+    """TX1: any real title (<= 28 chars, words of at most 26 letters) is drawn at >= 28 px in every
+    window the layout rules allow - on two lines when one would be smaller."""
+    size, lines = fit_title(text, w)
+    assert size >= TITLE_MIN == 28
+
+
+def test_title_bar_is_one_height_everywhere():
+    """The bar's height has ONE definition (motion_math.TITLE_H); graphics, motion and the
+    stylesheet of the animated windows all use it, and two lines of the smallest title fit."""
+    import re
+    from app import graphics, motion, motion_math
+    from app.core import ASSETS
+    assert graphics.TITLE_H == motion.TITLE_H == motion_math.TITLE_H == 72
+    css = (ASSETS / "motion" / "motion.css").read_text(encoding="utf-8")
+    assert re.search(r"--title-h:\s*(\d+)px", css).group(1) == str(motion_math.TITLE_H)
+    assert 2 * TITLE_MIN * TITLE_LINE_H <= TITLE_INNER_H == motion_math.TITLE_H - graphics.BORDER
+    assert 2 * motion_math.TITLE_TWO_LINE * TITLE_LINE_H <= TITLE_INNER_H
+    assert int(title_space(TITLE_MIN_WIN) / (TITLE_CHAR_W * TITLE_WORD)) >= TITLE_MIN
+
+
+def test_still_window_draws_its_title_inside_the_bar():
+    """The PNG window: every title pixel lies inside the bar, above the body, whatever the title."""
+    for label in ("A", "CONTEXT ENGINE", "AUTOMATION POTENTIAL", "PRE-MODEL SANITIZATION STEP"):
+        body = Image.new("RGB", (10, 10), (229, 57, 53))
+        win = graphics_window(body, 594, 360, label).convert("RGB")
+        bar = win.crop((6, 6, 588, TITLE_H - 3))
+        assert bar.getextrema() != ((255, 255), (255, 255), (255, 255))          # something is written in it
+        size, lines = fit_title(label, 594)
+        assert size >= TITLE_MIN
+        # the body starts right under the bar: its first row is the picture, not the title
+        assert win.getpixel((297, TITLE_H + 4)) == (229, 57, 53)
 
 
 @settings(max_examples=300)
@@ -154,11 +187,19 @@ def test_clean_checklist(items):
 @given(st.lists(st.lists(st.sampled_from(["CHECK", "YOUR", "VRAM", "QUANTIZATION", "4-BIT", "TOKENS",
                                           "PER", "SECOND", "CONTEXT", "WINDOW"]), min_size=1, max_size=5)
                 .map(" ".join), min_size=2, max_size=5),
-       st.sampled_from([(40, 160, 500, 470), (30, 760, 450, 420), (80, 150, 920, 620)]))
+       st.sampled_from([(40, 160, 640, 480), (30, 800, 640, 440), (81, 150, 918, 560), (0, 120, 1080, 580),
+                        (243, 120, 594, 360), (20, 120, 1040, 1120)]))
 def test_checklist_text_fits(texts, rect):
-    """Every line of a checklist stays inside the window body and never runs into the next row."""
+    """Every line of a checklist stays inside the window body and never runs into the next row -
+    and when the layout says it shows everything (TX1), every line is at least 36 px."""
     _, _, w, h = _bb(rect)
     lay = checklist_layout({"heading": "BEFORE YOU START", "items": [{"text": t} for t in texts]}, w, h)
+    if not lay["whole"]:                 # does not fit this body: not drawn (the caller goes larger)
+        assert diagram({"type": "checklist", "heading": "BEFORE YOU START",
+                        "items": [{"text": t} for t in texts]}, w, h) is None
+        return
+    assert lay["heading"]["px"] >= 36 and all(r["px"] >= 36 for r in lay["rows"])
+    assert " ".join(l for r in lay["rows"] for l in r["lines"]) == " ".join(texts)     # nothing cut
     for r in lay["rows"]:
         f = anton(r["px"])
         assert all(r["tx"] + f.getlength(l) <= w for l in r["lines"])
@@ -169,7 +210,7 @@ def test_checklist_text_fits(texts, rect):
 
 def test_checklist_motion_item():
     spec = {"type": "checklist", "items": [{"text": "A"}, {"text": "B"}, {"text": "C"}]}
-    o = {"index": 0, "start": 1, "end": 4, "layout": "top_left", "rect": [40, 160, 500, 470],
+    o = {"index": 0, "start": 1, "end": 4, "layout": "top_left", "rect": [40, 160, 640, 480],
          "kind": "diagram", "spec": spec, "label": "STEPS"}
     it = overlay_item(o, "pop", None, 30, frames=90)
     assert it["type"] == "checklist" and len(it["checks"]) == 3

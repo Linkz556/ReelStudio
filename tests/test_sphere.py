@@ -279,24 +279,54 @@ def test_voice_similarities_are_listed_per_pair_of_speakers():
     assert voice_similarities(E, [None] * 5) == "only one voice"
 
 
-# ------------------------------------------------------------------ MR1: where the mouth patch is cut
+# ------------------------------------------------------------------ FB1, MC1-MC2: the mouth of a face
 
 @given(st.one_of(st.floats(-1e6, 1e6), st.just(float("nan"))))
-def test_mouth_rows_MR1_always_the_same_height_and_inside_the_strip(mouth_at):
+def test_face_boxes_FB1_inside_the_picture_whatever_the_detector_says(mouth_at):
     from app.steps import reframe as r
-    top, bottom = r.mouth_rows(mouth_at)
-    assert 0 <= top < bottom <= r.STRIP_ROWS
-    assert bottom - top == round(r.MOUTH_HIGH * r.STRIP_ROWS / (r.STRIP_BOTTOM - r.STRIP_TOP))
+    mouth, upper = r.face_boxes(mouth_at)
+    for top, bottom, left, right in (mouth, upper):
+        assert 0 <= top <= r.FACE and 0 <= bottom <= r.FACE and 0 <= left < right <= r.FACE
+    assert upper[1] <= max((mouth[0] + mouth[1]) / 2, 10)
 
 
 @given(st.floats(0.62, 0.80))
-def test_mouth_rows_MR1_centred_a_little_below_the_mouth_corners(mouth_at):
+def test_face_boxes_the_mouth_window_sits_a_little_below_the_mouth_corners(mouth_at):
     from app.steps import reframe as r
-    top, bottom = r.mouth_rows(mouth_at)
-    per_box = r.STRIP_ROWS / (r.STRIP_BOTTOM - r.STRIP_TOP)
-    centre = r.STRIP_TOP + (top + bottom) / 2 / per_box              # as a share of the face box
-    assert abs(centre - (mouth_at + r.JAW)) <= 1 / per_box
-    assert r.mouth_rows(mouth_at + 0.05)[0] >= top                    # a lower mouth never moves the patch up
+    mouth, upper = r.face_boxes(mouth_at)
+    box = r.FACE_BOX * r.FACE_TALL
+    centre = ((mouth[0] + mouth[1]) / 2 - (r.FACE / 2 - box / 2)) / box       # as a share of the face box
+    assert abs(centre - (mouth_at + r.JAW)) <= 1.5 / box
+    assert mouth[1] - mouth[0] >= 8 and upper[1] - upper[0] >= 8 and upper[1] <= mouth[0] + 8
+    assert r.face_boxes(mouth_at + 0.05)[0][0] >= mouth[0]                      # a lower mouth never moves it up
+
+
+@given(st.integers(0, 2 ** 31), st.floats(0.62, 0.80), st.integers(-2, 2), st.integers(-2, 2))
+def test_mouth_change_MC1_MC2(seed, mouth_at, dy, dx):
+    from app.steps import reframe as r
+    rng = np.random.default_rng(seed)
+    a = rng.normal(0, 20, (r.FACE, r.FACE)).astype(np.float32)
+    b = rng.normal(0, 20, (r.FACE, r.FACE)).astype(np.float32)
+    assert r.mouth_change(a, a, mouth_at) == 0.0                                 # MC1
+    (top, bottom, left, right), _ = r.face_boxes(mouth_at)
+    plain = float(np.abs(a[top:bottom, left:right] - b[top:bottom, left:right]).mean())
+    assert 0.0 <= r.mouth_change(a, b, mouth_at) <= plain + 1e-6                 # MC1, MC2
+    moved = np.roll(a, (dy, dx), axis=(0, 1))                                    # a head that moved a little ...
+    assert r.mouth_change(a, moved, mouth_at) == pytest.approx(0.0, abs=1e-6)    # ... is not a mouth that moved
+
+
+def test_mouth_change_a_moving_mouth_in_a_still_face_counts_and_a_blurred_pair_counts_little():
+    from app.steps import reframe as r
+    rng = np.random.default_rng(3)
+    face = rng.normal(0, 20, (r.FACE, r.FACE)).astype(np.float32)
+    (top, bottom, left, right), _ = r.face_boxes(0.72)
+    talks = face.copy()
+    talks[top:bottom, left:right] = rng.normal(0, 20, (bottom - top, right - left))
+    still_face = r.mouth_change(face, talks, 0.72)
+    noisy = talks + rng.normal(0, 12, face.shape).astype(np.float32)            # the same mouth, the whole picture noisy
+    assert still_face > 5 * r.mouth_change(face, face + rng.normal(0, 12, face.shape).astype(np.float32), 0.72)
+    assert r.mouth_change(face, noisy, 0.72) < still_face
+    assert r.mouth_change(face, talks, -50.0) is None                           # no mouth window: nothing to say
 
 
 # ------------------------------------------------------------------ TB: how far the camera turned

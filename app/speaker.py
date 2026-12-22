@@ -26,7 +26,8 @@ from typing import Sequence
 # --------------------------------------------------------------------------- 1. who is who
 
 def link_tracks(frames: Sequence[Sequence[dict]], max_jump: float = 0.08, wrap: bool = False,
-                also: Sequence[Sequence[dict]] | None = None) -> list[list[int]]:
+                also: Sequence[Sequence[dict]] | None = None, expire: int | None = None,
+                fresh: Sequence[int] = ()) -> list[list[int]]:
     """Give every face a person id, stable over time.
     A face continues the track whose last known centre is nearest (within max_jump of the
     frame width); otherwise it starts a new track. Greedy, closest pairs first.
@@ -43,11 +44,23 @@ def link_tracks(frames: Sequence[Sequence[dict]], max_jump: float = 0.08, wrap: 
            the last `FRESH` samples are served first: a face found once, long ago, cannot take
            over the person who now stands where it was. LT1-LT3 hold.
            Without `also` nothing changes.
+      LT7  (with also) expire=E: a face never continues a track that was last seen more than E
+           samples ago - over a long recording people change places, and whoever stands where
+           somebody stood a minute ago is not that somebody. expire=None: tracks never end.
+      LT8  (with also) fresh=[k, ...]: sample k starts a new piece of footage (a clip cut out of a
+           recording jumps in time there): no id is on both sides of it.
     """
     if also is not None:
-        return _link_two_ways(frames, also, max_jump, wrap)
+        linker = Linker(max_jump, wrap, expire)
+        starts = set(fresh)
+        out: list[list[int]] = []
+        for k, (faces, faces2) in enumerate(zip(frames, also)):
+            if k in starts:
+                linker.fresh()
+            out.append(linker.step(faces, faces2))
+        return out
     last: list[tuple[float, float]] = []          # track id -> last centre
-    out: list[list[int]] = []
+    out = []
 
     def dx(a: float, b: float) -> float:
         d = a - b
@@ -76,38 +89,53 @@ def link_tracks(frames: Sequence[Sequence[dict]], max_jump: float = 0.08, wrap: 
 FRESH = 6        # samples (~1 s): a track seen this recently is "fresh" (LT6)
 
 
-def _link_two_ways(frames, also, max_jump: float, wrap: bool) -> list[list[int]]:
-    """link_tracks with two placings per face (LT6): the same greedy closest-pairs-first rule,
-    the distance being the smaller of the two placings' distances; fresh tracks first."""
-    last: list[tuple[tuple[float, float], tuple[float, float]]] = []
-    seen_at: list[int] = []                       # track id -> the sample it was last seen in
-    out: list[list[int]] = []
+class Linker:
+    """link_tracks with two placings per face (LT6-LT8), one sample at a time: a whole recording
+    is read as a stream, and what is measured on a face (how much it changed since the sample
+    before) needs to know who it is while the pictures are still at hand.
+    The same greedy closest-pairs-first rule, the distance being the smaller of the two placings'
+    distances; fresh tracks first. step() after step() gives exactly link_tracks(also=...)."""
 
-    def dist(f: dict, at: tuple[float, float]) -> float:
+    def __init__(self, max_jump: float, wrap: bool = True, expire: int | None = None) -> None:
+        self.max_jump, self.wrap, self.expire = max_jump, wrap, expire
+        self.last: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        self.seen_at: list[int] = []              # track id -> the sample it was last seen in
+        self.k = 0                                # samples seen so far
+        self.closed = 0                           # tracks below this id are over (LT8)
+
+    def fresh(self) -> None:
+        """A new piece of footage starts with the next sample: every track so far is over."""
+        self.closed = len(self.last)
+
+    def _dist(self, f: dict, at: tuple[float, float]) -> float:
         d = f["x"] - at[0]
-        if wrap:
+        if self.wrap:
             d = min(abs(d) % 1.0, 1.0 - abs(d) % 1.0)
         return (d ** 2 + (f["y"] - at[1]) ** 2) ** 0.5
 
-    for k, (faces, faces2) in enumerate(zip(frames, also)):
-        pairs = sorted((k - seen_at[ti] > FRESH, min(dist(f, a), dist(g, b)), fi, ti)
-                       for fi, (f, g) in enumerate(zip(faces, faces2)) for ti, (a, b) in enumerate(last))
+    def step(self, faces: Sequence[dict], faces2: Sequence[dict]) -> list[int]:
+        """The person id of every face of the next sample (faces / faces2: its two placings)."""
+        k = self.k
+        open_ = [ti for ti in range(self.closed, len(self.last))
+                 if self.expire is None or k - self.seen_at[ti] <= self.expire]          # LT7, LT8
+        pairs = sorted((k - self.seen_at[ti] > FRESH, min(self._dist(f, self.last[ti][0]), self._dist(g, self.last[ti][1])), fi, ti)
+                       for fi, (f, g) in enumerate(zip(faces, faces2)) for ti in open_)
         ids: list[int | None] = [None] * len(faces)
         used: set[int] = set()
         for _, d, fi, ti in pairs:
-            if d <= max_jump and ids[fi] is None and ti not in used:
+            if d <= self.max_jump and ids[fi] is None and ti not in used:
                 ids[fi] = ti
                 used.add(ti)
         for fi, (f, g) in enumerate(zip(faces, faces2)):
             if ids[fi] is None:
-                ids[fi] = len(last)
-                last.append(((f["x"], f["y"]), (g["x"], g["y"])))
-                seen_at.append(k)
+                ids[fi] = len(self.last)
+                self.last.append(((f["x"], f["y"]), (g["x"], g["y"])))
+                self.seen_at.append(k)
             else:
-                last[ids[fi]] = ((f["x"], f["y"]), (g["x"], g["y"]))
-                seen_at[ids[fi]] = k
-        out.append(ids)               # type: ignore[arg-type]
-    return out
+                self.last[ids[fi]] = ((f["x"], f["y"]), (g["x"], g["y"]))
+                self.seen_at[ids[fi]] = k
+        self.k += 1
+        return ids               # type: ignore[return-value]
 
 
 # --------------------------------------------------------------------------- 2. who is talking
@@ -479,77 +507,140 @@ def match_voices(voice: Sequence[int | None], seg_scores: Sequence[dict[int, flo
 
 
 # --------------------------------------------------------------------------- 2c. not sure? go wide
-# 360 footage (three people standing round a handheld camera) showed what mouths cannot: someone
-# who talks to a whiteboard has no mouth to measure, and a listener who laughs moves theirs more
-# than the talker. So there a second kind of evidence joins in - how much a person's BODY moves
-# (hands, shoulders, a pen) - and a voice only gets a face when the evidence is clear. A sentence
-# whose voice has no face is shown WIDE: both likely faces in one picture, nobody singled out.
+# 360 footage (three people standing round a handheld camera) showed what the couch rules cannot
+# do. Someone who talks to a whiteboard has no mouth to measure; a listener who laughs moves
+# theirs; and a reel cut out of a long recording (a few of one person's sentences, from here and
+# there) holds neither silence to measure anybody against nor a second voice to contrast with.
+# So there the question "whose voice is this?" is asked ONCE, of the whole RECORDING:
+#   - every person is measured against THEMSELVES: how much more does their mouth (or, when it
+#     cannot be seen, their body) move while this voice is heard than while it is not?
+#     (contrast_scores - no comparing of one person with another: with three people that leaks)
+#   - a sentence gets a face only when the answer is clear, and when nobody else in the picture
+#     could be the one (sentence_links). Otherwise it is shown WIDE: the people who may be
+#     talking in one picture, nobody singled out (wide_people).
+# A clip is then handed the answers for its own sentences - a restriction, never a new guess.
 
-def combine_evidence(mouth: Sequence[dict[int, float]], body: Sequence[dict[int, float]],
-                     mouth_share: Sequence[dict[int, float]], w_mouth: float = 0.25,
-                     min_share: float = 0.5) -> list[dict[int, float]]:
-    """Per sentence: person -> how much they look like the one talking, from two kinds of evidence.
-    mouth[i] / body[i]: person -> score for sentence i (sentence_scores of mouth and of body
-    activity); mouth_share[i]: person -> the share of the sentence in which their mouth could be
-    measured (the face turned to the camera). A mouth that was measurable for at least min_share
-    of the sentence counts with weight w_mouth beside the body (weight 1); otherwise the body
-    speaks alone - so a person turned away can still own a voice.
-    w_mouth = 0.25 was measured on three excerpts of a real handheld shoot (six voice-to-face
-    links, hand-checked): 0 and 0.25 got all six right, 0.5 and 1 five (a listener who laughs
-    out-moves the talker's mouth); 0.25 keeps the mouth as the tie-breaker when bodies are still.
+SILENT = -1      # the state of a sample in which nobody speaks (contrast_scores)
+
+
+def contrast_scores(obs: dict[int, Sequence[tuple]], min_n: int = 18,
+                    min_sentences: int = 3) -> dict[tuple[int, int], float]:
+    """(voice, person) -> how much more that person moves while that voice is heard than while
+    it is not, in units of the person's own spread.
+    obs: person -> [(state, sentence, value)], one entry per sample in which something of the
+    person could be measured. state: a voice id (>= 0) when the sample lies in a sentence of that
+    voice, SILENT when nobody speaks, None when someone speaks in a voice that could not be told
+    (says nothing either way). sentence: which sentence the sample lies in (anything hashable).
+      score(v, p) = (mean of p's values in v's sentences - mean of p's other values) / spread of both
+    "Other values" are the silent samples and the other voices' sentences. Each person against
+    their own baseline, so a person who fidgets all the time, or a face that is always a bit
+    blurred, is not mistaken for the talker.
+    A score needs at least min_n values on either side and v's values spread over at least
+    min_sentences sentences (3 values or more each): one sentence at which a listener happened to
+    laugh never names them the talker.
+    min_n = 18 (3 s at 6 samples a second) and min_sentences = 3 were measured on a real 12 minute
+    shoot with hand-made truth (docs/insta360-plan.md, "Recording-level links").
     Invariants:
-      CE1  same number of sentences; a person is scored iff they have a body score or a usable mouth
-      CE2  no usable mouth -> exactly the body score; no body score -> exactly the mouth score
-      CE3  both -> a value between the two scores (their weighted mean)
-      CE4  raising either score of a person never lowers their evidence"""
-    out: list[dict[int, float]] = []
-    for i in range(len(body)):
-        m, b = (mouth[i] if i < len(mouth) else {}), body[i]
-        share = mouth_share[i] if i < len(mouth_share) else {}
-        e: dict[int, float] = {}
-        for p in set(m) | set(b):
-            usable = p in m and share.get(p, 0.0) >= min_share
-            if p in b and usable:
-                e[p] = (w_mouth * m[p] + b[p]) / (w_mouth + 1.0)
-            elif p in b:
-                e[p] = b[p]
-            elif usable:
-                e[p] = m[p]
-        out.append(e)
+      CS1  only pairs with enough values on both sides and enough sentences get a score
+      CS2  a person's scores do not change when all their values are scaled and shifted
+           (a * x + b, a > 0), nor when another person's values change in any way
+      CS3  values of v's sentences all above the person's other values -> score > 0; all below -> < 0
+      CS4  samples in an unknown voice (state None) change nothing"""
+    out: dict[tuple[int, int], float] = {}
+    for p, rows in obs.items():
+        rows = [r for r in rows if r[0] is not None]                                     # CS4
+        for v in sorted({r[0] for r in rows if r[0] != SILENT}):
+            mine = [r[2] for r in rows if r[0] == v]
+            rest = [r[2] for r in rows if r[0] != v]
+            if len(mine) < min_n or len(rest) < min_n:                                   # CS1
+                continue
+            per: dict = {}
+            for r in rows:
+                if r[0] == v:
+                    per[r[1]] = per.get(r[1], 0) + 1
+            if sum(1 for n in per.values() if n >= 3) < min_sentences:
+                continue
+            both = mine + rest
+            m = sum(both) / len(both)
+            sd = (sum((x - m) ** 2 for x in both) / len(both)) ** 0.5
+            if sd <= 1e-12 * max(1.0, abs(m)):
+                continue                           # nothing ever changed: nothing to tell
+            out[(v, p)] = (sum(mine) / len(mine) - sum(rest) / len(rest)) / sd
     return out
 
 
-def voice_candidates(scores: dict[tuple[int, int], float], k: int = 2) -> dict[int, list[int]]:
-    """voice -> its k most likely faces, best first (ties: the lower person id). scores:
-    voice_face_scores. Every voice with any scored face is listed."""
-    by: dict[int, list[tuple[float, int]]] = {}
+def own_voices(scores: dict[tuple[int, int], float], min_score: float = 0.35) -> dict[int, int]:
+    """person -> the voice they answer to most, when that answer is at least min_score (ties: the
+    lower voice id). A person has one voice: whoever clearly answers to voice u is not the owner
+    of voice v."""
+    best: dict[int, tuple[float, int]] = {}
     for (v, p), x in scores.items():
-        by.setdefault(v, []).append((-x, p))
-    return {v: [p for _, p in sorted(c)[:k]] for v, c in by.items()}
+        if p not in best or (x, -v) > (best[p][0], -best[p][1]):
+            best[p] = (x, v)
+    return {p: v for p, (x, v) in best.items() if x >= min_score}
 
 
-def confident_links(scores: dict[tuple[int, int], float], margin: float = 0.25) -> dict[int, int]:
-    """voice -> person, only where the evidence is clear. scores: voice_face_scores.
-    A voice is linked to its best face when that face's score is positive AND beats the voice's
-    second-best face by at least `margin` (a voice with one scored face: the runner-up counts as
-    0). If two voices claim the same face, the higher score keeps it and the other voice stays
-    unlinked. An unlinked voice is shown wide - never guessed.
-    margin = 0.25: on the three real excerpts every wrong best face (over a range of settings
-    round the chosen ones) led by at most 0.23; right ones on steady footage led by 0.29 or more.
+def sentence_links(voices: Sequence[int | None], present: Sequence[Sequence[int]],
+                   scores: dict[tuple[int, int], float], min_score: float = 0.35,
+                   margin: float = 0.3) -> list[int | None]:
+    """Who is shown for each sentence: a person, or None (nobody for sure - show it wide).
+    voices[i]: the voice of sentence i (None: not known); present[i]: the people in the picture
+    while it is said; scores: contrast_scores of the whole recording.
+    Sentence i of voice v is linked to person p only when ALL of this holds:
+      - p is in the picture and has the highest score for v there, at least min_score
+      - v is the voice p answers to most (own_voices)
+      - everybody else in the picture is known not to be the one: their score for v is lower by
+        at least `margin`, or - when they have no score for v - they clearly answer to another
+        voice. A person nothing is known about could be the talker: no link.
+    min_score = 0.35, margin = 0.3: on the real shoot (whole, and every 40 / 80 / 160 s stretch of
+    it taken as a recording of its own) no sentence was given a wrong face with these; with
+    0.25 / 0.25 two short stretches were.
     Invariants:
-      WV1  a voice whose best face does not beat its second best by >= margin, or whose best
-           score is <= 0, is never linked
-      WV2  raising the score of a linked (voice, face) pair never unlinks it
-      WV4  one-to-one: no two voices share a face; every linked face is its voice's best"""
-    claims: dict[int, tuple[float, int]] = {}          # person -> (score, voice)
-    for v in sorted({v for v, _ in scores}):
-        c = sorted((-x, p) for (vv, p), x in scores.items() if vv == v)
-        top, who = -c[0][0], c[0][1]
-        second = -c[1][0] if len(c) > 1 else 0.0
-        if top > 0 and top - second >= margin:                                        # WV1
-            if who not in claims or top > claims[who][0]:
-                claims[who] = (top, v)
-    return {v: p for p, (_, v) in sorted(claims.items(), key=lambda kv: kv[1][1])}
+      SL1  a linked person is present, has a score >= min_score for the sentence's voice, and
+           that voice is their own (so nobody is ever linked to two voices)
+      SL2  every other present person scores at least `margin` lower for that voice, or has no
+           score for it and owns another voice
+      SL3  one more person in the picture about whom nothing is known unlinks the sentence;
+           taking away a person who was not the linked one never does
+      SL4  each sentence is decided from its own voice and its own people alone: the answers for
+           some of the sentences (a clip) are those sentences' answers for all of them
+      SL5  a sentence in an unknown voice, or with nobody in the picture, is never linked"""
+    own = own_voices(scores, min_score)
+    out: list[int | None] = []
+    for v, people in zip(voices, present):
+        people = sorted(set(people))
+        known = sorted(((-scores[(v, p)], p) for p in people if (v, p) in scores)) if v is not None else []
+        who: int | None = None
+        if known and -known[0][0] >= min_score and own.get(known[0][1]) == v:           # SL1
+            top, who = -known[0][0], known[0][1]
+            for q in people:
+                if q == who:
+                    continue
+                if (v, q) in scores:
+                    if top - scores[(v, q)] < margin:                                    # SL2
+                        who = None
+                        break
+                elif own.get(q, v) == v:                                                 # SL2, SL3: could be the one
+                    who = None
+                    break
+        out.append(who)
+    return out
+
+
+def wide_people(voice: int | None, people: Sequence[int], scores: dict[tuple[int, int], float],
+                k: int = 2, not_them: Sequence[int] = ()) -> list[int]:
+    """The people of a wide shot for a sentence nobody could be linked to: those in the picture
+    who may be the one talking, the most likely first.
+    not_them: people known NOT to be talking in this voice (the caller says how it knows) - they
+    are left out. Of the rest the k most likely remain: by score for that voice (no score counts
+    as 0; ties: the lower id); an unknown voice may be anybody's - the first k of them.
+    Invariants: WP1 a sublist of `people` without repeats, at most k long (k >= 1); WP2 nobody
+    of not_them is in it; WP3 nobody left out for being the (k+1)th scores higher than somebody
+    kept."""
+    maybe = [p for p in sorted(set(people)) if p not in set(not_them)]                   # WP2
+    if voice is None:
+        return maybe[:max(1, k)]
+    return sorted(maybe, key=lambda p: (-scores.get((voice, p), 0.0), p))[:max(1, k)]     # WP3
 
 
 def zoom_at(ts: Sequence[float], vs: Sequence[float], shots: Sequence, t: float) -> float:

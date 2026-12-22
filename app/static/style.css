@@ -241,6 +241,7 @@ textarea { width: 100%; min-height: 170px; resize: vertical; font-size: 13px; li
 .plot dd small { color: var(--muted); white-space: nowrap; }
 .plot .same { color: var(--muted); }             /* the same in every plot: nothing to compare */
 .plot .goal.same { background: none; border: 2px solid var(--muted); padding: 0 4px; }
+.plot .note { margin: 8px 0 0; font-size: 12px; font-weight: 700; color: var(--red-ink); }
 .weakbox { margin-top: 10px; padding: 8px 10px; border-left: 6px solid var(--red); background: repeating-linear-gradient(var(--dots) 0 1px, transparent 1px 100%); font-size: 12px; line-height: 1.5; }
 .weakbox p { margin: 0 0 8px; }
 .weakbox b { letter-spacing: 1px; }

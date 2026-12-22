@@ -27,6 +27,7 @@ function setHtml(el, h) {
 const focusKey = (el) => (el.id ? `#${CSS.escape(el.id)}` : el.matches("input[value]") ? `input[value="${CSS.escape(el.value)}"]`
   : el.matches("summary") && el.parentElement.dataset.key ? `[data-key="${CSS.escape(el.parentElement.dataset.key)}"] summary`
     : Object.entries(el.dataset).map(([k, v]) => `[data-${k}="${CSS.escape(v)}"]`).join("") || "none");
+const put = (el, key, value) => { if (el[key] !== value) el[key] = value; };
 const num = (x, fallback = 0) => (typeof x === "number" && Number.isFinite(x) ? x : fallback);
 const fileUrl = (slug, p) => `/api/projects/${encodeURIComponent(slug)}/file?path=${encodeURIComponent(p)}`;
 
@@ -79,7 +80,7 @@ const DET = {};              // slug -> {state, logs, caption}: everything loade
 const DRAFTS = {};           // slug -> caption text typed and not saved yet
 const PICKED = {};           // clip slug -> the plot the user chose on this page
 const BUSY = ["running", "queued", "stopping"];
-const label = (status) => ({ held: "not rendered", split: "done" })[status] || String(status || "").replace("_", " ");
+const label = (status) => ({ held: "not rendered", split: "clips found", plotted: "planned" })[status] || String(status || "").replace("_", " ");
 const chip = (status) => html`<em class="chip ${status}">${label(status).toUpperCase()}</em>`;
 const enc = encodeURIComponent;
 const str = (x) => (typeof x === "string" ? x.trim() : "");
@@ -94,7 +95,7 @@ function readClip(d) {
     title: str(p.title), goal: str(p.goal), why: str(p.why), reel: str(p.reel) || null, status: str(p.status), weak: p.weak === true,
     hook: { kind: str(p.hook?.kind), text: str(p.hook?.text), seconds: num(p.hook?.seconds) }, ending: str(p.ending?.text), cta: str(p.cta),
     middle: list(p.middle).map((m) => ({ point: str(m.point), text: str(m.text) })).filter((m) => m.point || m.text),
-    weak_reason: str(p.weak_reason), suggested_line: str(p.suggested_line), seconds: num(p.pace?.seconds) || num(p.seconds) })) };
+    weak_reason: str(p.weak_reason), note: str(p.note), suggested_line: str(p.suggested_line), seconds: num(p.pace?.seconds) || num(p.seconds) })) };
 }
 const thePlot = () => CLIP?.plots.find((p) => p.id === view.plot) || null;
 const theReel = () => (CLIP?.plots.length ? thePlot()?.reel ?? null : CLIP?.legacy_reel ?? null);   // the slug every button acts on
@@ -116,6 +117,7 @@ async function loadState(details = true) {
 }
 /* The recording on the page, then its clip, then the projects behind them. details: also read the
    shown project's caption and logs again (the 5-second poll only does when its state moved on). */
+let seen = "";
 async function loadView(details = true) {
   const { rec } = view;
   try {
@@ -134,11 +136,15 @@ async function loadView(details = true) {
       if (newest()) { CLIP = readClip(c); pinPlot(); }
     }
     problem = null;
+    // the 5-second poll found nothing new: leave the page alone (a selection, an open menu)
+    const now = JSON.stringify([REC, CLIP, S.settings, S.projects.map((p) => [p.slug, p.status, p.updated])]);
+    if (!details && now === seen) return;
+    seen = now;
     const slugs = [...new Set([shownSlug(), view.clip || view.rec].filter(Boolean))];
     await Promise.all(slugs.map((s) => loadDetail(s, details)));
   } catch (e) {
     if (view.rec !== rec) return;
-    problem = e.message || String(e);            // said on the page; what was already loaded stays
+    problem = e.message || String(e); seen = ""; // said on the page; what was already loaded stays
   }
   renderAll();
   for (const p of CLIP?.plots || []) if (p.reel) loadDetail(p.reel, false).catch(() => {});     // so switching is instant
@@ -272,7 +278,7 @@ function renderLists() {
 }
 
 // ---------------------------------------------------------------- pipeline
-const THINK_DEFAULT = { split: false, cut: true, plot: true, overlay_plan: true, overlay_check: false, post_caption: false };
+const THINK_DEFAULT = { split: false, plot: true, overlay_plan: true, overlay_check: false, post_caption: false };
 const thinkOf = (step) => (S.settings.think || {})[step] ?? THINK_DEFAULT[step] ?? true;
 const card = (step) => document.querySelector(`#pipeline .step[data-step="${CSS.escape(step)}"]`);
 const modelName = (m) => m.replace("llamacpp:", "llama.cpp · ").replace("claude:", "Claude · ");
@@ -284,7 +290,7 @@ const theState = () => DET[shownSlug()]?.state || project(shownSlug());
 const isShared = (step) => S.steps.findIndex((s) => s.name === step) <= S.steps.findIndex((s) => s.name === "plot");
 const stepOwner = (step) => (!view.clip ? view.rec : !CLIP?.plots.length ? theReel() || view.clip : isShared(step) ? view.clip : theReel());
 const stepTitle = (name) => String(S.steps.find((x) => x.name === name)?.title || name || "").toUpperCase();
-const failedStep = (st) => S.steps.find((s) => ["error", "running"].includes(st?.steps?.[s.name]?.status))?.name || "ingest";
+const failedStep = (st) => S.steps.find((s) => ["error", "running"].includes(st?.steps?.[s.name]?.status))?.name || null;
 
 function renderHead() {
   const head = $("#projHead"), st = theState(), plot = thePlot(), slug = shownSlug();
@@ -335,7 +341,7 @@ function renderStep(s, i) {
   if (el.dataset.owner !== String(owner)) { el.dataset.owner = owner; $(".activity", el).textContent = ""; }     // another project's words
   let status = d.status || "pending";
   // a reel from before plots existed was never planned: that is not work still to do
-  const older = s.name === "plot" && !d.status && CLIP?.legacy === true && !BUSY.includes(st?.status);
+  const older = s.name === "plot" && !d.status && (CLIP?.legacy === true || st?.kind === "source") && !BUSY.includes(st?.status);
   if (older) status = "skipped";
   // a step can only be running while its project is running (stale state after a stop/crash)
   if (status === "running" && !["running", "stopping"].includes(st?.status)) status = "error";
@@ -394,6 +400,10 @@ $("#pipeline").addEventListener("click", (e) => {
   if (ctl.dataset.act === "log") { const l = $(".log", el); l.classList.toggle("collapsed"); l.dataset.touched = "1"; }
   if (ctl.dataset.act === "live") act(ctl, () => openLive(step));
   if (ctl.dataset.act === "rerun") act(ctl, async () => {
+    // the server plans an older reel anew when it is re-run from ASSEMBLE or before
+    const anew = CLIP?.legacy && S.steps.findIndex((x) => x.name === step) <= S.steps.findIndex((x) => x.name === "assemble");
+    if (anew && theState()?.steps?.render?.status === "done"
+      && !confirm(`This reel was made before plots existed. Re-running from ${title} plans it again with plots; they replace the reel you see now. Go on?`)) return;
     await api(`/api/projects/${enc(stepOwner(step))}/rerun`, { step }); toast(`re-running from ${title}`);
   });
 });
@@ -491,7 +501,7 @@ function renderReview() {
   if (kind === "none") return setHtml(body, html`<p class="hint">&gt; the finished reel shows up here _</p>`);
   if (kind === "rec") return setHtml(body, clipsHtml());
   const st = reel && DET[reel]?.state, plot = thePlot();
-  body.firstElementChild.dataset.for = reel || view.clip;       // the project every button in here acts on
+  put(body.firstElementChild.dataset, "for", reel || view.clip);       // the project every button in here acts on
   setHtml($("#rvShown"), shownHtml(plot));
   setHtml($("#rvPlayer"), playerHtml(reel, st, plot));
   setHtml($("#rvActions"), actionsHtml(reel, st, plot));
@@ -505,12 +515,12 @@ function renderReview() {
    typed and not saved is kept per reel (DRAFTS) and is there again when its plot is. */
 function drawCaption(reel, plot) {
   const box = $("#caption"), known = reel && DET[reel];
-  $("#rvCaption").hidden = !known;
-  if (!known) { box.dataset.slug = ""; return; }
+  put($("#rvCaption"), "hidden", !known);
+  if (!known) { box.dataset.slug = box.value = ""; return; }
   const text = DRAFTS[reel] ?? known.caption;
   if (box.dataset.slug !== reel || box.value !== text) { box.value = text; box.dataset.slug = reel; }
-  $("#captionLabel").textContent = many() ? `Caption of plot ${plot.n}` : "Caption";
-  $("#captionDraft").hidden = !(reel in DRAFTS);
+  put($("#captionLabel"), "textContent", many() ? `Caption of plot ${plot.n}` : "Caption");
+  put($("#captionDraft"), "hidden", !(reel in DRAFTS));
 }
 $("#reviewBody").addEventListener("input", (e) => {
   const { slug } = e.target.dataset;
@@ -540,15 +550,15 @@ $("#crumbs").addEventListener("click", (e) => {
 
 /* What stands in for a video or a list that is not there: why, and the button that helps. */
 function waitingHtml(st, what) {
-  const step = st?.status === "stopped" ? st.stopped_step || "ingest" : failedStep(st);
-  const again = (text) => html`<div class="row"><button class="btn small" data-act="rerun" data-slug="${st.slug}" data-step="${step}">${text}</button></div>`;
+  const step = st?.status === "stopped" ? st.stopped_step : failedStep(st), at = step ? ` at ${stepTitle(step)}` : "";
+  const again = (text) => html`<div class="row"><button class="btn small" data-act="rerun" data-slug="${st.slug}" data-step="${step || "ingest"}">${text}</button></div>`;
   const note = str(st?.steps?.[step]?.error) || str(st?.note);
   if (st?.status === "running") return html`<p class="state busy">&gt; ${what} — working on ${stepTitle(st.current_step) || "it"} _</p>`;
   if (st?.status === "queued") return html`<p class="state">&gt; ${what} — waiting in the queue _</p>`;
   if (st?.status === "stopping") return html`<p class="state">&gt; ${what} — stopping _</p>`;
-  if (st?.status === "stopped") return html`<div class="state"><p>&gt; ${what} — stopped by you at ${stepTitle(step)} _</p>${again("RESUME ▶")}</div>`;
-  if (st?.status === "error") return html`<div class="state bad"><p>&gt; ${what} — it failed at ${stepTitle(step)}${note && `: ${note}`} _</p>${again("TRY AGAIN ↻")}</div>`;
-  return html`<p class="state">&gt; ${what} — watch the pipeline _</p>`;
+  if (st?.status === "stopped") return html`<div class="state"><p>&gt; ${what} — stopped by you${at} _</p>${again("RESUME ▶")}</div>`;
+  if (st?.status === "error") return html`<div class="state bad"><p>&gt; ${what} — it failed${at}${note && `: ${note}`} _</p>${again("TRY AGAIN ↻")}</div>`;
+  return html`<p class="state">&gt; ${what}${st?.status === "rejected" ? " — rejected" : " — watch the pipeline"} _</p>`;
 }
 const failedHtml = () => html`<div class="state bad"><p>&gt; could not load this: ${problem} _</p><div class="row"><button class="btn small" data-act="reload">TRY AGAIN ↻</button></div></div>`;
 
@@ -565,7 +575,8 @@ function playerHtml(reel, st, plot) {
 function actionsHtml(reel, st, plot) {
   const folder = (slug) => html`<button class="btn" id="openFolder" data-act="open" data-slug="${slug}" data-what="project_folder">OPEN FOLDER</button>`;
   if (!CLIP) return html``;
-  if (!reel || !st) return html`<div class="row">${folder(reel || view.clip)}</div>`;
+  // nothing planned: the recording itself can be put aside (a plot that is only held needs no rejecting)
+  if (!reel || !st) return html`<div class="row">${!reel && !plot && !busyClip(view.clip).length && html`<button class="btn ghost" id="reject" data-act="reject" data-slug="${view.clip}">REJECT</button>`}${folder(reel || view.clip)}</div>`;
   const rendered = st.steps?.render?.status === "done", busy = BUSY.includes(st.status), it = many() && ` PLOT ${plot.n}`;
   return html`<div class="row">
       ${st.status === "approved"
@@ -585,7 +596,7 @@ const openPlans = new Set();                     // "clip/id" of the plots whose
 function plotsHtml() {
   if (!CLIP) return html``;
   const { plots } = CLIP, busy = busyClip(view.clip).length > 0;
-  if (!plots.length) return html`${CLIP.legacy && html`<p class="hint">&gt; made before plots existed: this reel has one version _</p>`}`;
+  if (!plots.length) return html`${CLIP.legacy && html`<p class="hint">&gt; made before plots existed${DET[theReel()]?.state.steps?.render?.status === "done" && ": this reel has one version"}. RE-RUN FROM HERE on PLOT makes plots for it _</p>`}`;
   const same = (of) => many() && plots.every((p) => of(p).toLowerCase() === of(plots[0]).toLowerCase()) && "same";
   const goal = same((p) => p.goal), hook = same((p) => p.hook.text), end = same((p) => p.ending), length = same((p) => String(Math.round(p.seconds)));
   const middle = (p) => p.middle.map((m) => m.point || m.text).join(" → ");
@@ -604,6 +615,7 @@ function plotsHtml() {
           ${p.middle.length > 0 && html`<dt>MIDDLE</dt><dd class="${same(middle)}">${middle(p)}</dd>`}
           <dt>ENDING</dt><dd class="${end}">${quote(p.ending)}</dd>
           ${p.cta && html`<dt>THEN</dt><dd class="${same((x) => x.cta)}">${quote(p.cta)}</dd>`}</dl>
+        ${p.note && html`<p class="note">! ${p.note}</p>`}
         ${p.weak && html`<div class="weakbox"><p><b>WHY WEAK</b> ${p.weak_reason || "the ending does not answer the hook"}</p>
           ${p.suggested_line && html`<p><b>RECORD THIS LINE</b> ${quote(p.suggested_line)} <button class="btn small" data-act="copy-line" data-plot="${p.id}" aria-label="Copy the line for plot ${p.n}">COPY</button></p>`}
           ${p.status === "held" && html`<button class="btn small red" data-act="render-plot" data-plot="${p.id}" aria-label="Render plot ${p.n} anyway">RENDER ANYWAY ▶</button>`}</div>`}

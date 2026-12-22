@@ -55,18 +55,24 @@ def sentence_voices(src: str, segments: list[dict], log) -> list[int | None] | N
         if len(idx) < 2:
             return None
         wav = torch.from_numpy(_audio(src))[None]
-        model = Model.from_pretrained(MODEL)
-        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        try:
-            inf = Inference(model, window="whole", device=dev)
-        except Exception:
-            inf = Inference(model, window="whole", device=torch.device("cpu"))
         audio = {"waveform": wav, "sample_rate": SR}
-        embs = []
-        for i in idx:
-            e = inf.crop(audio, Segment(float(segments[i]["start"]), float(segments[i]["end"])))
-            embs.append(np.asarray(e, dtype=np.float64).ravel())
-        E = np.stack(embs)
+
+        def embed(on_gpu: bool):
+            """One voice print per sentence, on one device from the start (the graphics card
+            first, app/gpu.py; on the CPU with a warning when it cannot)."""
+            if on_gpu and not torch.cuda.is_available():
+                raise RuntimeError("PyTorch finds no CUDA device")
+            inf = Inference(Model.from_pretrained(MODEL), window="whole", device=torch.device("cuda" if on_gpu else "cpu"))
+            try:
+                return [np.asarray(inf.crop(audio, Segment(float(segments[i]["start"]), float(segments[i]["end"]))),
+                                   dtype=np.float64).ravel() for i in idx]
+            finally:
+                del inf
+                if on_gpu:
+                    torch.cuda.empty_cache()
+
+        from . import gpu
+        E = np.stack(gpu.first("models", "the voices are told apart", embed, log))
         E /= np.linalg.norm(E, axis=1, keepdims=True) + 1e-12
         lab = AgglomerativeClustering(n_clusters=None, metric="cosine", linkage="average",
                                       distance_threshold=1.0 - MAX_SIM).fit_predict(E)
@@ -80,9 +86,6 @@ def sentence_voices(src: str, segments: list[dict], log) -> list[int | None] | N
         if k > 2:                                # MAX_SIM was measured on two people: show the numbers for more
             log("voice similarity between speakers: " + voice_similarities(E, [out[i] for i in idx])
                 + f" (below {MAX_SIM} = different people)")
-        del inf, model
-        if dev.type == "cuda":
-            torch.cuda.empty_cache()
         return out
     except Exception as e:                       # never fail the reframe over this
         log(f"voices unavailable ({type(e).__name__}: {e}) - following mouth motion only")

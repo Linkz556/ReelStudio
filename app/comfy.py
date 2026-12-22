@@ -31,7 +31,41 @@ def _pid_file():
     return STATE_DIR / "comfyui.pid"
 
 
+def cpu_device(stats) -> str | None:
+    """Pure: what ComfyUI computes on when that is NOT a graphics card, from its GET
+    /system_stats answer ({"devices": [{"name": "cuda:0 ...", "type": "cuda"}, ...]}); None when
+    a card is among its devices - or when the answer does not say (then nothing is claimed).
+    Invariant CD1 (tests/test_gpu.py): total; a name only when every listed device is a CPU."""
+    devices = stats.get("devices") if isinstance(stats, dict) else None
+    if not isinstance(devices, list) or not devices:
+        return None
+    kinds = [str(d.get("type", "")).lower() if isinstance(d, dict) else "" for d in devices]
+    if any(k and k != "cpu" for k in kinds) or not all(kinds):
+        return None
+    first = devices[0]
+    return str(first.get("name") or "cpu")
+
+
+def warn_if_cpu(log=print) -> None:
+    """ComfyUI falls back to the CPU by itself when it finds no usable card, and only says so
+    in its own log. Here it is said where it is seen (app/gpu.py: never silent)."""
+    from . import gpu
+    try:
+        name = cpu_device(requests.get(f"{_base()}/system_stats", timeout=5).json())
+    except (requests.RequestException, ValueError):
+        return
+    if name:
+        gpu.cpu_only("models", "images are generated", f"ComfyUI found no graphics card it can use (its device: {name}) "
+                     f"- see {STATE_DIR / 'comfyui.log'}", log)
+
+
 def ensure_running(log=print) -> None:
+    """ComfyUI answering - started if need be - and a warning when it computes on the CPU."""
+    _ensure_running(log)
+    warn_if_cpu(log)
+
+
+def _ensure_running(log=print) -> None:
     if alive():
         return
     if not load_settings()["comfyui"].get("autostart", True):

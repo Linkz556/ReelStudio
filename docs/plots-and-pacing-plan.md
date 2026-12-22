@@ -114,6 +114,7 @@ What the page relies on (made explicit by the front end, nothing new to build):
   steps every plot has for itself. The page reads the first group from the clip, the second from the plot's
   `reel`, and sends RE-RUN to that same project.
 - A clip or recording whose plots are all held has the status `held`.
+- Plot ids start at 0; the page shows plot `id + 1`, the number in the reel's folder name and in the logs.
 - `legacy_reel` is a key of the `/plots` answer. `legacy: false` with `plots: []` means "not planned yet": the
   clip's own project then says why (`status`, `current_step`, `note`, the step's `error`).
 Any addition the front end needs is made here first, in this document.

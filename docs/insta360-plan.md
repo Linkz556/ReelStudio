@@ -322,6 +322,7 @@ recording nobody cuts a reel from costs nothing):
 | | wall | CPU | peak memory |
 |---|---|---|---|
 | faces of the whole recording (4,446 samples) | 177 s | ~1,575% (2,450 s user + 420 s system) | 1.7 GB in ffmpeg (two 2880x2880 decoders), 0.2 GB in Python |
+| ... the same with "GPU first" (NVDEC for both lenses, the face finder on the card; measured after the merge) | 90 s | the whole Reframe step that contained it: 659% on average, 837 CPU-seconds in 127 s | 4.3 GB (PyTorch with CUDA); the card's decoder at 58% on average, 92% peak |
 | voices of the whole recording + scores + answers | 4.5 s | - | 1.8 GB (the voice model) |
 | every later Reframe of a clip of that recording | 20-39 s for 40-71 s clips (the render; the tracker reads two small files) | | |
 
@@ -418,6 +419,11 @@ What the numbers say: the wall time barely moves (the 360 projection is the slow
 CPU work; in the render it is melt's compositing), but the CPU work halves in Reframe and falls
 to a fifth in Render. A second run on a busier machine gave the same picture numbers and walls
 a fifth longer on both sides.
+
+With the tracker that asks the whole recording (above): the 71 s clip "Securing Your Home AI
+Network" reframed on the card gives the same camera path as on the CPU - byte for byte with the
+kept recording files (34.6 s), and with the recording-level pass done again on the card the same
+five shots at the same times (0.0, 9.9, 11.3, 30.9, 68.5 s), view directions within 0.04 deg.
 
 ### The card's memory (16 GB, gemma-4 loaded: about 1.5-1.6 GB free)
 

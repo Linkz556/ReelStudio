@@ -84,6 +84,7 @@
   "llamacpp": {
     "base_url": "http://127.0.0.1:8080",
     "unload_before_gpu_steps": true,
+    "home_model": "gemma-4",
     "note": "llama.cpp router server (llama-server with a models.ini of presets); may be shared with other local apps",
     "max_tokens": {
       "think": 16384
@@ -125,5 +126,13 @@
     "view_vfov": 80,
     "wide_vfov": 110,
     "note": "Insta360 360 footage (.insv + .lrv): fisheye_fov = degrees per lens (move it by 1-2 if the seam shows double or missing things), swap_lenses / yaw / pitch / roll turn the sphere, view_vfov = degrees the reel shows top to bottom, wide_vfov = the widest it may open for a wide shot (when the talker cannot be named). The recording is never stitched as a whole: Reframe reads the frames of a reel straight from the camera's files"
+  },
+  "gpu": {
+    "video": "auto",
+    "faces": "auto",
+    "models": "auto",
+    "yield_to_interactive": true,
+    "quiet_seconds": 2.0,
+    "note": "GPU first: video is decoded/encoded on the graphics card (NVDEC/NVENC), faces are found on it, models run on it; when the card cannot, the CPU does it and the step shows a warning. video / faces / models: auto or off. yield_to_interactive: wait at safe points while the llama.cpp server is answering another app (glasses, assistant) and for quiet_seconds after. llamacpp.home_model is the model those apps use: ReelStudio loads it again after it emptied or switched the server"
   }
 }

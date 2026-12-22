@@ -19,6 +19,10 @@ class FakeLlama:
         self.loads: list[str] = []
         self.unloads: list[str] = []
         self.fail_load: set[str] = set()
+        self.busy = 0                    # slots answering SOMEBODY ELSE right now (GET /slots)
+        self.in_flight = 0               # chat requests being answered at this moment (counted here)
+        self.hold = None                 # a threading.Event: a chat answer waits for it before it ends
+        self.slot_asks: list[str] = []   # the model every GET /slots asked about
 
     def chunks(self):
         r = self.reply
@@ -48,6 +52,13 @@ def fake_llama(**kw):
                 if fake.router:
                     return self._json({"data": [{"id": k, "status": {"value": v}} for k, v in fake.state.items()]})
                 return self._json({"data": [{"id": k} for k in fake.state]})
+            if self.path.split("?")[0] == "/slots":
+                model = self.path.partition("model=")[2]
+                fake.slot_asks.append(model)
+                if fake.router and fake.state.get(model) != "loaded":      # a real router would LOAD it
+                    return self._json({"error": "model is not loaded"}, 400)
+                n = fake.busy + fake.in_flight
+                return self._json([{"id": i, "is_processing": i < n} for i in range(max(4, n))])
             self._json({"error": "not found"}, 404)
 
         def do_POST(self):
@@ -73,12 +84,19 @@ def fake_llama(**kw):
                 def send(delta, finish=None):
                     self.wfile.write(b"data: " + json.dumps(
                         {"choices": [{"delta": delta, "finish_reason": finish}]}).encode() + b"\n\n")
-                if fake.reasoning:
-                    send({"reasoning_content": fake.reasoning})
-                for piece in fake.chunks():
-                    send({"content": piece})
-                send({}, fake.finish)
-                self.wfile.write(b"data: [DONE]\n\n")
+                fake.in_flight += 1
+                try:
+                    if fake.reasoning:
+                        send({"reasoning_content": fake.reasoning})
+                    for piece in fake.chunks():
+                        send({"content": piece})
+                    if fake.hold is not None:
+                        self.wfile.flush()
+                        fake.hold.wait(10)
+                    send({}, fake.finish)
+                    self.wfile.write(b"data: [DONE]\n\n")
+                finally:
+                    fake.in_flight -= 1
                 return
             self._json({"error": "not found"}, 404)
 

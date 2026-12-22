@@ -6,7 +6,7 @@ import math
 import re
 import subprocess
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator, Sequence
 
 from .tools import need
 
@@ -98,7 +98,7 @@ def run_ffmpeg(args: list[str], duration: float | None = None,
     the job's thread); an ffmpeg we ended ourselves is reported as Stopped, not as a failure."""
     cmd = [need("ffmpeg"), "-y", "-hide_banner", "-loglevel", "info", *args]
     log("$ " + " ".join(cmd))
-    from . import audit, cancel
+    from . import audit, cancel, gpu
     audit.tool("ffmpeg", cmd)
     proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                             errors="replace", bufsize=1, cwd=cwd, stdout=stdout)
@@ -106,6 +106,8 @@ def run_ffmpeg(args: list[str], duration: float | None = None,
     assert proc.stderr
     for line in proc.stderr:
         tail = (tail + [line.rstrip()])[-25:]
+        gpu.decoder_warning(tail, log)            # a stream the card could not decode: ffmpeg goes on, on the CPU
+        gpu.breathe(hold=proc)                    # interactive wins: ffmpeg sleeps while somebody else is answered
         m = _TIME.search(line)
         if m and duration and progress:
             t = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
@@ -113,3 +115,52 @@ def run_ffmpeg(args: list[str], duration: float | None = None,
     if proc.wait() != 0:
         cancel.check()
         raise RuntimeError("ffmpeg failed:\n" + "\n".join(tail))
+
+
+def pick_filter(every: int = 1, numbers: Sequence[int] | None = None) -> str | None:
+    """The ffmpeg `select` expression that keeps every `every`-th frame (counted from the first),
+    or exactly the frames `numbers` (0 = the first; given in any order, each kept once). None:
+    keep them all."""
+    if numbers is not None:
+        return "select='" + "+".join(f"eq(n\\,{n})" for n in sorted({max(0, int(n)) for n in numbers})) + "'" if numbers else "select=0"
+    return None if every <= 1 else f"select='not(mod(n\\,{int(every)}))'"
+
+
+def frames(src: Path, size: tuple[int, int], on_gpu: bool, every: int = 1, purpose: str = "read the video's frames",
+           numbers: Sequence[int] | None = None) -> Iterator:
+    """The frames of a video (every `every`-th one, counted from the first - or just the frames
+    `numbers`, in rising order) as BGR pictures of `size` (width, height - the video's own size),
+    in order, decoded by ffmpeg - on the graphics card when on_gpu (NVDEC; the frames come back
+    into memory for the caller). Nothing is written to disk. Raises RuntimeError when ffmpeg fails."""
+    import numpy as np
+
+    from . import audit, cancel, gpu
+    w, h = int(size[0]), int(size[1])
+    # The card hands its pictures back with the two colour planes woven together (NV12), and
+    # ffmpeg turns that into BGR with slightly different rounding than the CPU decoder's layout.
+    # Unweaving first (format=yuv420p loses nothing) makes the two give the same pixels.
+    chain = [f for f in (pick_filter(every, numbers), "format=yuv420p" if on_gpu else None) if f]
+    pick = ["-vf", ",".join(chain)] if chain else []
+    cmd = [need("ffmpeg"), "-v", "error", "-nostdin", *gpu.decode_args(on_gpu), "-i", str(src), "-map", "0:v:0", *pick,
+           "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+    audit.tool("ffmpeg", cmd, purpose=purpose)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    n = w * h * 3
+    try:
+        while True:
+            raw = proc.stdout.read(n)
+            if len(raw) < n:
+                break
+            yield np.frombuffer(raw, np.uint8).reshape(h, w, 3)
+        err = proc.stderr.read().decode(errors="replace").strip().splitlines()
+        if proc.wait() != 0:
+            cancel.check()
+            raise RuntimeError("ffmpeg failed while reading " + Path(src).name + ":\n" + "\n".join(err[-10:]))
+        for i in range(len(err)):
+            gpu.decoder_warning(err[:i + 1])
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        proc.stdout.close()
+        proc.stderr.close()

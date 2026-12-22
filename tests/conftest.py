@@ -18,6 +18,15 @@ if "REELSTUDIO_HOME" not in os.environ:
     os.environ["REELSTUDIO_HOME"] = tempfile.mkdtemp(prefix="reelstudio-tests-")
 
 
+# The suite runs on the CPU and never asks the real model server whether somebody is being
+# answered: other jobs on this machine use the graphics card, and a unit test must neither wait
+# for them nor take memory from them. Tests of the GPU paths switch them on themselves
+# (monkeypatch.setenv) against stand-ins; the ones that need the real card are opt-in
+# (REELSTUDIO_TEST_GPU=1, see tests/test_gpu_real.py).
+os.environ.setdefault("REELSTUDIO_GPU", "off")
+os.environ.setdefault("REELSTUDIO_YIELD", "off")
+
+
 def isolate(monkeypatch, root: Path) -> SimpleNamespace:
     """Point every module's workspace paths at `root` (the code binds them at import time)."""
     from app import clips, comfy, core, history, server

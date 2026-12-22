@@ -8,7 +8,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from . import audit, cancel, llm
+from . import audit, cancel, gpu, llm
 from .core import BUS, Project, load_settings
 
 # (name, title, model-kind or None, module)
@@ -168,6 +168,18 @@ class Ctx:
         cancel.check()
         audit.decision(what, choice, why, rule, **evidence)
 
+    def warn(self, msg: str, **evidence) -> None:
+        """Something worked, but not the way it should (app/gpu.py: work the graphics card was
+        to do ran on the CPU). Told three times: the log, the audit trail, and a line that
+        stays on the step's card in the GUI."""
+        cancel.check()
+        seen = self.project.state.get("steps", {}).get(self.name, {}).get("warnings") or []
+        if msg in seen:                               # said once: melt reports every decoder it could not open
+            return
+        self._log("WARNING: " + msg)
+        audit.decision("warning", msg, "the step went on, in a slower or second-best way", "gpu-first", **evidence)
+        self.project.step_update(self.name, warnings=seen + [msg])
+
     def progress(self, frac: float) -> None:
         cancel.check()
         now = time.time()
@@ -229,6 +241,22 @@ def _rename_by_topic(project: Project) -> Project:
     return p
 
 
+def _next_local_model(i: int, keep: tuple[str, ...]) -> str | None:
+    """The llama.cpp model the step after step number `i` runs (None: it runs none, or there
+    is no next step)."""
+    for name, _title, kind in STEPS[i + 1:]:
+        if name in keep:
+            continue
+        spec = (load_settings().get("steps") or {}).get(name) or ""
+        if kind not in ("llm", "vision") or spec.partition(":")[0] not in (llm.LOCAL, "lmstudio"):
+            return None
+        try:
+            return llm.resolve(spec).partition(":")[2] or None
+        except Exception:
+            return spec.partition(":")[2] or None
+    return None
+
+
 def run_project(project: Project, start: str = "ingest", keep: tuple[str, ...] = ()) -> None:
     """Run every step from `start` to the end. Steps named in `keep` that already finished are
     left exactly as they are (e.g. keep=("cut", "hooks") re-renders a reel with new overlays or
@@ -249,7 +277,7 @@ def run_project(project: Project, start: str = "ingest", keep: tuple[str, ...] =
         if name in keep:
             continue
         project.step_update(name, status="pending", progress=0, error=None,
-                            artifacts=[], started=None, ended=None)
+                            artifacts=[], started=None, ended=None, warnings=[])
     project.update(status="running", current_step=start)
 
     for i, (name, title, _kind) in enumerate(STEPS):
@@ -265,14 +293,21 @@ def run_project(project: Project, start: str = "ingest", keep: tuple[str, ...] =
         ctx.log_path.write_text("", encoding="utf-8")
         llm.set_sink(ctx.model_io)
         llm.set_think(think)
+        gpu.bind(ctx)                                 # warnings and "waiting for the GPU" go to this step
         t_step = time.time()
         project.update(current_step=name)
         project.step_update(name, status="running", started=time.time(),
                             model=ctx.model if _kind else None)
         try:
             ctx.log(f"── {title} ──")
+            gpu.wait_for_interactive()                # interactive wins: never start while someone is being answered
             mod = importlib.import_module(f"app.steps.{name}")
             mod.run(ctx)
+            # a step that emptied the model server for its own GPU work, or used another model
+            # than the one the interactive apps expect: put theirs back (unless the next step
+            # loads its own right away)
+            if llm.changed_server():
+                llm.restore_home(ctx.log, _next_local_model(i, keep))
         except cancel.Stopped:
             _step_stopped(project, ctx, name, t_step)
             return
@@ -513,6 +548,11 @@ class JobQueue:
                     traceback.print_exc()
                     _mark_failed(slug, e)
             finally:
+                gpu.bind(None)
+                try:
+                    llm.restore_home()                                    # also after a job that failed or was stopped
+                except Exception:
+                    traceback.print_exc()
                 with self._cv:
                     slug = self.current or slug                           # renamed while it ran
                     self.current = self._token = None

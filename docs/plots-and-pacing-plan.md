@@ -109,6 +109,13 @@ A legacy reel with no parent is a recording with one clip; legacy long videos ke
 Per-reel calls (approve, unapprove, reject, caption, stop, rerun, open, download, file) take the plot
 reel's slug and are unchanged. The old `/hook` endpoint goes away. Events on the websocket: today's `project`/`step`
 events carry the slug; the front end refetches the affected clip or recording.
+What the page relies on (made explicit by the front end, nothing new to build):
+- `steps[]` of `/api/state` is in running order: the shared steps up to and including `plot`, then the
+  steps every plot has for itself. The page reads the first group from the clip, the second from the plot's
+  `reel`, and sends RE-RUN to that same project.
+- A clip or recording whose plots are all held has the status `held`.
+- `legacy_reel` is a key of the `/plots` answer. `legacy: false` with `plots: []` means "not planned yet": the
+  clip's own project then says why (`status`, `current_step`, `note`, the step's `error`).
 Any addition the front end needs is made here first, in this document.
 
 ## Front end

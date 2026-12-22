@@ -125,31 +125,29 @@ def _patch(gray, cx: float, cy: float, w: float, h: float):
 
 
 def _detect(src: str, fps: float, log) -> tuple[list[dict], int, int, int]:
-    """Every face per sample with its mouth + eye patches (full-resolution pixels)."""
+    """Every face per sample with its mouth + eye patches (full-resolution pixels). About six
+    frames a second are looked at: ffmpeg decodes (on the graphics card first) and hands over
+    only those; the faces are found by YuNet (app/faces.py, on the card first)."""
     import cv2
 
-    from ..core import ASSETS
+    from .. import faces as face_finder
+    from .. import gpu
+    from ..media import frames, video_info
 
-    cap = cv2.VideoCapture(src)
-    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    info = video_info(src)
+    W, H = info["width"], info["height"]
     every = max(1, round(fps / 6))
-    det = None
-    samples, i, W, H = [], 0, 0, 0
-    while True:
-        ok = cap.grab()
-        if not ok:
-            break
-        if i % every == 0:
-            ok, frame = cap.retrieve()
-            if not ok:
-                break
-            H, W = frame.shape[:2]
-            sw, sh = 640, int(640 * H / W)
-            k = W / sw
+    sw, sh = 640, int(640 * H / W)
+    k = W / sw
+    gpu.make_room(gpu.vram_mb(decode=[(W, H)], torch=True), log)
+    det = face_finder.detector((sw, sh), 0.6, 0.3, 50, log)
+
+    def look(on_gpu: bool) -> list[dict]:
+        samples = []
+        for j, frame in enumerate(frames(src, (W, H), on_gpu, every, "read ~6 frames a second (to look for faces)")):
+            if j % 30 == 0:
+                gpu.breathe()                     # interactive wins: a safe point every few seconds of video
             small = cv2.resize(frame, (sw, sh))
-            if det is None:   # OpenCV YuNet face detector (assets/models/yunet.onnx)
-                det = cv2.FaceDetectorYN.create(str(ASSETS / "models" / "yunet.onnx"), "",
-                                                (sw, sh), 0.6, 0.3, 50)
             _, faces = det.detect(small)
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             found = []
@@ -163,12 +161,14 @@ def _detect(src: str, fps: float, log) -> tuple[list[dict], int, int, int]:
                 found.append({"x": (x + w / 2) / W, "y": (y + h / 2) / H, "w": w / W,
                               "mouth": _patch(gray, x + w / 2, y + 0.80 * h, 0.55 * w, 0.35 * h),
                               "upper": _patch(gray, x + w / 2, y + 0.38 * h, 0.80 * w, 0.30 * h)})
-            samples.append({"t": round(i / fps, 3), "faces": found})
-        i += 1
-    cap.release()
+            samples.append({"t": round(j * every / fps, 3), "faces": found})
+        return samples
+
+    samples = gpu.first("video", "the video is decoded to look for faces", look, log)
+    face_finder.release()
     log(f"sampled {len(samples)} frames, faces found in {sum(1 for s in samples if s['faces'])}, "
         f"2+ faces in {sum(1 for s in samples if len(s['faces']) > 1)}")
-    return samples, W, H, n
+    return samples, W, H, round(info["duration"] * fps)
 
 
 class Lenses:
@@ -201,9 +201,8 @@ def _faces_360(frame, lenses: Lenses, views: list, det) -> list[dict]:
     from .. import sphere
 
     found = []
-    for view, mx, my in views:
-        flat = cv2.remap(frame, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-        _, faces = det.detect(flat)
+    flats = [cv2.remap(frame, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT) for _, mx, my in views]
+    for (view, _, _), faces in zip(views, det.detect_many(flats)):       # all views in one run of the network
         for f in faces if faces is not None else []:
             x, y, w, h = (float(v) for v in f[:4])       # YuNet: x y w h, eyes, nose, mouth corners, score
             if w < 4 or h < 4 or sphere.angular_width(view, x + w / 2, y + h / 2, w) < MIN_FACE_DEG:
@@ -348,10 +347,10 @@ def _detect_360(frames, lenses: Lenses, step: float, log, progress=None, expect:
     says - insta360_io.analysis_frames); step: seconds from one sample to the next."""
     import cv2
 
-    from .. import sphere
-    from ..core import ASSETS
+    from .. import faces as face_finder
+    from .. import gpu, sphere
 
-    det = cv2.FaceDetectorYN.create(str(ASSETS / "models" / "yunet.onnx"), "", (VIEW_W, VIEW_H), 0.6, 0.3, 50)
+    det = face_finder.detector((VIEW_W, VIEW_H), 0.6, 0.3, 50, log)                  # on the graphics card first
     views = []
     for yaw in VIEW_YAWS:
         v = sphere.View.of(yaw, VIEW_PITCH, VIEW_W, VIEW_H, hfov=VIEW_HFOV)
@@ -366,6 +365,7 @@ def _detect_360(frames, lenses: Lenses, step: float, log, progress=None, expect:
         samples.append({"t": round(k * step, 3), "turned": round(turned, 2), "faces": _faces_360(frame, lenses, views, det)})
         if progress and expect and k % 12 == 0:
             progress(min(k / expect, 1.0))
+            gpu.breathe()                             # interactive wins: a safe point every two seconds of video
     _place_mouths(samples)
     most = max((len(s["faces"]) for s in samples), default=0)
     log(f"sampled {len(samples)} frames of the two fisheye pictures ({len(VIEW_YAWS)} flat views each), faces found in "
@@ -676,35 +676,55 @@ def run(ctx) -> None:
     spk = [p.get("speaker") for p in track] if track else [None]   # hand-edited tracks: no cuts
 
     import cv2
+
+    from .. import gpu
+    from ..media import frames
     out = ctx.dir / "reframed.mp4"
-    ff_cmd = ["ffmpeg", "-y", "-loglevel", "error",
-         "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{OUT_W}x{OUT_H}", "-r", str(fps), "-i", "-",
-         "-i", str(src), "-map", "0:v", "-map", "1:a",
-         "-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p",
-         "-c:a", "copy", "-shortest", "-movflags", "+faststart", str(out)]
-    audit.tool("ffmpeg", ff_cmd, purpose="encode the 9:16 crop (frames piped from the camera path)")
-    ff = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE)
-    cap = cv2.VideoCapture(str(src))
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 1
-    i = 0
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        t = i / fps
-        px, py = crop_at(tsl, xsl, ysl, spk, t)       # HC1-HC3: a cut, never a whip-pan
-        cx, cy = float(px) * W, float(py) * H
-        x0 = int(min(max(cx - cw / 2, 0), W - cw))
-        y0 = int(min(max(cy - ch * HEADROOM, 0), H - ch))
-        crop = frame[y0:y0 + ch, x0:x0 + cw]
-        ff.stdin.write(cv2.resize(crop, (OUT_W, OUT_H), interpolation=cv2.INTER_AREA).tobytes())
-        i += 1
-        if i % 30 == 0:
-            ctx.progress(0.3 + 0.7 * i / total)
-    cap.release()
-    ff.stdin.close()
-    if ff.wait() != 0:
-        raise RuntimeError("ffmpeg failed while writing reframed.mp4")
+    total = max(1, round(probe["duration"] * fps))
+    gpu.make_room(gpu.vram_mb(decode=[(W, H)], encode=[(OUT_W, OUT_H)], programs=2, torch=True), ctx.log)
+
+    def render(on_gpu: bool) -> None:
+        """Every frame decoded (ffmpeg), cropped along the camera path (here), encoded (ffmpeg)."""
+        ff_cmd = ["ffmpeg", "-y", "-loglevel", "error",
+                  "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{OUT_W}x{OUT_H}", "-r", str(fps), "-i", "-",
+                  "-i", str(src), "-map", "0:v", "-map", "1:a",
+                  *gpu.encode_args(17, "fast", (OUT_W, OUT_H), on_gpu),
+                  "-c:a", "copy", "-shortest", "-movflags", "+faststart", str(out)]
+        audit.tool("ffmpeg", ff_cmd, purpose="encode the 9:16 crop (frames piped from the camera path)")
+        ff = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        failed = None
+        try:
+            try:
+                for i, frame in enumerate(frames(src, (W, H), on_gpu, 1, "read every frame (to crop it to 9:16)")):
+                    t = i / fps
+                    px, py = crop_at(tsl, xsl, ysl, spk, t)       # HC1-HC3: a cut, never a whip-pan
+                    cx, cy = float(px) * W, float(py) * H
+                    x0 = int(min(max(cx - cw / 2, 0), W - cw))
+                    y0 = int(min(max(cy - ch * HEADROOM, 0), H - ch))
+                    crop = frame[y0:y0 + ch, x0:x0 + cw]
+                    ff.stdin.write(cv2.resize(crop, (OUT_W, OUT_H), interpolation=cv2.INTER_AREA).tobytes())
+                    if (i + 1) % 30 == 0:
+                        ctx.progress(0.3 + 0.7 * (i + 1) / total)
+                        gpu.breathe()                             # interactive wins: a safe point every second of video
+            finally:
+                try:
+                    ff.stdin.close()
+                except OSError:
+                    pass
+        except Exception as e:                                    # perhaps only the echo of the encoder giving up
+            failed = e
+        except BaseException:                                     # a stop: end the encoder, pass it on
+            ff.kill()
+            ff.wait()
+            raise
+        said = ff.stderr.read().decode(errors="replace").strip()
+        ff.stderr.close()
+        if ff.wait() != 0:
+            raise RuntimeError("ffmpeg failed while writing reframed.mp4" + (":\n" + said if said else ""))
+        if failed is not None:
+            raise failed
+
+    gpu.first("video", "the 9:16 crop is decoded and encoded", render, ctx.log)
     ctx.artifact(out, "reframed 9:16 video")
 
 
@@ -718,9 +738,16 @@ def detect_clip(files: list, layout: str, pieces: list, rate, cfg: dict, fisheye
     n = len(reel360.samples(reel360.clip_frames(pieces), every))                           # SM1
     log(f"reading {n} of the clip's {reel360.clip_frames(pieces)} frames from the camera's files "
         f"({len(pieces)} piece(s), every {every}th frame, each lens at {side}x{side})")
-    frames = insta360_io.analysis_frames(files, layout, pieces, rate, cfg["swap_lenses"], every, side)
+    from .. import faces as face_finder
+    from .. import gpu
     lenses = Lenses(2 * side, side, cfg["fisheye_fov"], sphere.turn_matrix(cfg["yaw"], cfg["pitch"], cfg["roll"]))
-    return _detect_360(frames, lenses, float(every / rate), log, progress, n)
+    gpu.make_room(gpu.vram_mb(decode=[(fisheye_h, fisheye_h)] * 2, torch=6), log)
+    try:
+        return gpu.first("video", "the camera's files are decoded to look for faces", lambda on_gpu: _detect_360(
+            insta360_io.analysis_frames(files, layout, pieces, rate, cfg["swap_lenses"], every, side, on_gpu),
+            lenses, float(every / rate), log, progress, n), log)
+    finally:
+        face_finder.release()
 
 
 def _run_360(ctx, whole: dict) -> None:
@@ -801,6 +828,9 @@ def _run_360(ctx, whole: dict) -> None:
     out = ctx.dir / "reframed.mp4"
     for old in ctx.dir.glob("view*.cmd"):
         old.unlink()
-    insta360_io.render(files, layout, pieces, rate, cfg, changes, turn, sound, out, (OUT_W, OUT_H), fps, ctx.dir,
-                       progress=lambda f: ctx.progress(0.3 + 0.7 * f), log=ctx.log)
+    from .. import gpu
+    gpu.make_room(gpu.vram_mb(decode=[(fh, fh)] * 2, encode=[(OUT_W, OUT_H)], programs=2, torch=6), ctx.log)
+    gpu.first("video", "the 9:16 view is decoded and encoded", lambda on_gpu: insta360_io.render(
+        files, layout, pieces, rate, cfg, changes, turn, sound, out, (OUT_W, OUT_H), fps, ctx.dir,
+        progress=lambda f: ctx.progress(0.3 + 0.7 * f), log=ctx.log, on_gpu=on_gpu), ctx.log)
     ctx.artifact(out, "reframed 9:16 video")

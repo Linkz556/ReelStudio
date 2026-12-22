@@ -714,8 +714,12 @@ def _thumb(slug: str) -> Path | None:
     with file_lock(thumb):                         # two calendars open: one ffmpeg, not two writers
         if not thumb.exists() or thumb.stat().st_mtime < video.stat().st_mtime:
             tmp = thumb.with_name("thumb.tmp.jpg")
-            for at in ("1.5", "0"):                # a reel shorter than 1.5 s still gets its first frame
-                subprocess.run([find("ffmpeg") or "ffmpeg", "-v", "error", "-y", "-ss", at, "-i", str(video),
+            from . import gpu
+            # the graphics card decodes first; the plain run after it is the CPU (one frame: no warning)
+            for at, on_gpu in [(at, g) for g in ([True, False] if gpu.wanted("video") else [False]) for at in ("1.5", "0")]:
+                # a reel shorter than 1.5 s still gets its first frame
+                subprocess.run([find("ffmpeg") or "ffmpeg", "-v", "error", "-y", *gpu.decode_args(on_gpu), "-ss", at,
+                                "-i", str(video),
                                 "-frames:v", "1", "-vf", "scale=180:-2:out_range=full,format=yuvj420p",
                                 "-q:v", "4", str(tmp)], timeout=30,
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

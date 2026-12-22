@@ -234,6 +234,41 @@ def test_render_refuses_a_melt_without_frei0r_instead_of_writing_black_video(ree
     assert not out.exists()
 
 
+def test_render_whose_gpu_encode_fails_is_done_by_the_cpu_and_says_so(reel, monkeypatch):
+    """The failure is forced: the 'graphics card' run of melt is given an encoder that does not
+    exist (melt would quietly go on with an encoder of its own choosing). The reel must still be
+    made, by the CPU with the usual settings, and the step must carry the warning - in the log,
+    in the audit trail and in the state the page draws. (No real card is touched: CUDA is told
+    there is none.)"""
+    from app import gpu, pipeline
+    from app.core import Project
+    out = reel.project.dir / "render" / f"{reel.slug}.mp4"
+    out.unlink(missing_ok=True)
+    monkeypatch.setenv("REELSTUDIO_GPU", "on")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    monkeypatch.setattr(gpu, "make_room", lambda need, log=None: False)
+    real, asked = gpu.melt_args, []
+
+    def melt_args(crf, preset, size, on_gpu, gop=None):
+        asked.append(on_gpu)
+        return real(crf, preset, size, False, gop) + (["vcodec=no_such_encoder"] if on_gpu else [])
+    monkeypatch.setattr(gpu, "melt_args", melt_args)
+    pipeline.run_project(Project(reel.slug), "render")
+    st = Project(reel.slug).state
+    assert st["status"] == "awaiting_review", _steps(reel.slug)
+    assert asked == [True, False]                                        # the card first, then the CPU
+    assert out.stat().st_size > 10_000
+    warnings = st["steps"]["render"]["warnings"]
+    assert len(warnings) == 1 and "the reel is encoded on the CPU because" in warnings[0], warnings
+    step_dir = next(d for d in (reel.project.dir / "steps").iterdir() if d.name.endswith("_render"))
+    assert "WARNING: the reel is encoded on the CPU" in (step_dir / "log.txt").read_text()
+    trail = (step_dir / "audit.jsonl").read_text()
+    assert "gpu-first" in trail and "the reel is encoded on the CPU" in trail
+    monkeypatch.setenv("REELSTUDIO_GPU", "off")                          # a later run without the trouble: no warning left
+    pipeline.run_project(Project(reel.slug), "render")
+    assert not Project(reel.slug).state["steps"]["render"].get("warnings")
+
+
 def test_rerun_from_a_late_step_leaves_earlier_steps_untouched(reel):
     from app import pipeline
     from app.core import Project

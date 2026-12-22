@@ -193,27 +193,31 @@ def out_plan(pieces: Sequence[Sequence[int]], rate: Fraction, fps) -> list[tuple
 
 # --------------------------------------------------------------------------- reading the camera's files
 #
-# Decoding and encoding are each described in ONE place, so that a GPU can be switched in later
-# (planned: a setting; NVDEC = "-hwaccel cuda" before -i, NVENC = "-c:v h264_nvenc" with its own
-# quality arguments). Today both are the CPU.
+# Decoding and encoding are each described in ONE place - and which processor does them is
+# app/gpu.py's business (the graphics card first: NVDEC before the -i, NVENC for the reel).
 
-def decode_args(path, start: float | None = None, length: float | None = None) -> list[str]:
+def decode_args(path, start: float | None = None, length: float | None = None, on_gpu: bool = False) -> list[str]:
     """ffmpeg input arguments for one file, optionally only [start, start + length) of it
     (an accurate seek: decoding starts at the key frame before and drops what comes too early)."""
+    from . import gpu
     seek = [] if start is None else ["-ss", f"{start:.6f}"]
-    return seek + ([] if length is None else ["-t", f"{length:.6f}"]) + ["-i", str(path)]
+    return gpu.decode_args(on_gpu) + seek + ([] if length is None else ["-t", f"{length:.6f}"]) + ["-i", str(path)]
 
 
-def encode_args() -> list[str]:
-    """ffmpeg output arguments for the reel's picture (what Reframe has always written)."""
-    return ["-c:v", "libx264", "-preset", "fast", "-crf", "17", "-pix_fmt", "yuv420p"]
+REEL_CRF, REEL_PRESET = 17, "fast"       # what Reframe has always asked x264 for
 
 
-def lens_inputs(files: Sequence, start: float, length: float) -> list[str]:
+def encode_args(size: Sequence[int] = (1080, 1920), on_gpu: bool = False) -> list[str]:
+    """ffmpeg output arguments for the reel's picture."""
+    from . import gpu
+    return gpu.encode_args(REEL_CRF, REEL_PRESET, size, on_gpu)
+
+
+def lens_inputs(files: Sequence, start: float, length: float, on_gpu: bool = False) -> list[str]:
     """One piece as ffmpeg input(s): the file, or the two lens files of a "two_files" recording."""
     args: list[str] = []
     for f in files:
-        args += decode_args(f, start, length)
+        args += decode_args(f, start, length, on_gpu)
     return args
 
 

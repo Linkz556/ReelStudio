@@ -169,32 +169,45 @@ def _face_boxes(ctx, tl: dict, slots: list[dict]) -> None:
     model = ASSETS / "models" / "yunet.onnx"
     if not video.exists() or not model.exists():
         return
-    cap = cv2.VideoCapture(str(video))
-    det = cv2.FaceDetectorYN.create(str(model), "", (540, 960), 0.6, 0.3, 50)
+    from .. import faces as face_finder
+    from .. import gpu
+    from ..media import frames, video_info
     fps = tl.get("fps", 30)
 
     def src_frame(t: float):
         return out_to_src(tl["clips"], int(t * fps))         # invariant TM1
 
-    for s in slots:
-        boxes = []
-        for k in range(4):
-            sf = src_frame(s["start"] + (s["end"] - s["start"]) * k / 3 - (0.02 if k == 3 else 0))
-            if sf is None:
-                continue
-            cap.set(cv2.CAP_PROP_POS_FRAMES, sf)
-            ok, frame = cap.read()
-            if not ok:
-                continue
+    # the four moments of every window, as frame numbers of the reframed video
+    wanted = [[src_frame(s["start"] + (s["end"] - s["start"]) * k / 3 - (0.02 if k == 3 else 0)) for k in range(4)]
+              for s in slots]
+    numbers = sorted({n for row in wanted for n in row if n is not None})
+    if not numbers:
+        return
+    info = video_info(video)
+    size = (info["width"], info["height"])
+    gpu.make_room(gpu.vram_mb(decode=[size], torch=True), ctx.log)
+    det = face_finder.detector((540, 960), 0.6, 0.3, 50, ctx.log)
+
+    def look(on_gpu: bool) -> dict:
+        """The biggest face in each wanted frame: one pass over the video, decoded by ffmpeg (on
+        the graphics card first), only the wanted frames handed over."""
+        seen = {}
+        for n, frame in zip(numbers, frames(video, size, on_gpu, purpose="read the frames the windows are placed by",
+                                            numbers=numbers)):
             _, faces = det.detect(cv2.resize(frame, (540, 960)))
             if faces is not None and len(faces):
                 x, y, w, h = (float(v) * 2 for v in max(faces, key=lambda f: f[2] * f[3])[:4])
-                boxes.append((x, y, x + w, y + h))
+                seen[n] = (x, y, x + w, y + h)
+        return seen
+
+    seen = gpu.first("video", "the reframed video is decoded to find the speaker's face", look, ctx.log)
+    face_finder.release()
+    for s, row in zip(slots, wanted):
+        boxes = [seen[n] for n in row if n in seen]
         if boxes:
             x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
             x1, y1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
             s["face"] = [int(x0), int(y0), int(x1 - x0), int(y1 - y0)]
-    cap.release()
 
 
 def _place(ctx, slots: list[dict]) -> None:

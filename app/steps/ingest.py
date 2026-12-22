@@ -79,11 +79,19 @@ def _normalize_flat(ctx, st: dict, kept: Path) -> None:
 
     fps = ctx.settings["fps"]
     out = ctx.dir / "normalized.mp4"
-    run_ffmpeg(["-i", str(kept), "-vf", f"fps={fps},format=yuv420p",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "16",
-                "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
-                "-movflags", "+faststart", str(out)],
-               duration=info["duration"], progress=ctx.progress, log=ctx.log)
+    from .. import gpu
+    size = (info["width"], info["height"])
+    card_decodes = gpu.can_decode(info.get("vcodec"))                                             # EN4
+    if not card_decodes:
+        gpu.cpu_only("video", "the raw footage is decoded", f"the graphics card has no decoder for "
+                     f"{info.get('vcodec') or 'this kind of video'} (the normalized video is still encoded on the card)", ctx.log)
+    gpu.make_room(gpu.vram_mb(decode=[size] if card_decodes else [], encode=[size]), ctx.log)
+    gpu.first("video", "the normalized video is decoded and encoded", lambda on_gpu: run_ffmpeg(
+        [*gpu.decode_args(on_gpu and card_decodes), "-i", str(kept), "-vf", f"fps={fps},format=yuv420p",
+         *gpu.encode_args(16, "fast", size, on_gpu),
+         "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+         "-movflags", "+faststart", str(out)],
+        duration=info["duration"], progress=ctx.progress, log=ctx.log), ctx.log)
     norm = video_info(out)
     write_json(ctx.dir / "probe.json", {"raw": info, "normalized": norm})
     ctx.artifact(out, "normalized video")

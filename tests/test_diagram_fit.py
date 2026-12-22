@@ -563,6 +563,7 @@ def test_FS_order_for_a_picture_that_depends_on_small_text(tmp_path, monkeypatch
     rules = {d["what"].split()[0]: d["rule"] for d in seen if " layout " in d["what"]}
     assert rules == {"#0": "FS2", "#1": "FS2", "#2": "FS3, SPL3", "#3": "FS3, SPL3", "#4": "FS4"}   # SPL3: no face here
     assert any("already has 2 full screen" in t for d in seen if d["what"].startswith("#2") for t in d["tried"])
+    assert "depends on small text or fine detail" in dropped[0]["reason"]
 
 
 def test_FS1_a_worthy_picture_that_needs_detail_goes_full_screen(tmp_path, monkeypatch):

@@ -455,7 +455,11 @@ def arrange(items: Sequence[dict], pace: str, dur: float, fps: int, runs: Sequen
             out[it["index"]] = {"index": it["index"], "mode": "none", "content": None, "rect": None, "dy": 0,
                                 "start": it["start"], "end": it["end"], "face": list(zf) if zf else None,
                                 "core": list(zc) if zc else None,
-                                "why": "; ".join(tried) or "nothing to show", "rule": "FS4",
+                                "why": "; ".join(tried) or (
+                                    "the picture depends on small text or fine detail: unreadable in a window, "
+                                    "not worth the full screen (FW1-FW5), and no diagram or other readable "
+                                    "candidate stands by" if it.get("unreadable") else "nothing to show"),
+                                "rule": "FS4",
                                 "numbers": {}, "tried": tried}
             continue
         if got["mode"] == "full":

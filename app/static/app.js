@@ -201,6 +201,10 @@ function renderStep(s) {
   const activity = $(".activity", el);
   if (status !== "running") activity.textContent = status === "error" ? (d.error || "") : status === "stopped" ? "stopped by you" : "";
   else if (!activity.textContent) activity.textContent = d.activity || "";
+  // what did not go the way it should (work the graphics card was to do ran on the CPU): stays on the card
+  let warn = $(".warnings", el);
+  if (!warn) activity.after(warn = Object.assign(document.createElement("div"), { className: "warnings" }));
+  warn.replaceChildren(...(d.warnings || []).map((w) => Object.assign(document.createElement("p"), { textContent: `WARNING: ${w}`, title: w })));
   $(".bar > div", el).style.width = `${Math.round((status === "done" ? 1 : num(d.progress)) * 100)}%`;
   $(".bar", el).classList.toggle("busy", status === "running" && !(d.progress > 0.01));
   const think = $(".think input", el);

@@ -214,6 +214,31 @@ def check_gpu() -> Check:
     return Check("GPU", OK, f"{name}, {mb / 1024:.0f} GB{more}")
 
 
+def check_gpu_video() -> Check:
+    """Can ffmpeg decode and encode on the graphics card (app/gpu.py: GPU first)? Looks only at
+    what this ffmpeg was built with - the card itself is not touched."""
+    name = "GPU video (NVDEC / NVENC)"
+    ffmpeg = tools.find("ffmpeg")
+    if not ffmpeg:
+        return Check(name, WARN, "ffmpeg not found", "see the ffmpeg check")
+    from . import gpu
+    if not gpu.wanted("video"):
+        return Check(name, OK, "switched off (settings gpu.video, or REELSTUDIO_GPU=off): video runs on the CPU")
+    _, encoders = _run([ffmpeg, "-hide_banner", "-encoders"])
+    _, accels = _run([ffmpeg, "-hide_banner", "-hwaccels"])
+    lacking = [e for e in ("h264_nvenc", "hevc_nvenc") if f" {e} " not in encoders] + ([] if "cuda" in accels.split() else ["cuda (NVDEC)"])
+    if lacking:
+        return Check(name, WARN, f"this ffmpeg build lacks {', '.join(lacking)} - video is decoded and encoded on the "
+                     "CPU (slower; every step that does so shows a warning)",
+                     "install an ffmpeg built with NVIDIA support (Ubuntu's own ffmpeg package has it), or put "
+                     '{"gpu": {"video": "off"}} in config/settings.local.json to stop the warnings')
+    code, _ = _run(["nvidia-smi", "-L"], 10)
+    if code != 0:
+        return Check(name, WARN, "ffmpeg can use an NVIDIA card but none was found - video runs on the CPU, with a "
+                     "warning on every step", 'put {"gpu": {"video": "off"}} in config/settings.local.json to stop the warnings')
+    return Check(name, OK, "h264_nvenc, hevc_nvenc, cuda decoding")
+
+
 def check_whisperx(s: dict | None, deep: bool = True) -> Check:
     name = "WhisperX (transcription)"
     lacking = [m for m in ("torch", "whisperx") if not _has(m)]
@@ -303,7 +328,7 @@ def run_checks(quick: bool = False) -> list[Check]:
     checks: list[Callable[[], Check]] = [
         check_python, check_packages, check_settings, check_folders, check_disk, check_port,
         check_ffmpeg, check_melt, check_kdenlive, check_fonts,
-        lambda: check_chromium(launch=not quick), check_gpu,
+        lambda: check_chromium(launch=not quick), check_gpu, check_gpu_video,
         lambda: check_whisperx(s, deep=not quick), lambda: check_comfyui(s), lambda: check_llm(s),
     ]
     out = []

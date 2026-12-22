@@ -91,7 +91,8 @@ function readRec(d) {                            // titles and reasons are model
     slug: str(c.slug) || null, pieces: Array.isArray(c.pieces) ? c.pieces.filter((p) => Array.isArray(p) && p.length === 2) : [] })) };
 }
 function readClip(d) {
-  return { ...d, legacy_reel: str(d?.legacy_reel) || null, plots: list(d?.plots).filter((p) => Number.isInteger(p.id)).map((p, i) => ({ ...p, n: i + 1,
+  return { ...d, legacy_reel: str(d?.legacy_reel) || null, plots: list(d?.plots).filter((p) => Number.isInteger(p.id)).map((p) => ({ ...p, n: p.id + 1,     // n: the number in the reel's folder name and in the logs
+   
     title: str(p.title), goal: str(p.goal), why: str(p.why), reel: str(p.reel) || null, status: str(p.status), weak: p.weak === true,
     hook: { kind: str(p.hook?.kind), text: str(p.hook?.text), seconds: num(p.hook?.seconds) }, ending: str(p.ending?.text), cta: str(p.cta),
     middle: list(p.middle).map((m) => ({ point: str(m.point), text: str(m.text) })).filter((m) => m.point || m.text),
@@ -153,7 +154,12 @@ async function loadDetail(slug, again = true) {
   const known = DET[slug];
   if (known && !again && known.state?.updated === project(slug)?.updated) return;
   const newest = fresh(`detail:${slug}`), d = await api(`/api/projects/${enc(slug)}`);
+  if (d?.state) sameReel(slug, d.state);
   if (newest() && d?.state) DET[slug] = { state: d.state, logs: d.logs || {}, caption: typeof d.caption === "string" ? d.caption : "" };
+}
+/* A clip that is planned again uses its reels' names again. Text typed for the old plot is not for the new one. */
+function sameReel(slug, state) {
+  if (DET[slug] && DET[slug].state.created !== state.created) delete DRAFTS[slug];
 }
 /* Which plot is on the page: the one that already is; when the clip is opened, the user's last
    choice, or else the first plot with a video. */
@@ -872,7 +878,7 @@ const EVENTS = {
     if (stepOwner(ev.step) === ev.slug) S.steps.forEach((x, i) => { if (x.name === ev.step) renderStep(x, i); });
   },
   project(ev) {
-    if (DET[ev.slug] && ev.state) { DET[ev.slug].state = ev.state; renderAll(); }
+    if (DET[ev.slug] && ev.state) { sameReel(ev.slug, ev.state); DET[ev.slug].state = ev.state; renderAll(); }
     refreshSoon(); EVENTS.planner();             // an approval or rejection changes the calendar too
   },
   planner() { dispatchEvent(new Event("reelstudio:planner")); },      // planner.js listens

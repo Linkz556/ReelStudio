@@ -17,8 +17,8 @@ STEPS: list[tuple[str, str, str | None]] = [
     ("transcribe",   "Transcribe",        "transcribe"),
     ("split",        "Find Clips",        "llm"),
     ("reframe",      "Reframe 9:16",      None),
-    ("cut",          "Clip & Cut",        "llm"),
-    ("hooks",        "Hooks",             "llm"),
+    ("plot",         "Plot",              "llm"),
+    ("cut",          "Pace & Cut",        None),
     ("assemble",     "Assemble",          None),
     ("overlay_plan", "Overlay Plan",      "llm"),
     ("overlays",     "Overlays",          "image"),
@@ -31,33 +31,96 @@ STEPS: list[tuple[str, str, str | None]] = [
 ]
 STEP_NAMES = [s[0] for s in STEPS]
 
+# Who runs what (docs/plots-and-pacing-plan.md, "Model of the data"):
+#   a RECORDING with several topics (kind "source") runs ingest .. split; its clips are made from it
+#   a CLIP (kind "clip", one topic) runs ingest .. plot - the steps every plot of it shares
+#   a PLOT REEL (kind "reel" with plot_of) runs cut .. post_caption and READS the shared steps in
+#     its clip's folder: no copy, no second reframe
+#   a reel made before plots existed (kind "reel", no plot_of) keeps the folders it has
+SHARED = STEP_NAMES[:STEP_NAMES.index("plot") + 1]
+REEL_STEPS = STEP_NAMES[STEP_NAMES.index("cut"):]
+RETIRED = ("hooks",)                 # steps of older versions: their folders are still readable
+
+
+def is_plot_reel(state: dict) -> bool:
+    return bool(state.get("plot_of"))
+
+
+def is_legacy_reel(state: dict) -> bool:
+    """A reel made before plots existed: one project that holds every step, hooks included.
+    Such a project is kind "reel" - or, older still, has no kind at all but a Hooks step."""
+    if state.get("plot_of") or state.get("kind") in ("source", "clip"):
+        return False
+    return state.get("kind") == "reel" or "hooks" in (state.get("steps") or {})
+
+
+def owner(project: Project, name: str) -> Project:
+    """The project whose folder holds step `name` for `project`: its clip for a shared step of a
+    plot reel (found under the clip's current name, should it have been renamed), else itself."""
+    st = project.state
+    if name in SHARED and is_plot_reel(st):
+        clip = current_slug(str(st["plot_of"]))
+        if clip and clip != project.slug:
+            return Project(clip)
+    return project
+
+
+def find_step_dir(project: Project, name: str) -> Path | None:
+    """The folder of step `name` in this project, whatever number it carries: the current one
+    (steps/NN_name) or the one an older step order gave it (a reel made before the Plot step has
+    05_cut and 06_hooks). Reading never renames anything: opening an old project changes nothing."""
+    base = project.dir / "steps"
+    if name in STEP_NAMES:
+        d = base / f"{STEP_NAMES.index(name) + 1:02d}_{name}"
+        if d.is_dir():
+            return d
+    found = sorted(d for d in base.glob(f"[0-9][0-9]_{name}") if d.is_dir()) if base.is_dir() else []
+    return found[0] if found else None
+
 
 def step_path(project: Project, name: str) -> Path:
-    """Exact folder for a step at its current position (steps/NN_name)."""
-    d = project.dir / "steps" / f"{STEP_NAMES.index(name) + 1:02d}_{name}"
-    if not d.exists():
+    """The folder that holds step `name` for this project (see owner, find_step_dir)."""
+    d = find_step_dir(owner(project, name), name)
+    if d is None:
         raise FileNotFoundError(f"step output '{name}' missing - run that step first")
     return d
 
 
-def _remove_stale_dirs(project: Project) -> None:
-    """Step folders from an older step order (e.g. 03_reframe before 'split' existed) are
-    renumbered to the current order so their outputs stay usable; folders of steps that no
-    longer exist move to steps/_old/."""
-    import shutil
+def _remove_stale_dirs(project: Project, keep_retired: bool = False) -> list[str]:
+    """Step folders from an older step order (e.g. 03_reframe before 'split' existed, 05_cut
+    before 'plot') are renumbered to the current order so their outputs stay usable; folders of
+    steps that no longer exist move to steps/_old/ (keep_retired: they stay - a reel made before
+    plots existed that is run again in place still shows its hooks). Only ever called when a
+    project is RUN (run_project) - never when it is opened, listed or played.
+    Returns what it did, for the log."""
     base = project.dir / "steps"
     valid = {f"{i + 1:02d}_{n}" for i, n in enumerate(STEP_NAMES)}
+    done: list[str] = []
     for d in sorted(base.glob("[0-9][0-9]_*")) if base.exists() else []:
-        if d.name in valid:
+        if d.name in valid or not d.is_dir():
             continue
         name = d.name[3:]
+        if name in RETIRED and keep_retired:
+            continue
         target = base / f"{STEP_NAMES.index(name) + 1:02d}_{name}" if name in STEP_NAMES else None
         if target is not None and not target.exists():
             d.rename(target)
+            done.append(f"{d.name} -> {target.name}")
         else:
-            (base / "_old").mkdir(exist_ok=True)
-            shutil.move(str(d), base / "_old" / d.name)
+            done.append(f"{d.name} -> _old/{_retire(base, d).name}")
     _fix_artifact_paths(project)
+    return done
+
+
+def _retire(base: Path, d: Path) -> Path:
+    """Move a step folder to steps/_old/ under a name that is free (nothing is ever replaced)."""
+    import shutil
+    (base / "_old").mkdir(exist_ok=True)
+    dest, n = base / "_old" / d.name, 2
+    while dest.exists():
+        dest, n = base / "_old" / f"{d.name}.{n}", n + 1
+    shutil.move(str(d), dest)
+    return dest
 
 
 def _fix_artifact_paths(project: Project) -> None:
@@ -201,7 +264,7 @@ class Ctx:
 
 # --------------------------------------------------------------------------- runner
 
-THINK_DEFAULT = {"split": False, "cut": True, "hooks": False, "overlay_plan": True, "overlay_check": False,
+THINK_DEFAULT = {"split": False, "plot": True, "overlay_plan": True, "overlay_check": False,
                  "post_caption": False}
 
 
@@ -210,12 +273,18 @@ def project_settings_think(step: str) -> bool:
 
 
 def _rename_by_topic(project: Project) -> Project:
-    """Projects/<date>-<filename> -> Projects/<date>_<topic> once Clip & Cut knows the topic."""
+    """Projects/<date>-<filename> -> Projects/<date>_<topic> once the Plot step knows the topic.
+    Done once, and only while no plot reel exists: a reel reads its clip's folder and its
+    Kdenlive project names files in it, so a clip that has reels is never moved (RN1)."""
     import shutil
     from .core import PROJECTS, read_json, slugify
+    from . import plots
     st = project.state
-    topic = (read_json(step_path(project, "cut") / "cuts.json") or {}).get("topic", "").strip()
+    topic = str((read_json(step_path(project, "plot") / "plots.json") or {}).get("topic") or "").strip()
     if not topic:
+        return project
+    if st.get("renamed_from") or plots.reels_of(project.slug):                 # RN1
+        project.update(title=topic)
         return project
     short = topic.split(":", 1)[1] if ":" in topic and len(topic.split(":", 1)[1].strip()) > 8 else topic
     date = time.strftime("%Y-%m-%d", time.localtime(st.get("created", time.time())))
@@ -241,6 +310,41 @@ def _rename_by_topic(project: Project) -> Project:
     return p
 
 
+def upgrade_legacy(project: Project) -> list[str]:
+    """A reel made before plots existed is planned again: its project becomes a CLIP. Its shared
+    steps (ingest .. reframe) stay; the folders of its old cut, hooks and everything after them
+    move to steps/_old/ (nothing is deleted - the old render stays in render/ too), and its
+    plots are rendered as plot reels beside it. Returns the lines to put in the log.
+    Only ever called when the user re-runs such a reel from Assemble or an earlier step."""
+    base = project.dir / "steps"
+    moved = []
+    for d in sorted(base.glob("[0-9][0-9]_*")) if base.exists() else []:
+        if d.name[3:] in REEL_STEPS or d.name[3:] in RETIRED:
+            moved.append(f"{d.name} -> _old/{_retire(base, d).name}")
+    st = project.state
+    project.update(kind="clip", upgraded_from="reel", upgraded_at=time.time(),
+                   steps={k: v for k, v in st["steps"].items() if k in SHARED})
+    return ["this reel was made before plots existed: it is planned again as a clip, and each plot "
+            "becomes its own reel beside it",
+            "its old cut, hooks and edit were moved to steps/_old/ (" + ", ".join(moved) + "); the old "
+            "render stays in render/" if moved else "it had no old edit to set aside"]
+
+
+def first_step(state: dict, start: str) -> str:
+    """The step a run of this project really starts at, given the one asked for.
+    Invariants: FS1 a recording with several topics never runs past Find Clips; FS2 a clip never
+    runs past Plot; FS3 a plot reel never runs a shared step (they are its clip's); FS4 any
+    other project starts where it was asked to."""
+    i = STEP_NAMES.index(start)
+    if state.get("kind") == "source":
+        return STEP_NAMES[min(i, STEP_NAMES.index("split"))]
+    if is_plot_reel(state):
+        return STEP_NAMES[max(i, STEP_NAMES.index("cut"))]
+    if state.get("kind") == "clip" or (is_legacy_reel(state) and i <= STEP_NAMES.index("assemble")):
+        return STEP_NAMES[min(i, STEP_NAMES.index("plot"))]
+    return start
+
+
 def _next_local_model(i: int, keep: tuple[str, ...]) -> str | None:
     """The llama.cpp model the step after step number `i` runs (None: it runs none, or there
     is no next step)."""
@@ -258,23 +362,36 @@ def _next_local_model(i: int, keep: tuple[str, ...]) -> str | None:
 
 
 def run_project(project: Project, start: str = "ingest", keep: tuple[str, ...] = ()) -> None:
-    """Run every step from `start` to the end. Steps named in `keep` that already finished are
-    left exactly as they are (e.g. keep=("cut", "hooks") re-renders a reel with new overlays or
-    framing without asking the LLM for new cuts or hooks).
+    """Run every step this project runs, from `start` on (first_step: a recording stops after
+    Find Clips, a clip after Plot, a plot reel runs Pace & Cut .. Post Caption). Steps named in
+    `keep` that already finished are left exactly as they are (e.g. keep=("reframe",) plans a
+    clip again without framing it again).
+    A reel made before plots existed is run in place from Overlay Plan or later; from an earlier
+    step it is planned again (upgrade_legacy) - both said in the log.
     A stop (JobQueue.stop) ends the run at the step it is in: that step and the project become
     "stopped" - see _step_stopped. A step that had already finished stays "done"."""
-    # a long video's own project only ever runs up to Find Clips (its clips are the reels)
-    if project.state.get("kind") == "source" and STEP_NAMES.index(start) > STEP_NAMES.index("split"):
-        start = "split"
+    st = project.state
+    legacy = is_legacy_reel(st)
+    start = first_step(st, start)
     start_i = STEP_NAMES.index(start)
     if cancel.stopped():                              # stopped before it began: nothing is reset
         mark_stopped(project.slug, start)
         return
+    notes: list[str] = []
+    in_place = legacy and start_i > STEP_NAMES.index("plot")
+    if legacy and not in_place:
+        notes += upgrade_legacy(project)
+    elif legacy:
+        notes.append("this reel was made before plots existed: it is run again in place, with the cut "
+                     "and hook it already has (re-run from Assemble or earlier to plan it as plots)")
     keep = tuple(k for k in keep if (project.state.get("steps", {}).get(k) or {}).get("status") == "done")
-    _remove_stale_dirs(project)
+    renumbered = _remove_stale_dirs(project, keep_retired=in_place)
+    if renumbered:
+        notes.append("step folders of an older step order were renumbered: " + ", ".join(renumbered))
+    mine = REEL_STEPS if is_plot_reel(st) else STEP_NAMES
     # reset this step and everything after it (except the kept ones)
     for name in STEP_NAMES[start_i:]:
-        if name in keep:
+        if name in keep or name not in mine:
             continue
         project.step_update(name, status="pending", progress=0, error=None,
                             artifacts=[], started=None, ended=None, warnings=[])
@@ -300,6 +417,9 @@ def run_project(project: Project, start: str = "ingest", keep: tuple[str, ...] =
                             model=ctx.model if _kind else None)
         try:
             ctx.log(f"── {title} ──")
+            for note in notes:
+                ctx.log("note: " + note)
+            notes = []
             gpu.wait_for_interactive()                # interactive wins: never start while someone is being answered
             mod = importlib.import_module(f"app.steps.{name}")
             mod.run(ctx)
@@ -326,11 +446,6 @@ def run_project(project: Project, start: str = "ingest", keep: tuple[str, ...] =
             return
         audit.end("done", time.time() - t_step)
         project.step_update(name, status="done", progress=1.0, ended=time.time(), activity=None)
-        if name == "cut":
-            try:
-                project = _rename_by_topic(project)
-            except Exception as e:
-                ctx.log(f"could not rename project folder: {e}")
         if name == "split" and project.state.get("kind") == "source":
             for later in STEP_NAMES[i + 1:]:
                 project.step_update(later, status="skipped", progress=0)
@@ -341,10 +456,37 @@ def run_project(project: Project, start: str = "ingest", keep: tuple[str, ...] =
             BUS.publish({"type": "split_done", "slug": project.slug, "children": new})
             _write_audit_report(project)
             return
+        if name == "plot":                            # a clip ends here: its plots are the reels
+            _finish_clip(project, ctx, i)
+            return
 
     project.update(status="awaiting_review", current_step=None)
     _write_audit_report(project)
     BUS.publish({"type": "review_ready", "slug": project.slug})
+
+
+def _finish_clip(project: Project, ctx: Ctx, i: int) -> None:
+    """The Plot step is done: name the clip's folder after its topic (before any reel points at
+    it, RN1), make one reel project per plot that is not weak, and queue them. A weak-ending
+    plot is held: it is rendered only when the user asks (POST .../plots/{id}/render)."""
+    from . import plots
+    try:
+        project = _rename_by_topic(project)
+    except Exception as e:
+        ctx._log(f"could not rename project folder: {e}")
+    for later in STEP_NAMES[i + 1:]:
+        project.step_update(later, status="skipped", progress=0)
+    made: list[str] = []
+    try:
+        made = plots.make_reels(project, log=ctx._log)
+    except Exception as e:
+        ctx._log(f"could not make the plot reels: {e}")
+        traceback.print_exc()
+    project.update(status="plotted", current_step=None, kind="clip")
+    for slug in made:
+        jobs().submit(slug, "cut")
+    BUS.publish({"type": "plot_done", "slug": project.slug, "reels": made})
+    _write_audit_report(project)
 
 
 RECORDS = ("log.txt", "model_io.jsonl", "audit.jsonl")

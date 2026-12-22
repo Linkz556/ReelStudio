@@ -222,7 +222,9 @@ def state():
                        if e.insta360 and not e.waiting_for},
         "inbox_waiting": [{"name": e.name, "why": e.waiting_for} for e in entries if e.waiting_for],
         "upload": {"max_bytes": _upload_limit(), "ext": sorted(VIDEO_EXT)},      # the page checks before it sends
-        "projects": [p.state for p in Project.all()],
+        # kind / parent / plot_of / plot_id are always there (None when the project has none)
+        "projects": [{"kind": None, "parent": None, "plot_of": None, "plot_id": None, **p.state}
+                     for p in Project.all()],
         "current": j.current, "queue": j.pending(),
     }
 
@@ -411,19 +413,95 @@ def stop(slug: str):
     return {"ok": True, "was": was, "status": Project(current_slug(slug) or slug).state.get("status")}
 
 
-@app.post("/api/projects/{slug}/hook")
-def choose_hook(slug: str, hook_id: int = Body(..., embed=True)):
+# ------------------------------------------------------------------ recordings, clips, plots
+# docs/plots-and-pacing-plan.md, "API contract". The three GETs only read (app/plots.py): opening
+# the page never moves or rewrites anything in a project, old or new.
+
+@app.get("/api/recordings")
+def recordings():
+    from . import plots
+    return plots.recordings()
+
+
+@app.get("/api/recordings/{slug}")
+def recording(slug: str):
+    from . import plots
+    _project(slug)
+    return plots.recording(slug)
+
+
+@app.get("/api/clips/{slug}/plots")
+def clip_plots(slug: str):
+    from . import plots
+    _project(slug)
+    return plots.clip_plots(slug)
+
+
+def _clip(slug: str) -> Project:
+    """The clip named in a URL (a plot reel's name means its clip). 400 for a recording with
+    several topics: its clips have the plots."""
+    from .pipeline import current_slug, is_plot_reel
     p = _project(slug)
-    try:
-        options = (core.read_json(step_path(p, "hooks") / "hooks.json") or {}).get("options", [])
-    except FileNotFoundError:
-        options = []
-    if hook_id not in [h.get("id") for h in options]:
-        raise HTTPException(400, "no such hook for this project")
-    _not_busy(slug)
-    p.update(selected_hook=hook_id)
-    jobs().submit(slug, "assemble")
+    st = p.state
+    if is_plot_reel(st):
+        p = _project(current_slug(str(st["plot_of"])) or "")
+        st = p.state
+    if st.get("kind") == "source":
+        raise HTTPException(400, "this is a recording with several clips - plots belong to one clip")
+    return p
+
+
+@app.post("/api/clips/{slug}/plot")
+def choose_plot(slug: str, plot_id: int = Body(..., embed=True)):
+    """Remember which plot of the clip is shown. Never renders anything."""
+    from . import plots
+    p = _clip(slug)
+    if plot_id not in [x.get("id") for x in plots.load(p).get("plots", [])]:
+        raise HTTPException(400, "no such plot for this clip")
+    p.update(selected_plot=plot_id)
     return {"ok": True}
+
+
+_render_lock = threading.Lock()
+
+
+@app.post("/api/clips/{slug}/plots/{plot_id}/render")
+def render_plot(slug: str, plot_id: int):
+    """RENDER ANYWAY: make and queue the reel of a held plot (one with a weak ending).
+    409 when that plot already has a reel (rendered, running or waiting)."""
+    from . import plots
+    p = _clip(slug)
+    plot = next((x for x in plots.load(p).get("plots", []) if x.get("id") == plot_id), None)
+    if plot is None:
+        raise HTTPException(404, "no such plot for this clip")
+    with _render_lock:                             # two clicks make one reel
+        if jobs().busy(p.slug):
+            raise HTTPException(409, "this clip is being planned right now - wait for it to finish")
+        if plot_id in plots.reels_of(p.slug):
+            raise HTTPException(409, "this plot is already rendered or queued")
+        reel = plots.make_reel(p, plot)
+        jobs().submit(reel, "cut")
+    BUS.publish({"type": "project", "slug": p.slug, "state": p.state})
+    return {"ok": True, "reel": reel}
+
+
+@app.post("/api/clips/{slug}/replan")
+def replan(slug: str):
+    """Run the Plot step again. The reels of the old plots are set aside in Projects/_old/
+    (never deleted). 409 when a plot is approved, or the clip or one of its reels is busy."""
+    from . import plots
+    p = _clip(slug)
+    reels = plots.reels_of(p.slug)
+    if jobs().busy(p.slug) or any(jobs().busy(r) for r in reels.values()):
+        raise HTTPException(409, "this clip or one of its plots is running or queued - wait, or stop it first")
+    states = {r: Project(r).state for r in reels.values()}
+    if any(st.get("status") == "approved" for st in states.values()) or p.state.get("status") == "approved":
+        raise HTTPException(409, "a plot of this clip is approved - unapprove it before planning again")
+    if any(st.get("status") in ("running", "queued", "stopping") for st in states.values()):
+        raise HTTPException(409, "a plot of this clip is running or queued - wait, or stop it first")
+    moved = plots.archive_reels(p)
+    jobs().submit(p.slug, "plot")
+    return {"ok": True, "archived": moved}
 
 
 _making: set[tuple[str, int]] = set()      # (source project, clip) being cut right now

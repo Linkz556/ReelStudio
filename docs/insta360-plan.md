@@ -80,6 +80,11 @@ one-face-per-voice match gave his voice to the remaining face.
 
 ## Body motion, confident links, wide shots (2026-12-21) - what replaced it
 
+> Later the same day the rows "Gates" to "Confidence" of this table, and how the constants were
+> chosen below, were replaced: who talks is now asked of the whole recording, each person scored
+> against themselves. See "Recording-level links". Camera turning, who is who (now with tracks
+> that end), the body patch, the wide shot and the track / render rows still stand.
+
 Decided by the user: (a) body / gesture motion as evidence for people whose mouth cannot be seen,
 (c) a wide shot whenever the talker cannot be named with confidence; never show a person who is not
 talking. 360 path only - flat footage is byte-identical (tests/test_reframe_flat_unchanged.py:
@@ -146,7 +151,7 @@ are computed after Find Clips, only for the time ranges that become reels.
 | Transcribe | reads `sound.m4a` (`media.sound_file`: `normalized.mp4` when there is one). |
 | Find Clips | unchanged. A child (`clips.make_child`, also the hand-made ones from the GUI list) is NOT a video: the recording's files are hard-linked into its `source/` (same disk: no copy; when the disk cannot link, `insta360.dir` names the recording's folder instead) and `project.json` gets `insta360.pieces` - the clip's time ranges as frame ranges `[fs, fe)` on the camera's own grid (29.97, not 30). The transcript is re-timed with `remap_segments` as before, with the camera's rate. |
 | Ingest of a child | nothing to move; cuts the clip's sound for its pieces (no picture decoded), one still, `probe.json` with the pieces. |
-| Reframe | the only place pixels of the sphere are computed, for the clip's pieces only, read one piece at a time: (1) every 5th frame, each lens shrunk to 1440x1440 in ffmpeg right after decoding, piped as raw frames; the six face views, the per-face views, the body patches and the horizon ring are cut STRAIGHT out of the two fisheye pictures (`sphere.fisheye_maps`, no stitched picture in between); voices from the clip's `sound.m4a`; the tracker (body motion, confident links, wide shots) is untouched. (2) ffmpeg renders 1080x1920 from the same files in one resampling: accurate seek per piece -> `hstack` -> `fps` -> `v360=input=dfisheye:output=flat` (cubic) steered by a `sendcmd` script per piece (`view-NN.cmd`) -> raw frames piped into one x264 encoder with the sound. `crop_track.json` is as before (editable, lockable; `t` = seconds into the clip). |
+| Reframe | the only place pixels of the sphere are computed: (1) every 5th frame, each lens shrunk to 1440x1440 in ffmpeg right after decoding, piped as raw frames; the six face views, the per-face views, the body patches and the horizon ring are cut STRAIGHT out of the two fisheye pictures (`sphere.fisheye_maps`, no stitched picture in between); of the whole RECORDING, once, by the first clip made from it, kept in the recording's `tracker360/`; voices from the recording's `sound.m4a`; who talks is decided there and handed to each clip (see "Recording-level links"). (2) ffmpeg renders 1080x1920 from the same files in one resampling: accurate seek per piece -> `hstack` -> `fps` -> `v360=input=dfisheye:output=flat` (cubic) steered by a `sendcmd` script per piece (`view-NN.cmd`) -> raw frames piped into one x264 encoder with the sound. `crop_track.json` is as before (editable, lockable; `t` = seconds into the clip). |
 
 A short recording that is not split is one clip = the whole recording (`pieces: [[0, frames]]`).
 
@@ -206,24 +211,125 @@ pixels instead of bilinear stitch -> x264 -> bilinear view.
 
 ### The tracker on the new path
 
-- The three people of the 6 s excerpt are three steady tracks at yaw 45 / 128 / 201 (as before).
-- 40 s from 2:00 (`tests/test_insta360_real.py`, the hand-checked voices): presenter +0.67
-  (bystander +0.10), camera holder +0.77 (-0.10); one wide shot 6.8-10.8 s on the holder at 110
-  degrees; the silent bystander never shown. The stitched version had +0.68 / +0.17 and +0.85 / -0.17
-  and the same shots.
-- The 71 s Find Clips clip ("Securing Your Home AI Network", 2:19-3:20 + 4:29-5:10 in 8 pieces):
-  old and new code give the same track (cuts within 0.1 s, yaw within 1 degree). **Both are wrong
-  for most of it:** the presenter talks at the whiteboard throughout, and the camera shows the
-  silent bystander from 0-9.8 s and 11.5-68.2 s (the holder's two remarks are right). Seen in the
-  samples: the presenter is one person id in the first piece and another from the second on (he
-  moves between pieces; the bystander does not), and his voice scores +0.13 against the
-  bystander's +1.25. Not caused by this rework and not fixed in it (the tracker was to stay as it
-  is). Likely reasons, not yet tested: a clip cut down to one person's sentences has almost no
-  silence to measure each person against (NS1-NS5 assume some) and no second voice to contrast
-  with; and at every piece boundary the "sample right before" is seconds or minutes earlier
-  (body change, camera turning and identity are all measured across the jump). The stronger fix is
-  to link voices to faces on the RECORDING's timeline (which has silence and every voice) and
-  hand each clip its links.
+First version (same tracker as on the stitched video, fed from the fisheye pictures): the three
+people of the 6 s excerpt were three steady tracks at yaw 45 / 128 / 201 and the 40 s excerpt
+from 2:00 came out as before - but the real 71 s Find Clips clip ("Securing Your Home AI
+Network", 2:19-3:20 + 4:29-5:10 in 8 pieces) showed the SILENT BYSTANDER from 0-9.8 s and
+11.5-68.2 s while the presenter talked at the whiteboard. The stitched version did the same.
+That is fixed by the next section; what the tracker does now:
+
+- Faces, body patches, the horizon ring and the camera's turning are read as before, ~6 frames a
+  second, straight from the two fisheye pictures - but of the whole RECORDING, once, as a stream:
+  no picture is kept, only where each face is, who it is and how much its mouth and its body
+  changed since the sample before (`reframe._Watch`, `_detect_360`).
+- A clip never looks at pictures for the tracker any more. It is handed the recording's samples
+  inside its pieces and the recording's answer for each of its sentences (`reframe.clip_of`), and
+  frames every piece by itself (`reframe.follow_360`).
+
+## Recording-level links (2026-12-21)
+
+**The bug.** A reel is a handful of pieces of a long recording. The 71 s clip above is 15
+sentences, 13 of them one man's, in 8 pieces from two minutes that lie a minute apart. Asked of
+the clip, "whose voice is this?" has nothing to go by: no silence to measure anybody against
+(the scores were normalised by silence), no second voice to contrast with, and at every piece
+boundary the "sample right before" was seconds or minutes earlier - body change, camera turning
+and identity were all measured across the jump.
+
+**Measured before anything was built** (whole recording read once for research: 4,446 samples;
+truth made by hand - who is the presenter / the bystander / the camera holder at every moment,
+read off a yaw-over-time plot and checked on face crops; the three men swap roles twice in the
+12 minutes; 127 of 206 sentences have a known voice, 565 s):
+
+| Question | Answer |
+|---|---|
+| Is it only the piece boundaries? | No. The old rule on every continuous 40 s stretch of the recording (voices from the whole recording): 39 voice links right, **15 wrong**, 21 unlinked. The evidence itself was unreliable. |
+| The old mouth measure (patch change minus 0.8 x upper-face change) | talking vs not talking, same person: 0.5 of the pairs in the right order - a coin. Taking the upper face's change off removes the signal with the noise. |
+| A registered mouth measure (lay the two face pictures on each other first, mouth change as a RATIO of what is left in the upper face; frontal faces only) | 0.68-0.86 in the right order. In 0-316 s the presenter's voice against the three people: presenter +0.54, bystander +0.09, holder -0.62. |
+| Body patch change | says something for the person at the whiteboard, little otherwise: true talkers scored -0.39 .. +0.42 against themselves, others -0.55 .. +0.18. |
+| Comparing people with each other (the old VS3 / margin between the best two faces) | leaks with three people: whoever is busiest wins whatever the voice. Each person against THEMSELVES (this voice heard / not heard) does not. |
+| Never-ending tracks over 12 minutes | 50 ids, several people in one id (they change places). Ending a track when the person is unseen for 6 samples (1 s): 173 tracks, 22 long ones, 15 faces of a second person in total. |
+| Clothes, face recognition | all three wear the same dark shirt; there is no face-recognition model on the machine. Identity stays "who stands where while in sight". |
+
+**What is built** (360 path only; flat footage byte-identical, golden tests unchanged):
+
+| Piece | What it does | Where, invariants |
+|---|---|---|
+| Tracks that end | a face never continues a track unseen for more than 6 samples, and no track crosses a jump in the footage (a new piece) | `speaker.link_tracks(expire=, fresh=)` LT7, LT8; `speaker.Linker` (the same, one sample at a time) |
+| Mouth | the face's own 96x96 picture (evened, blurred); mouth window by the detector's mouth corners; change of the mouth window at its best offset (+-2 px) divided by (change of the upper face at its best offset (+-4 px) + 1). Only when both samples are frontal (eyes >= 0.33 of the face width), the camera turned <= 3 degrees and the person moved <= 3 degrees | `reframe.face_boxes` FB1, `mouth_change` MC1-MC2, `_Watch` |
+| Body | as before (`body_box`, `patch_change`), same gates | `reframe._Watch` |
+| What is heard | per sample: the voice of the sentence it lies in, "unknown voice" (not used either way), or silence | `links360.sample_states` ST1-ST3 |
+| Score | per (voice, track): (mean while the voice is heard - mean of the track's other measured samples) / spread of both. Needs 18 samples on either side and the voice's samples from 3 sentences (3+ samples each). Mouth score if there is one, else body score | `speaker.contrast_scores` CS1-CS4, `links360.links` |
+| A sentence gets a face | the best-scoring person in the picture (seen in >= half of the sentence's samples) when: score >= 0.35; this voice is that person's own best; everybody else in the picture trails by >= 0.3 or - having no score for this voice - clearly answers to another. Somebody nothing is known about could be the one: no face | `speaker.sentence_links` SL1-SL5, `own_voices` |
+| Otherwise wide | the people in the picture who may be the one, likeliest first, at most 3: not whose MOUTH answers to another voice, not whose mouth was watched and stayed still for this one (mouth score < 0.05); a body never rules anybody out. Nobody left: everybody in the picture | `speaker.wide_people` WP1-WP3, `links360.links` LK1-LK4, then `sphere.wide_view` as before |
+| Kept in the recording | `tracker360/faces.json` (0.5 MB for 12 minutes) and `links.json` in the RECORDING's project folder, each with a fingerprint of what it was made from (files, pieces, settings, constants / samples, transcript, rule); a second reel of the same recording, and a hand-made clip, read them | `reframe.seen_360`, `answer_360`, `links360.keep / read_kept` |
+| The clip | the recording's samples whose frame lies inside its pieces, on the clip's timeline, the first sample of each piece put at the piece's first frame; the recording's answer per sentence (`src_id`) | `links360.clip_samples` CL1-CL4, `reframe.clip_of` |
+| Every piece by itself | who is shown, the camera path and the wide shots are worked out per piece; track samples carry `piece`, and the picture cuts wherever speaker, wide or piece changes. Before a piece's first usable sentence: the first talker if in sight, else wide | `reframe.follow_360` |
+| Not a clip | a project with no recording behind it (or whose recording's project, transcript or sound is gone - the log says which) is its own recording: same code, its own pieces, kept in its Reframe folder | `reframe._recording_of` |
+
+Invariants the task asked for, and where they are tested (Hypothesis, `tests/test_links360.py`,
+`tests/test_speaker.py`): no id on both sides of a piece boundary and a piece tracked as if the
+footage before it had never been (LT8); each piece of a clip gives the very same track alone as
+inside the clip; a clip's samples and answers are a restriction of the recording's (CL1, SL4,
+LK3); a clip that is the whole recording gets all of its samples in order; adding a piece - of
+pure silence too - changes no answer and no sample of the other pieces.
+
+### How the constants were chosen
+
+Sentence-seconds over the 565 s with a known voice, against the hand truth; "wrong" = a face
+that is not the talker's.
+
+| Setting | right / wrong / wide |
+|---|---|
+| **track ends after 6 samples, score >= 0.35, margin 0.3, 18 samples, 3 sentences** (built) | **339 / 0 / 226** |
+| the same, tracks ending after 12, 18, 60 samples | 0 wrong each |
+| the same on every 40 / 80 / 160 s stretch taken as a recording of its own | 103 / 332 / 451 right, 0 wrong each |
+| 2 sentences instead of 3 | 22 s wrong from 12 samples expiry on (the holder grins through two of the bystander's sentences) |
+| score >= 0.25, margin 0.25 | 17 s wrong on two 40 s stretches |
+| an unmeasured person in the picture does NOT block a link | wrong links whenever the presenter faces the board next to a busy listener |
+| a very strong leader (>= 0.6) may ignore an unmeasured bystander | +26 s right at 6 samples expiry, but 24 s wrong at 18 and 60: not robust, left out |
+
+The production code gives the same 338.9 / 0 / 225.9 s on the recording as the research code.
+Wide shots, same recording: the talker is the first person of the shot in 211 s, the second in
+7 s, not in it in 7.5 s (in 5 of those the talker's face was not found at all); 46 s are
+sentences in an unknown voice (wide on whoever is there, or no cut when shorter than 1 s).
+
+### Result on real clips (same settings for all; frames looked at at every cut and mid-shot)
+
+Reframe run for real on each (REELSTUDIO_HOME in a scratch folder); who is shown per sentence
+against the hand truth. A = the presenter of the first five minutes (curly hair, glasses), B =
+the bystander (at the whiteboard from 9:30), C = the bearded man who holds the camera until 7:13.
+
+| Clip | Pieces | Close-up of the talker | Close-up of somebody else | Wide with the talker | Wide without the talker | Voice unknown |
+|---|---|---|---|---|---|---|
+| "Securing Your Home AI Network" 71 s (the bug) | 8 | 65.7 s (A 13 sentences, C 2) | **0** (was 66 s) | 0 | 0 | 0.8 s (stays on A) |
+| "Agentic AI and the File System" 58 s | 5 | 43.7 s | 0 | 12.5 s (C at the whiteboard, in profile) | 0 | 0 |
+| "The AI Sandbox" 48 s | 5 | 22.2 s | 0 | 22.5 s (B draws on the whiteboard, back half turned) | 0 | 0 |
+| excerpt 2:00-2:40 as a clip | 1 | 27.1 s | 0 | 3.4 s | 0 | 2.3 s |
+| excerpt 5:00-5:40 as a clip | 1 | 13.5 s | 0 | 19.4 s (B walks over while talking) | 1.5 s (A's face not found; the holder is shown wide) | 1.1 s |
+| excerpt 10:00-10:40 as a clip | 1 | 11.6 s | 0 | 15.6 s | 0 | 1.5 s |
+
+The same three excerpts each as a recording of its OWN (what forty seconds dropped in the Inbox
+alone get - far less to go by): 22.0 / 9.5 / 0 s close-up of the talker, 0 s of anybody else,
+the rest wide. The old code had a face for every voice there ("six links right"); on the sliding
+40 s stretches it also had 15 wrong ones. A short lone excerpt is now mostly wide by design.
+
+### What it costs (shoot 079, 12.4 min, 20 cores, CPU decode)
+
+The recording is read once, in the Reframe of the FIRST clip made from it (not in Ingest: a
+recording nobody cuts a reel from costs nothing):
+
+| | wall | CPU | peak memory |
+|---|---|---|---|
+| faces of the whole recording (4,446 samples) | 177 s | ~1,575% (2,450 s user + 420 s system) | 1.7 GB in ffmpeg (two 2880x2880 decoders), 0.2 GB in Python |
+| voices of the whole recording + scores + answers | 4.5 s | - | 1.8 GB (the voice model) |
+| every later Reframe of a clip of that recording | 20-39 s for 40-71 s clips (the render; the tracker reads two small files) | | |
+
+The full stitch that was removed took ~28 min at ~1,870% and 9 GB and wrote 21 GB; this is 3 min
+and writes 0.5 MB. Nearly all of it is decoding the two 2880x2880 H.264 streams at 30 frames a
+second to keep every 5th (measured apart: 16 s per minute of footage at 670%). It goes through
+`reel360.lens_inputs` / `decode_args` like every other read, so decoding on the graphics card
+(NVDEC) takes it over when those helpers are switched. Keyframes alone (one every 16 frames,
+0.53 s; 49 s for the recording) are too far apart to see a mouth move.
 
 ### What went with the stitch
 
@@ -420,21 +526,29 @@ Invariants (`tests/test_sphere.py`, Hypothesis):
 
 ## Open items / risks
 
-- **Voice -> face on real 360 footage**: right on the three excerpts checked (see above), on one
-  shoot. Still open: a sentence in an unknown voice is shown wide on whoever moves most then, and
-  when the people do not fit one picture that is one person - who can be a listener (seen once,
-  1.3 s). A split picture (one half per candidate) would name nobody at any distance. An
-  audio-visual active-speaker model on face crops from the full-size master remains the stronger
-  tool; sound direction is not available (dual mono).
+- **Voice -> face on real 360 footage**: on one shoot, no close-up of a non-talker in 565 s of
+  sentences with a known voice, on six real clips or on any 40-160 s stretch (see "Recording-level
+  links"). The price is wide shots: about 40% of those seconds - mostly the talker in profile at
+  the whiteboard (no mouth to measure) or somebody unmeasured in the picture. Still open:
+  (1) a talker whose face is not found at all (back to the camera) - the wide shot then shows
+  whoever is in sight (7.5 s of 565; 1.5 s in one of the six clips). Remembering where a voice's
+  face was last seen in the room would cover a turned head; not built. (2) A sentence in an
+  unknown voice (46 s of the recording) is shown wide on whoever is there, or does not move the
+  camera when shorter than 1 s - the close-up it stays on can then be a listener's (0.8-2.3 s per
+  clip). (3) One shoot, three people, one room: the constants are not checked on a second one.
+  An audio-visual active-speaker model on face crops from the full-size master remains the
+  stronger tool; sound direction is not available (dual mono).
 - A person who walks fast close to the camera gets a new id (seen once: one man, two tracks); a
   voice then finds whichever track was in sight for at least half of its sentences.
-- Without voices (the voice model unavailable) 360 footage still follows mouths alone.
+- Without voices (the voice model unavailable) every sentence of 360 footage is in an unknown
+  voice: wide shots throughout, nobody singled out.
+- The first Reframe of a recording reads all of it (3 min for 12 minutes on the CPU); two reels of
+  one recording framed at the same moment: the second waits for the first's files.
 - Not seen on a real file: one .insv with both lenses (X4 / X5; `sbs` and `two_streams` are
   tested on synthetic files only), 4-channel sound, a proxy whose length differs from its master.
 - ~~Stitching a 12 minute recording takes over 20 minutes~~ - gone: see "Stitch only what becomes
   a reel".
-- **The talker on clips made of several pieces** (the usual Find Clips result): wrong on the one
-  real clip checked, in the stitched version and now alike - see "The tracker on the new path".
+- ~~The talker on clips made of several pieces~~ - fixed: see "Recording-level links".
 
 - **Needs a real sample**: one short X-series clip (`.insv` + `.lrv`, ~20 s, two or three people
   talking) dropped in the Inbox. It settles the layout, lens order, fisheye FOV and audio channels,

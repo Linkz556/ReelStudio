@@ -50,8 +50,8 @@ def steps(names, upto: str | None = None, status: str = "done") -> dict:
     return out
 
 
-def plan(id: int, title: str, goal: str, hook: str, ending: str, seconds: float, kind="question", **over) -> dict:
-    return {"id": id, "title": title, "goal": goal, "why": "It opens on a doubt people have and settles it.",
+def plan(n: int, title: str, goal: str, hook: str, ending: str, seconds: float, kind="question", **over) -> dict:
+    return {"id": n - 1, "title": title, "goal": goal, "why": "It opens on a doubt people have and settles it.",
             "hook": {"kind": kind, "text": hook, "seconds": 3.2},
             "middle": [{"point": "what it costs", "text": "A card with 16 GB is enough."},
                        {"point": "how it runs", "text": "One program loads the model and answers you."}],
@@ -82,7 +82,7 @@ class FakeApi:
                 self.reel(slug, p)
 
     def reel(self, clip, p):
-        slug = f"{clip}-plot{p['id']}"
+        slug = f"{clip}-plot{p['id'] + 1}"
         st = p["status"]
         done = {"running": ("assemble", "running"), "queued": ("", ""), "error": ("render", "error"), "stopped": ("overlay_plan", "stopped")}
         at = done.get(st)
@@ -400,7 +400,7 @@ def test_GP2_switching_shows_the_other_plots_own_video_caption_and_steps(open_pa
     assert "PLOT 2 ONLY" in page.locator("#partPlot").inner_text() and "SHARED BY ALL 3 PLOTS" in page.locator("#partShared").inner_text()
     assert "cut log of plot two" in page.locator(".step[data-step=cut] .log").text_content()
     page.wait_for_function("() => true")
-    assert (f"/api/clips/{READY}/plot", {"plot_id": 2}) in api.posts                 # remembered ...
+    assert (f"/api/clips/{READY}/plot", {"plot_id": 1}) in api.posts                 # remembered ...
     assert not any("render" in p or "rerun" in p for p, _ in api.posts)               # ... and nothing is made again
 
 
@@ -463,6 +463,14 @@ def test_GP2_a_slow_answer_never_puts_two_plots_on_the_page(open_page, api):
         assert f"{READY}-plot2" in page.locator(part).get_attribute(what), part
 
 
+def test_GP2_the_number_is_the_reels_own_whatever_the_order(open_page, api):
+    api.plans[READY].reverse()
+    page = open_page(REC, READY)
+    pick(page, 2)
+    assert f"{READY}-plot2" in page.locator("#rvPlayer video").get_attribute("src")
+    assert page.locator("#approve").get_attribute("data-slug") == f"{READY}-plot2"
+
+
 # ------------------------------------------------------------------ GP3: live updates leave the user's work alone
 
 def test_GP3_a_playing_video_is_not_restarted_by_other_events(open_page, api):
@@ -486,7 +494,7 @@ def test_GP3_a_plot_that_becomes_ready_does_not_take_over_the_page(open_page, ap
     page = open_page(REC, WORKING)
     pick(page, 2)
     push(api, page, f"{WORKING}-plot3", status="awaiting_review", current_step=None, steps=steps(OWN))
-    api.selected[WORKING] = 3                                                            # chosen on another device
+    api.selected[WORKING] = 2                                                            # chosen on another device
     page.wait_for_function("() => document.querySelectorAll('.plot')[2].textContent.includes('AWAITING REVIEW')")
     assert "SHOWING PLOT 2" in page.locator("#rvShown").inner_text()
     push(api, page, f"{WORKING}-plot2", status="awaiting_review", current_step=None, steps=steps(OWN))
@@ -495,7 +503,7 @@ def test_GP3_a_plot_that_becomes_ready_does_not_take_over_the_page(open_page, ap
 
 
 def test_GP3_the_clip_opens_on_the_plot_chosen_last_time(open_page, api):
-    api.selected[READY] = 2
+    api.selected[READY] = 1
     page = open_page(REC, READY)
     assert "SHOWING PLOT 2" in page.locator("#rvShown").inner_text()
 
@@ -538,6 +546,15 @@ def test_GP3_a_caption_that_could_not_be_saved_stays_a_draft(open_page, api):
     assert caption(page).input_value() == "keep me"
 
 
+def test_GP3_a_draft_does_not_move_to_a_new_plot_under_the_same_name(open_page, api):
+    page = open_page(REC, READY)
+    caption(page).fill("about the old plot")
+    slug = f"{READY}-plot1"
+    api.captions[slug] = "caption of the new plot"
+    push(api, page, slug, created=api.projects[slug]["created"] + 500)                   # planned again: the folder name is used again
+    page.wait_for_function("() => document.querySelector('#caption').value === 'caption of the new plot'")
+
+
 def test_GP3_typing_and_focus_survive_a_live_update(open_page, api):
     page = open_page(REC, READY)
     caption(page).focus()
@@ -557,7 +574,7 @@ def test_GP3_typing_and_focus_survive_a_live_update(open_page, api):
 
 def test_GP4_a_weak_plot_says_why_and_is_rendered_only_when_asked(open_page, api):
     page = open_page(REC, READY)
-    card = page.locator(".plot[data-plot='3']")
+    card = page.locator(".plot[data-plot='2']")
     text = card.inner_text()
     assert "WEAK ENDING" in text and "NOT RENDERED" in text and "changes the subject" in text and "short: only 31 s" in text and "ten minutes, and it's answering" in text
     pick(page, 3)
@@ -567,7 +584,7 @@ def test_GP4_a_weak_plot_says_why_and_is_rendered_only_when_asked(open_page, api
     card.get_by_role("button", name="Render plot 3 anyway").click()
     page.locator(".toast", has_text="plot 3 queued").wait_for()
     page.wait_for_function("() => document.querySelector('#rvPlayer').textContent.includes('waiting in the queue')")
-    assert [p for p, _ in api.posts if p.endswith("/render")] == [f"/api/clips/{READY}/plots/3/render"]
+    assert [p for p, _ in api.posts if p.endswith("/render")] == [f"/api/clips/{READY}/plots/2/render"]
     assert card.get_by_role("button", name="Render plot 3 anyway").count() == 0
     push(api, page, f"{READY}-plot3", status="awaiting_review", steps=steps(OWN))
     page.locator("#rvPlayer video").wait_for()
@@ -576,7 +593,7 @@ def test_GP4_a_weak_plot_says_why_and_is_rendered_only_when_asked(open_page, api
 
 def test_GP4_render_refused_says_why(open_page, api):
     page = open_page(REC, READY)
-    api.fail["plots/3/render"] = (409, "this plot is already queued")
+    api.fail["plots/2/render"] = (409, "this plot is already queued")
     page.get_by_role("button", name="Render plot 3 anyway").click()
     page.locator(".toast.error", has_text="already queued").wait_for()
 
@@ -605,8 +622,8 @@ def test_GP5_plots_that_wait_run_fail_or_were_stopped(open_page, api):
     player.get_by_role("button", name="TRY AGAIN").click()
     page.locator(".toast", has_text="queued again").wait_for()
     assert (f"/api/projects/{WORKING}-plot3/rerun", {"step": "render"}) in api.posts
-    page.locator(".plot[data-plot='2'] .stop").click()                                   # running: asks first
-    page.locator(".plot[data-plot='2'] .stop", has_text="STOP?").click()
+    page.locator(".plot[data-plot='1'] .stop").click()                                   # running: asks first
+    page.locator(".plot[data-plot='1'] .stop", has_text="STOP?").click()
     page.wait_for_function("() => document.querySelectorAll('.plot')[1].textContent.includes('STOPPED')")
     pick(page, 2)
     page.wait_for_function("() => document.querySelector('#rvPlayer').textContent.includes('stopped by you at ASSEMBLE')")
@@ -716,7 +733,7 @@ def test_GP6_on_a_phone_a_choice_is_on_the_screen_and_nothing_sticks_out(open_pa
     assert seen("#projHead") and seen("#crumbs")                                          # not below the list of recordings
     page.click(f"#reviewBody [data-act=goto][data-slug='{READY}']")
     page.locator(".plot").first.wait_for()
-    page.locator(".plot[data-plot='2'] .t").tap()
+    page.locator(".plot[data-plot='1'] .t").tap()
     page.wait_for_timeout(300)
     assert seen("#rvShown") and "SHOWING PLOT 2" in page.locator("#rvShown").inner_text()  # the video, not only the card
     order = page.evaluate("['#projHead', '#rvPlayer', '#rvPlots', '#pipeline'].map(s => document.querySelector(s).getBoundingClientRect().top)")

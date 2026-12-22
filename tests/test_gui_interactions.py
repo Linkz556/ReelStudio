@@ -369,7 +369,7 @@ def test_a_hand_edited_cuts_file_that_is_wrong_does_not_break_the_review(open_pa
         page = open_page("2026-02-09_bad-cuts")
         assert page.get_by_role("button", name=re.compile("APPROVE")).is_enabled()
         assert page.get_by_label("Caption", exact=True).input_value() == "First caption"
-        assert "cuts.json" in page.locator("#reviewBody").inner_text()            # says what it could not show
+        page.locator("#rvCuts", has_text="cuts.json could not be read").wait_for()        # says what it could not show
     finally:
         shutil.rmtree(d)
 

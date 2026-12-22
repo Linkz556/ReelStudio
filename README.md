@@ -216,10 +216,10 @@ the llama.cpp server and models, and prints the fix for each problem.
 | 7 | Assemble | – | `timeline.json` (frame-accurate) |
 | 8 | Overlay plan | LLM | `overlay_plan.json` (editable) — images, or **terminal** inserts that type real commands |
 | 9 | Overlays | FLUX.1-schnell / web | `cand/` + `candidates.json` (2-3 candidates per window) |
-| 10 | Overlay check | vision LLM (Gemma 4) | `assets/`, `overlays.json` (kept + dropped, with scores), `check.json` |
+| 10 | Overlay check | vision LLM (Gemma 4) | `assets/`, `overlays.json` (kept + dropped, with scores; window / split / full screen), `faces.json`, `check.json` |
 | 11 | Captions | – | `captions.ass` (word-synced, fixed position) |
 | 12 | Motion Graphics | headless Chromium | `clips/NN.mov` per overlay + `clips/captions.mov` (animated, transparent), `motion.json` |
-| 13 | Kdenlive | – | `<slug>.kdenlive` (animated overlays on V2/V3, captions on V4; still PNG / `.ass` fallback) |
+| 13 | Kdenlive | – | `<slug>.kdenlive` (animated overlays on V2/V3, captions on V4; still PNG / `.ass` fallback; a split = V1 cut + Transform) |
 | 14 | Render | melt | `render/<slug>.mp4` (rendered *from* the .kdenlive) |
 | 15 | Post caption | LLM | `caption.md` |
 
@@ -229,6 +229,32 @@ that moment, then the vision model looks at every candidate image and scores *ti
 FLUX prompt, and finally a **literal diagram** drawn from the spoken words (big number,
 comparison, flow, list or quote card) — so abstract ideas like "26B parameters" still get
 a clean, on-topic window instead of slop.
+
+**Readable overlays** (the rules: `app/layout_rules.py`, `graphics.place`; the plan they come
+from: `docs/overlay-readability-plan.md`). An overlay is never made small to dodge the face:
+- A **window** is 594-918 px wide (55-85 % of the frame) and 360-640 px high. It may cover
+  hair, forehead, neck or shoulders, **never the eyes or the mouth** (the zone from eyes to
+  mouth, from the face landmarks, over the whole time the window is up).
+- When no such window covers 15 % of the face or less, the screen is **split**: an opaque panel
+  with the overlay fills the top 700 px and the speaker is moved **down** (not scaled) so eyes
+  and mouth show below it. The captions sit right under the panel for those seconds; a split
+  starts and ends between caption pages, so a caption never jumps while you read it. Right
+  after a split, a window covering up to 30 % of the face is used instead, so splits and
+  windows alternate. In Kdenlive the split is a cut on V1 with a *Transform* (`qtblend`) effect
+  you can edit; the audio is untouched.
+- **Text sizes:** diagram text at least 36 px, terminal text at least 32 px, titles at least
+  28 px (two lines in a taller title bar when needed) - of the 1080 px wide frame. A diagram
+  whose text does not fit a window at that size is shown in the split panel, then drawn for
+  the **full screen** (text at least 48 px), and only then dropped - never drawn smaller.
+- **A picture nobody can read small** (the vision check says it depends on small text or fine
+  detail): shown full screen if it is good enough for that, else a full-screen diagram of the
+  same idea, else another candidate that reads in a window, else dropped.
+- **Pace** (`overlays.pace`): `focus` shows one overlay at a time, each at least 2.5 s; `fast`
+  allows two windows at once (one above the other, both clear of eyes and mouth), each at least
+  1.5 s; `auto` (default) lets the planning model pick per reel and says why in the log.
+- Every decision is in the step log and `audit.jsonl` with its numbers (face box, zone, how
+  much of the face a window would cover, what was tried); `overlays.json` records `mode`
+  (window / split / full), `rect`, `dy` and the text sizes; `faces.json` the face over time.
 
 **Motion Graphics:** every overlay window animates in (pop / slide / wipe / poster glitch,
 never the same twice in a row), its title types itself, the picture slowly pushes in, and it
@@ -435,10 +461,13 @@ full-screen cutaways, `keys.pexels` (optional free key for more photos), `llamac
 (http://127.0.0.1:8080). To add a model: add a `[name]` section to models.ini (model + mmproj for vision)
 and restart `llama-server`.
 - `captions`: `y` (vertical centre, 1400 of 1920), `font_size`, `max_words` / `max_chars`
-  per line. No bar or box behind the words (black outline only). Captions never move.
+  per line. No bar or box behind the words (black outline only). Captions stay at `y`, except during a split, when they sit just under the panel.
 - `overlays.min_relevance` / `min_quality` (0-10): how strict the vision check is;
   `candidates_per_slot`: how many images it compares per window; `max_terminal` (2): terminal
-  inserts per video.
+  inserts per video; `max_fullscreen` (2): full screens per video, pictures and diagrams
+  together; `pace`: `"auto"` (the model picks per reel), `"focus"` (one overlay at a time,
+  at least 2.5 s each) or `"fast"` (up to two at once, at least 1.5 s each) - see
+  *Readable overlays*.
 - `motion`: `enabled` (animated clips on/off — off = still PNGs + `.ass` subtitles as before),
   `overlays`, `captions` (animate each part separately).
 - `insta360`: see *Insta360 footage* above. `gpu` and `llamacpp.home_model`: see *GPU first*.
@@ -473,7 +502,7 @@ folders. Parts that need a tool this machine lacks (melt, Chromium, bash) are sk
 
 | File | What it proves |
 |---|---|
-| `test_invariants.py`, `test_motion.py`, `test_speaker.py`, `test_split.py`, `test_overlay_*.py`, `test_sweeps.py`, `test_audit.py`, `test_llm.py` | The timing / geometry / text **math**: every invariant in the docstrings, against hundreds of random inputs (Hypothesis). |
+| `test_invariants.py`, `test_motion.py`, `test_speaker.py`, `test_split.py`, `test_overlay_*.py`, `test_layout_rules.py`, `test_diagram_fit.py`, `test_sweeps.py`, `test_audit.py`, `test_llm.py` | The timing / geometry / text **math**: every invariant in the docstrings, against hundreds of random inputs (Hypothesis). |
 | `test_server_api.py` | Every HTTP call the browser makes, on the real server: missing folders, bad input, path traversal, no desktop, no GPU, a broken settings file. |
 | `test_state_and_queue.py`, `test_settings.py` | Project files under concurrent writes; the job queue (one job at a time, no duplicates, renames); defaults + your local settings. |
 | `test_stop.py`, `test_gui_stop.py` (`-m browser`) | The **STOP** button (`app/cancel.py`, invariants C1-C5 and ST1-ST6): a stopped job's programs are gone within seconds even when they ignore SIGTERM, the next job starts, nothing stopped ever runs, half-made outputs are dropped and raw footage is not; any mix of submit and stop against a model of the queue; and in the browser, a real hour-long ingest stopped by clicking. |
@@ -496,9 +525,9 @@ changing those, run `REELSTUDIO_TEST_GPU=1 pytest tests/test_gpu_real.py` and on
 through on the GPU machine.
 
 ### Math first
-All timing/geometry math lives in pure functions (`app/timing.py`, `app/motion_math.py`, `graphics.place`, `graphics._fit`),
+All timing/geometry math lives in pure functions (`app/timing.py`, `app/motion_math.py`, `app/layout_rules.py`, `graphics.place`, `graphics._fit`),
 each with its invariants written in the docstring, e.g. *E1: end_i <= start_(i+1) - one caption on
-screen at a time*, *G2: if any position clears the face, the window clears the face*. Steps only call
+screen at a time*, *G2: a window never touches the zone from eyes to mouth - or there is no window (then the screen is split)*. Steps only call
 these functions. New features: write the invariant first, then the property test, then the code.
 
 ## Known limits (draft)

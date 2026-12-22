@@ -65,7 +65,7 @@ const label = (status) => String(status || "").replace("_", " ");
 
 async function loadState() {
   S = await api("/api/state");
-  if (!S.projects.some((p) => p.slug === selected)) selected = S.projects[0]?.slug ?? null;
+  if (!S.projects.some((p) => p.slug === selected)) setSelected(S.projects[0]?.slug ?? null);
   buildSteps(); renderLists();
   await loadDetail();
 }
@@ -76,9 +76,18 @@ async function loadDetail() {
   detail = d;
   renderHead(); S.steps.forEach(renderStep); await renderReview();
 }
-function select(slug) {
-  if (slug === selected) return;
+/* Every change of the selected project goes through here: `detail` (state + caption of the
+   selected project) and the review panel belong to ONE project, so both are dropped the moment
+   another one is selected. Setting `selected` alone once let a "project" event for the new project
+   write its state into the old project's detail - the caption box then showed (and SAVE would have
+   stored) the previous project's caption. */
+function setSelected(slug) {
+  if (slug === selected) return false;
   selected = slug; detail = null; reviewFor = null;
+  return true;
+}
+function select(slug) {
+  if (!setSelected(slug)) return;
   renderLists();
   return loadDetail();
 }
@@ -448,7 +457,7 @@ $("#inbox").addEventListener("click", (e) => {
   const ctl = e.target.closest("[data-run]");
   if (ctl) act(ctl, async () => {
     const r = await api("/api/run", { files: [ctl.dataset.run] });
-    if (!r.started.length) toast("already queued"); else { selected = r.started[0]; toast("queued"); }
+    if (!r.started.length) toast("already queued"); else { setSelected(r.started[0]); toast("queued"); }
     await loadState();
   });
 });
@@ -460,7 +469,7 @@ $("#projects").addEventListener("click", (e) => {
 $("#runAll").addEventListener("click", (e) => act(e.currentTarget, async () => {
   const r = await api("/api/run", {});
   if (!r.started.length) return toast("inbox is empty");
-  selected = r.started[0]; toast(`queued ${r.started.length} video(s)`); await loadState();
+  setSelected(r.started[0]); toast(`queued ${r.started.length} video(s)`); await loadState();
 }));
 $("#openInbox").addEventListener("click", (e) => act(e.currentTarget, () => openIn("/api/open_inbox", {})));
 
@@ -544,14 +553,15 @@ addEventListener("beforeunload", (e) => { if (UP.items.length) e.preventDefault(
 // ---------------------------------------------------------------- live events from the server
 let refreshTimer = null;
 const refreshSoon = () => { clearTimeout(refreshTimer); refreshTimer = setTimeout(() => loadState().catch(() => {}), 400); };
-const mine = (ev) => ev.slug && ev.slug === selected && detail;
+// an event about the selected project, AND the loaded detail is that project's (not one still loading)
+const mine = (ev) => ev.slug && ev.slug === selected && detail && detail.state?.slug === ev.slug;
 const EVENTS = {
   gpu: drawGpu,
   io: onIo,
   toast: (ev) => toast(ev.text),
   inbox: () => refreshSoon(),                    // a video arrived from another device
   renamed(ev) {
-    if (selected === ev.old) { selected = ev.new; detail = null; }
+    if (selected === ev.old) setSelected(ev.new);
     if (liveSlug === ev.old) liveSlug = ev.new;
     toast(`renamed: ${ev.title}`); reviewFor = null; refreshSoon();
   },

@@ -107,7 +107,10 @@ textarea { width: 100%; min-height: 170px; resize: vertical; font-size: 13px; li
 .list li::before { content: ">"; color: var(--red-ink); font-weight: 700; }
 .list li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .list .empty::before { content: ""; }
-.list .tag360 { font-style: normal; font-size: 11px; color: var(--muted); border: 1px solid var(--muted); border-radius: 3px; padding: 0 4px; margin-left: 4px; }
+/* on its own line under the file name: inline after a long camera name it was always cut off */
+.list .tag360 { display: block; width: fit-content; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
+  font-style: normal; font-size: 11px; color: var(--muted); border: 1px solid var(--muted); border-radius: 3px;
+  padding: 0 4px; margin-top: 3px; }
 .list .waiting { opacity: 0.6; }
 .proj { all: unset; box-sizing: border-box; flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px;
   cursor: pointer; padding: 6px; border: 3px solid transparent; }

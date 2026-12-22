@@ -9,7 +9,13 @@ and not be "AI slop". Failed slots get a retry (web, then AI with a new prompt);
 slots that still fail get an explanatory diagram if one adds value (app/overlay_rules.py
 rejects placeholders, invented numbers and echoes) - otherwise they are dropped rather than
 showing something unrelated. Planned diagrams are drawn directly, like terminals.
-Output: assets/NN.png (framed layers), overlays.json (kept + every verdict), check.json
+Stage 3 - layout (no model): every overlay that has something to show gets a readable place
+(app/layout_rules.py): a window that may cover hair, forehead or shoulders but never the eyes or
+the mouth; a split (an opaque panel over the top, the speaker moved down, captions at the seam)
+when a window would cover too much of the face; the full screen for content no window can show
+(a picture that depends on fine detail, a diagram whose text does not fit) - within the reel's
+pace (focus: one at a time; fast: up to two). Nothing is shrunk to make room.
+Output: assets/NN.png (framed layers), overlays.json (kept + every verdict), faces.json, check.json
 """
 from __future__ import annotations
 
@@ -18,6 +24,7 @@ from .. import comfy, graphics, history
 from pathlib import Path
 
 from .. import audit
+from ..layout_rules import PACES, arrange, pace_of, snap_split, zone_at
 from ..llm import chat_json, unload_all, vision_json
 from ..overlay_rules import full_worthy, clean_diagram, is_echo, named_things, short_title, uncovered
 from ..timing import out_to_src
@@ -59,9 +66,13 @@ supposed to show - describe only what is really there, and hunt for defects.
 - ai_look: 0-10, 10 = obvious AI render (plastic sheen, glow, over-smooth, generic sci-fi/neon)
 - clarity: 0-10, would a viewer recognise the subject within one second on a phone, shown at a
   quarter of the screen? (cluttered, dark, tiny or confusing = low)
+- needs_detail: true if the picture only makes sense when its small text or fine detail can be
+  read - a flowchart, a dense chart or table, a map, a page or screen full of small text - so a
+  viewer could NOT take it in when it is shown in a window a third of a phone screen high.
+  false for a photo, a logo, one object, or a picture with a few big words
 - problems: short list of every flaw you see
 JSON: {"subject": str, "objects": [str], "visible_text": str, "text_heavy": bool, "garbled_text": bool, "deformed": bool,
-"illogical": bool, "ai_look": int, "clarity": int, "problems": str}"""
+"illogical": bool, "ai_look": int, "clarity": int, "needs_detail": bool, "problems": str}"""
 
 MATCH_SYSTEM = """You decide whether pictures fit the windows of a tech Instagram Reel. You cannot see the
 pictures: each comes with a careful literal description written by a photo editor who did NOT know
@@ -104,47 +115,43 @@ the window is dropped, which is better than an empty or repeated phrase.
 JSON schema: {"diagrams": [{"index": int, "spec": {...} | null}]}"""
 
 
-def _diagram_retry(ctx, spec: str, failed: list[dict], report: dict) -> None:
-    """Last resort: a poster-style diagram built from the spoken words (no image model)."""
-    from .. import graphics, sources
+def _diagram_specs(ctx, spec: str, slots: list[dict], what: str = "fallback diagram") -> dict:
+    """index -> a diagram spec that passes the value rules (CD1-CD6), written by the model from
+    each slot's title and spoken words. Slots it has nothing of value for are left out."""
     model = spec if spec.startswith(("llamacpp:", "lmstudio:", "claude:")) else ctx.settings["steps"]["overlay_plan"]
-    ctx.status(f"writing explanatory diagrams for {len(failed)} slot(s)")
-    listing = "\n".join(f'{s["index"]}: TITLE="{s["title"]}" SPOKEN="{s["spoken"]}"' for s in failed)
+    ctx.status(f"writing explanatory diagrams for {len(slots)} slot(s)")
+    listing = "\n".join(f'{s["index"]}: TITLE="{s["title"]}" SPOKEN="{s["spoken"]}"' for s in slots)
     try:
         reply = chat_json(model, DIAGRAM_SYSTEM, listing, log=ctx.log, think=False)
     except Exception as e:
         ctx.log(f"diagram retry failed: {e}")
-        return
-    specs = {d.get("index"): d.get("spec") for d in reply.get("diagrams", []) if isinstance(d, dict)}
-    out_dir = ctx.dir / "assets" / "cand"
-    out_dir.mkdir(parents=True, exist_ok=True)
+        return {}
+    raw = {d.get("index"): d.get("spec") for d in reply.get("diagrams", []) if isinstance(d, dict)}
+    out = {}
+    for s in slots:
+        dspec = clean_diagram(raw.get(s["index"]), s["spoken"])                          # CD1-CD6
+        if dspec is None:
+            audit.decision(f'#{s["index"]} {what}', "none", "the model returned no diagram that passes the value rules",
+                           "CD1-CD6", raw=raw.get(s["index"]), spoken=s["spoken"])
+        else:
+            out[s["index"]] = dspec
+    return out
+
+
+def _diagram_retry(ctx, spec: str, failed: list[dict], report: dict) -> None:
+    """Last resort: a poster-style diagram built from the spoken words (no image model). It becomes
+    the slot's pick; the layout stage draws it where all its text can be read (TX1)."""
+    specs = _diagram_specs(ctx, spec, failed)
     for s in failed:
-        dspec = clean_diagram(specs.get(s["index"]), s["spoken"])                        # CD1-CD6
+        dspec = specs.get(s["index"])
         if dspec is None:                  # nothing of value to draw: drop the window
             ctx.log(f'#{s["index"]} no diagram of value for "{s["title"]}" - window dropped')
-            audit.decision(f'#{s["index"]} fallback diagram', "none - window dropped",
-                           "the model returned no diagram that passes the value rules", "CD1-CD6",
-                           raw=specs.get(s["index"]), spoken=s["spoken"])
             continue
-        if s["layout"] == "full":      # a diagram reads better in a window than full-bleed
-            s["layout"] = "top"
-            s["rect"] = list(graphics.place("top", tuple(s["face"]) if s.get("face") else None))
-        x, y, w, h = s.get("rect") or graphics.LAYOUTS.get(s["layout"], graphics.LAYOUTS["top"])
-        img, why = _diagram_body(dspec, (x, y, w, h))
-        if img is None:                                                                  # DG4
-            ctx.log(f'#{s["index"]} fallback diagram for "{s["title"]}" not used - {why}')
-            audit.decision(f'#{s["index"]} fallback diagram', "none - window dropped", why, "DG4",
-                           spec=dspec, rect=[x, y, w, h])
-            continue
-        path = out_dir / f'{s["index"]:02d}_diagram.png'
-        img.save(path)
         cand = {"source": "diagram", "kind": "diagram", "license": "generated", "spec": dspec,
-                "hash": sources.dhash(img), "path": ctx.project.rel(path),
                 "verdict": {"pass": True, "score": 30, "reason": "explanatory diagram of the point"}}
         s["candidates"].append(cand)
         s["pick"] = cand
-        report["judgments"].append({"index": s["index"], "title": s["title"], "candidate": cand["path"],
-                                    "diagram": dspec, "pass": True})
+        report["judgments"].append({"index": s["index"], "title": s["title"], "diagram": dspec, "pass": True})
         ctx.log(f'#{s["index"]} ✓ "{s["title"]}" diagram ({dspec.get("type")})')
         audit.decision(f'#{s["index"]} fallback diagram', dspec.get("type"),
                        "no image passed; this diagram passes the value rules", "CD1-CD6", spec=dspec)
@@ -153,71 +160,15 @@ def _diagram_retry(ctx, spec: str, failed: list[dict], report: dict) -> None:
 NO_FIT = "diagram does not fit its window"
 
 
-def _diagram_body(dspec: dict, rect) -> tuple:
+def _diagram_body(dspec: dict, rect, min_text: int = graphics.MIN_TEXT) -> tuple:
     """(window body, None) for a diagram in the window at `rect`, or (None, why) when it cannot
-    be shown there. Never raises (DG4): a diagram is dropped, it never fails the step."""
+    be shown there with every text whole at >= min_text px (TX1). Never raises (DG4): a diagram
+    is shown larger or dropped, it never fails the step."""
     try:
-        _, _, w, h = rect
-        body = graphics.diagram(dspec, w - 2 * graphics.BORDER,
-                                h - graphics.TITLE_H - graphics.BORDER - graphics.BORDER // 2)
+        body = graphics.diagram(dspec, *graphics.body_size(rect), min_text)
     except Exception as e:
         return None, f"diagram could not be drawn ({type(e).__name__}: {e})"
     return body, (None if body is not None else NO_FIT)
-
-
-def _diagram_rect(s: dict) -> tuple:
-    """The window of a planned diagram (a diagram reads better in a window than full-bleed)."""
-    if s["layout"] == "full":
-        s["layout"] = "top"
-        s["rect"] = list(graphics.place("top", tuple(s["face"]) if s.get("face") else None))
-    return tuple(s.get("rect") or graphics.LAYOUTS.get(s["layout"], graphics.LAYOUTS["top"]))
-
-
-def _mark_unfit_diagrams(diagrams: list[dict]) -> None:
-    """slot["no_fit"] = why a planned diagram will not be shown in its window (else None), known
-    before the gaps are rescued so a diagram that is about to be dropped covers no time."""
-    for s in diagrams:
-        dspec = clean_diagram(s.get("spec"), s["spoken"])
-        s["no_fit"] = _diagram_body(dspec, _diagram_rect(s))[1] if dspec else None
-
-
-def _frame_diagrams(ctx, diagrams: list[dict], out_dir: Path, kept: list, dropped: list) -> None:
-    """Planned diagrams: real text drawn directly (checked by clean_diagram in the plan).
-    Invariant DG4: a diagram with nothing of value, or one that does not fit its window (the
-    face-avoiding placement can shrink a window to 40%), is dropped with an audit decision and a
-    log line; every other diagram is still shown and this never raises for a diagram."""
-    from .. import sources
-    for s in diagrams:
-        dspec = clean_diagram(s.get("spec"), s["spoken"])
-        if dspec is None:
-            dropped.append({"index": s["index"], "title": s["title"], "spoken": s["spoken"],
-                            "reason": "diagram had nothing of value"})
-            audit.decision(f'#{s["index"]} planned diagram "{s["title"]}"', "dropped",
-                           "nothing of value after re-checking against the speech", "CD1-CD6")
-            continue
-        x, y, w, h = _diagram_rect(s)
-        body, why = _diagram_body(dspec, (x, y, w, h))
-        if body is None:
-            dropped.append({"index": s["index"], "title": s["title"], "spoken": s["spoken"], "reason": why})
-            audit.decision(f'#{s["index"]} planned diagram "{s["title"]}"', "dropped", why, "DG4",
-                           spec=dspec, rect=[x, y, w, h])
-            ctx.log(f'#{s["index"]} dropped diagram "{s["title"]}" ({dspec.get("type")}) - {why} '
-                    f"(window {w}x{h})")
-            continue
-        audit.decision(f'#{s["index"]} planned diagram "{s["title"]}"', f"shown ({dspec.get('type')})",
-                       "planned by the model and passes the value rules", "CD1-CD6", spec=dspec)
-        layer = out_dir / f"{s['index']:02d}.png"
-        graphics.overlay_canvas(body, s["layout"], s["title"], (x, y, w, h)).save(layer)
-        # the window body as its own picture: the motion step animates `raw` (raw=None -> blank window)
-        (out_dir / "cand").mkdir(exist_ok=True)
-        raw = out_dir / "cand" / f"{s['index']:02d}_diagram.png"
-        body.save(raw)
-        kept.append({k: s.get(k) for k in ("index", "start", "end", "layout", "rect", "face", "kind",
-                                           "reason", "spoken")}
-                    | {"label": s["title"], "raw": ctx.project.rel(raw), "layer": ctx.project.rel(layer), "spec": dspec,
-                       "hash": sources.dhash(body), "source": "diagram", "license": "generated",
-                       "query": str(dspec)[:80]})
-        ctx.artifact(layer, f'{s["index"]:02d} {s["title"]} (diagram)')
 
 
 def _full_ok(c: dict, root: Path) -> tuple[bool, str]:
@@ -231,68 +182,125 @@ def _full_ok(c: dict, root: Path) -> tuple[bool, str]:
     return full_worthy(w, h, c.get("verdict"), kind)
 
 
-def _face_boxes(ctx, tl: dict, slots: list[dict]) -> None:
-    """slot['face'] = union of the speaker's face boxes (1080x1920 frame) while it is on screen."""
+def _face_track(ctx, tl: dict) -> list[tuple]:
+    """[(t, face box, core zone)] every layout_rules.SAMPLE_STEP seconds of the reel (1080x1920
+    frame): the speaker's face and the union of the core zones (eyes to mouth, graphics.core_zone
+    from YuNet's landmarks) of every face that is believed (layout_rules.trusted_faces: a second
+    person's eyes are not covered either; a "face" seen in hair or a hand is ignored). Moments
+    without a face are left out."""
     import cv2
     from ..core import ASSETS
+    from ..layout_rules import SAMPLE_STEP, trusted_faces
     video = ctx.out("reframe") / "reframed.mp4"
     model = ASSETS / "models" / "yunet.onnx"
     if not video.exists() or not model.exists():
-        return
+        return []
     from .. import faces as face_finder
     from .. import gpu
     from ..media import frames, video_info
     fps = tl.get("fps", 30)
-
-    def src_frame(t: float):
-        return out_to_src(tl["clips"], int(t * fps))         # invariant TM1
-
-    # the four moments of every window, as frame numbers of the reframed video
-    wanted = [[src_frame(s["start"] + (s["end"] - s["start"]) * k / 3 - (0.02 if k == 3 else 0)) for k in range(4)]
-              for s in slots]
-    numbers = sorted({n for row in wanted for n in row if n is not None})
+    times = [k * SAMPLE_STEP for k in range(int(tl["duration"] / SAMPLE_STEP) + 1)]
+    wanted = [out_to_src(tl["clips"], int(t * fps)) for t in times]         # invariant TM1
+    numbers = sorted({n for n in wanted if n is not None})
     if not numbers:
-        return
+        return []
     info = video_info(video)
     size = (info["width"], info["height"])
     gpu.make_room(gpu.vram_mb(decode=[size], torch=True), ctx.log)
     det = face_finder.detector((540, 960), 0.6, 0.3, 50, ctx.log)
 
     def look(on_gpu: bool) -> dict:
-        """The biggest face in each wanted frame: one pass over the video, decoded by ffmpeg (on
-        the graphics card first), only the wanted frames handed over."""
+        """Face box and core zone in each wanted frame: one pass over the video, decoded by
+        ffmpeg (on the graphics card first), only the wanted frames handed over."""
         seen = {}
         for n, frame in zip(numbers, frames(video, size, on_gpu, purpose="read the frames the windows are placed by",
                                             numbers=numbers)):
             _, faces = det.detect(cv2.resize(frame, (540, 960)))
-            if faces is not None and len(faces):
-                x, y, w, h = (float(v) * 2 for v in max(faces, key=lambda f: f[2] * f[3])[:4])
-                seen[n] = (x, y, x + w, y + h)
+            if faces is None or not len(faces):
+                continue
+            rows = trusted_faces([[float(v) * 2 for v in f[:14]] + [float(f[14])] for f in faces])   # FC1-FC3
+            cores = [graphics.core_zone(r[:4], r[4:14]) for r in rows]
+            seen[n] = (tuple(int(v) for v in rows[0][:4]), graphics.union(cores))
         return seen
 
     seen = gpu.first("video", "the reframed video is decoded to find the speaker's face", look, ctx.log)
     face_finder.release()
-    for s, row in zip(slots, wanted):
-        boxes = [seen[n] for n in row if n in seen]
-        if boxes:
-            x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
-            x1, y1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
-            s["face"] = [int(x0), int(y0), int(x1 - x0), int(y1 - y0)]
+    return [(t, *seen[n]) for t, n in zip(times, wanted) if n in seen]
 
 
-def _place(ctx, slots: list[dict]) -> None:
-    """Move/shrink windows off the speaker's face and off each other."""
-    placed: list[dict] = []
-    moved = 0
-    for s in sorted(slots, key=lambda x: x["start"]):
-        avoid = [p["rect"] for p in placed if p["start"] < s["end"] and s["start"] < p["end"]
-                 and p["layout"] != "full"]
-        s["rect"] = list(graphics.place(s["layout"], tuple(s["face"]) if s.get("face") else None, avoid))
-        if s["layout"] != "full" and tuple(s["rect"]) != graphics.LAYOUTS[s["layout"]]:
-            moved += 1
-        placed.append(s)
-    if moved:
-        ctx.log(f"moved/resized {moved} window(s) so they don't cover the speaker's face")
+def _alt(s: dict) -> dict | None:
+    """The best passing candidate of a slot that can be read in a window (FS3)."""
+    ok = [c for c in s.get("candidates", []) if c is not s.get("pick") and c.get("kind") != "diagram"
+          and c.get("verdict", {}).get("pass") and not c["verdict"].get("needs_detail")]
+    return max(ok, key=lambda c: c["verdict"]["score"]) if ok else None
+
+
+def _spec_of(s: dict, content: str | None = "diagram") -> dict | None:
+    """The diagram spec a slot would draw: its own (a planned diagram), its pick's (a fallback
+    diagram), or the one standing by for a picture nobody could read (FS2)."""
+    if s.get("kind") == "diagram":
+        return _no_echo(clean_diagram(s.get("spec"), s.get("spoken", "")), s.get("title"))
+    c = s.get("pick") or {}
+    return _no_echo(c.get("spec") if c.get("kind") == "diagram" else s.get("alt_spec"), s.get("title"))
+
+
+def _no_echo(dspec: dict | None, title) -> dict | None:
+    """A heading that only repeats the window's title is left out: the title bar already says it,
+    and the room goes to the diagram's text."""
+    def norm(x):
+        return " ".join(str(x or "").upper().split())
+    if dspec and dspec.get("heading") and norm(dspec["heading"]) == norm(title):
+        return {k: v for k, v in dspec.items() if k != "heading"}
+    return dspec
+
+
+def _layout(ctx, live: list[dict], pace: str, tl: dict, track: list, runs: list, cfg: dict, root: Path | None,
+            quiet: bool = False) -> dict:
+    """index -> layout_rules.arrange's decision for every slot that has something to show, with
+    one audit decision each (the numbers behind window / split / full screen / dropped)."""
+    cache: dict = {}
+
+    def fits(item: dict, where: str, rect) -> bool:
+        key = (item["index"], where, tuple(rect))
+        if key not in cache:
+            dspec = _spec_of(by_index[item["index"]])
+            rect = graphics.FULL_WIN if where == "full" else rect
+            cache[key] = bool(dspec) and _diagram_body(
+                dspec, rect, graphics.FULL_TEXT if where == "full" else graphics.MIN_TEXT)[0] is not None
+        return cache[key]
+
+    by_index = {s["index"]: s for s in live}
+    items = []
+    for s in live:
+        c = s.get("pick") or {}
+        kind = ("terminal" if s.get("kind") == "terminal" else
+                "diagram" if s.get("kind") == "diagram" or c.get("kind") == "diagram" else "picture")
+        it = {"index": s["index"], "start": s["start"], "end": s["end"], "layout": s["layout"], "kind": kind,
+              "track": track}
+        if kind == "picture":
+            it.update(full_ok=bool(root) and _full_ok(c, root)[0], unreadable=bool((c.get("verdict") or {}).get("needs_detail")),
+                      alt=_alt(s) is not None, diagram=bool(s.get("alt_spec")))
+        items.append(it)
+    out = {}
+    for d in arrange(items, pace, tl["duration"], tl.get("fps", 30), runs, cfg.get("max_fullscreen", 2), fits):
+        out[d["index"]] = d
+        if quiet:
+            continue
+        s = by_index[d["index"]]
+        audit.decision(f'#{s["index"]} layout "{s["title"]}"',
+                       "dropped" if d["mode"] == "none" else d["mode"] if d["mode"] != "full"
+                       else f'full screen ({d["content"]})', d["why"],
+                       # FS3 (another readable candidate / the diagram) and the rule that placed it
+                       d["rule"] if d.get("option", d["rule"]) in (d["rule"], "SPL1-SPL3") else f'{d["option"]}, {d["rule"]}',
+                       rect=d["rect"], dy=d["dy"], start=d["start"], end=d["end"], planned=[s["start"], s["end"], s["layout"]],
+                       face=d["face"], core=d["core"], pace=pace, tried=d["tried"], **d["numbers"])
+        if d["mode"] == "none":
+            ctx.log(f'#{s["index"]} dropped "{s["title"]}" - {d["why"]}')
+        else:
+            ctx.log(f'#{s["index"]} "{s["title"]}": {d["mode"]}'
+                    + (f' {d["rect"][2]}x{d["rect"][3]} at ({d["rect"][0]},{d["rect"][1]})' if d["mode"] == "window" else "")
+                    + f' {d["start"]:.2f}-{d["end"]:.2f}s - {d["why"]}')
+    return out
 
 
 def _spoken(words: list[dict], s: float, e: float) -> str:
@@ -302,11 +310,13 @@ def _spoken(words: list[dict], s: float, e: float) -> str:
 def _rescue_gaps(ctx, slots, terms, diagrams, dur: float, cfg: dict) -> None:
     """If dropping weak images left a hole longer than max_silence, put back the best image that
     was nearly good enough in that hole: no flaws (garbled, deformed, illogical, too AI-looking)
-    and a real match to its title (>= 3 of 10; a homonym scores 0 and never comes back)."""
+    and a real match to its title (>= 3 of 10; a homonym scores 0 and never comes back).
+    slot["no_fit"] (set by the layout stage for what it cannot show) covers no time (PC4)."""
     limit = cfg.get("max_silence", 10.0)
 
     def live():
-        return ([(s["start"], s["end"]) for s in slots if s.get("pick")] + [(s["start"], s["end"]) for s in terms]
+        return ([(s["start"], s["end"]) for s in slots if s.get("pick") and not s.get("no_fit")]
+                + [(s["start"], s["end"]) for s in terms if not s.get("no_fit")]
                 + [(s["start"], s["end"]) for s in diagrams
                    if clean_diagram(s.get("spec"), s["spoken"]) and not s.get("no_fit")])
 
@@ -365,6 +375,99 @@ def _hold_gaps(ctx, kept: list[dict], dur: float, cfg: dict) -> None:
             ctx.log(f"held neighbouring overlays longer to close the {a:.1f}-{b:.1f}s gap")
 
 
+def _settle_holds(ctx, kept: list[dict], before: dict, track: list, runs: list, fps: int, dur: float) -> None:
+    """After _hold_gaps moved a start or an end: the layout rules still hold, or the move is undone.
+    A split's ends go back onto caption page borders, between its neighbours (SPL6); a window must
+    still clear the core zone seen in its longer time (RD4)."""
+    kept.sort(key=lambda r: r["start"])
+    for i, k in enumerate(kept):
+        old = before.get(k["index"])
+        if old is None or (abs(old[0] - k["start"]) < 1e-9 and abs(old[1] - k["end"]) < 1e-9):
+            continue
+        lo = max([0.0] + [o["end"] for o in kept[:i]])
+        hi = min([dur - 0.2] + [o["start"] for o in kept[i + 1:]])
+        ok = True
+        if k.get("layout") == "split":
+            import math
+            snap = snap_split(k["start"], k["end"], runs, fps, math.ceil(lo * fps - 1e-9), int(hi * fps),
+                              round((old[1] - old[0]) * fps))
+            core = zone_at(track, snap[0] / fps, snap[1] / fps)[1] if snap else None
+            from ..layout_rules import split_dy
+            dy = split_dy(core) if core else None
+            if snap and (core is None or dy is not None):
+                k["start"], k["end"] = snap[0] / fps, snap[1] / fps
+                if dy is not None:
+                    k["dy"] = dy          # the move is made in the edit, not drawn: it follows the face
+            else:
+                ok = False
+        elif k.get("layout") != "full" and k.get("rect"):
+            core = zone_at(track, k["start"], k["end"])[1]
+            ok = core is None or graphics._overlap(k["rect"], core) == 0
+        if not ok:
+            k["start"], k["end"] = old
+            ctx.log(f'#{k["index"]} "{k.get("label")}" not held longer: its {"split" if k.get("layout") == "split" else "window"} '
+                    "would no longer keep the layout rules")
+            audit.decision(f'#{k["index"]} held longer', "undone",
+                           "the longer time would put a caption page across a split's edge or the window on the eyes or mouth",
+                           "SPL6, RD4")
+
+
+def _frame(ctx, s: dict, d: dict, out_dir: Path) -> dict | str:
+    """Draw one arranged overlay (assets/NN.png, the full 1080x1920 layer) and return its record
+    for overlays.json - or the reason it cannot be drawn. d = layout_rules.arrange's decision."""
+    from PIL import Image
+    from .. import sources
+    from ..motion_math import fit_title, term_font
+    mode, i = d["mode"], s["index"]
+    layout = {"split": "split", "full": "full"}.get(mode, "top" if s["layout"] == "full" else s["layout"])
+    rect = d["rect"]
+    win = graphics.split_rect() if mode == "split" else graphics.FULL_WIN if mode == "full" else rect
+    (out_dir / "cand").mkdir(parents=True, exist_ok=True)
+    layer = out_dir / f"{i:02d}.png"
+    rec = {k: s.get(k) for k in ("index", "kind", "query", "prompt", "reason", "spoken")}
+    rec.update(start=d["start"], end=d["end"], layout=layout, mode=mode, rect=rect, dy=d["dy"], face=d["face"],
+               core=d["core"], label=s["title"], layer=ctx.project.rel(layer),
+               planned={"start": s["start"], "end": s["end"], "layout": s["layout"]},
+               placed={"rule": d["rule"], "why": d["why"], **d["numbers"]})
+    title_px = 30 if mode == "full" and d["content"] != "diagram" else fit_title(s["title"], win[2])[0]
+    body_px = None
+    if d["content"] == "terminal":
+        bw, bh = graphics.body_size(win)
+        body = graphics.terminal_body(s.get("lines") or [], bw, bh)
+        graphics.overlay_canvas(body, layout, s["title"], tuple(rect)).save(layer)
+        body_px = term_font(bw, 26)
+        rec.update(lines=s.get("lines"), raw=None, hash=sources.dhash(body), source="terminal", license="generated",
+                   query="|".join(l["text"] for l in s.get("lines") or [])[:80])
+    elif d["content"] == "diagram":
+        dspec = _spec_of(s)
+        if mode == "full":
+            body = graphics.full_diagram(dspec, s["title"]) if dspec else None
+            why = None if body is not None else NO_FIT
+        else:
+            body, why = _diagram_body(dspec, win) if dspec else (None, NO_FIT)
+        if body is None:
+            return why
+        raw = out_dir / "cand" / f"{i:02d}_diagram.png"
+        body.save(raw)                 # the motion step animates `raw` (raw=None -> blank window)
+        if mode == "full":
+            body.convert("RGBA").save(layer)
+        else:
+            graphics.overlay_canvas(body, layout, s["title"], tuple(rect)).save(layer)
+        body_px = body.info.get("text_px")
+        rec.update(raw=ctx.project.rel(raw), spec=dspec, hash=sources.dhash(body), source="diagram",
+                   license="generated", query=str(dspec)[:80], kind=s.get("kind"))
+    else:
+        c = s["pick"] if d["content"] == "pick" else _alt(s)
+        if c is None:
+            return "no candidate to show"
+        img = Image.open(ctx.project.dir / c["path"]).convert("RGB")
+        graphics.overlay_canvas(img, layout, s["title"], tuple(rect)).save(layer)
+        rec.update(raw=c["path"], hash=c["hash"], check=c.get("verdict", {}),
+                   **{k: c.get(k, "") for k in ("source", "url", "license", "creator", "landing")})
+    rec["text_px"] = {"title": title_px, "body": body_px}
+    return rec
+
+
 def run(ctx) -> None:
     slots = read_json(ctx.out("overlays") / "candidates.json")["slots"]
     tl = read_json(ctx.out("assemble") / "timeline.json")
@@ -375,12 +478,23 @@ def run(ctx) -> None:
     for s in slots:
         s["spoken"] = _spoken(tl["words"], s["start"], s["end"])
         s["title"] = s["label"]
-    ctx.status("finding the speaker's face under each window")
     try:
-        _face_boxes(ctx, tl, slots)
+        plan = read_json(ctx.out("overlay_plan") / "overlay_plan.json")
+    except FileNotFoundError:
+        plan = {}
+    pace = pace_of(cfg.get("pace", "auto"), plan.get("pace"))                    # PC0: focus unless told
+    ctx.status("finding the speaker's face under each window")
+    track: list = []
+    try:
+        track = _face_track(ctx, tl)
     except Exception as e:
         ctx.log(f"face check skipped: {e}")
-    _place(ctx, slots)          # terminals too, so images and terminals avoid each other
+    write_json(ctx.dir / "faces.json", [[t, list(f), list(c)] for t, f, c in track])   # the numbers behind every placement
+    for s in slots:
+        face, core = zone_at(track, s["start"], s["end"])
+        s["face"], s["core"] = (list(face) if face else None), (list(core) if core else None)
+    from .captions import layout as caption_layout
+    runs = caption_layout(tl, ctx.settings)[3]          # where a split may start and end (SPL6)
     terms = [s for s in slots if s.get("kind") == "terminal"]
     diagrams = [s for s in slots if s.get("kind") == "diagram"]
     slots = [s for s in slots if s.get("kind") not in ("terminal", "diagram")]
@@ -467,6 +581,7 @@ def run(ctx) -> None:
                 if c.get("kind") == "ai" and ai > max_ai_look:
                     flaws.append(f"ai_look {ai}")
                 v = {**lk, "title_match": tm, "speech_match": sm, "quality": clar,
+                     "needs_detail": lk.get("needs_detail") is True,
                      "slop": bool(flaws), "flaws": flaws, "reason": m.get("reason", "")}
                 v["pass"] = not flaws and tm >= min_rel and sm >= min_rel - 1 and clar >= min_q
                 v["score"] = tm * 2 + sm + clar + (10 - ai) // 2
@@ -483,7 +598,7 @@ def run(ctx) -> None:
                 report["judgments"].append({"index": s["index"], "title": s["title"], "candidate": c["path"], **v})
         for s in batch:
             ok = [c for c in s["candidates"] if c.get("verdict", {}).get("pass")]
-            if s["layout"] == "full":          # a full-screen slot prefers a picture fit to fill it (FW1-FW5)
+            if s["layout"] == "full" and all(c.get("path") for c in ok):   # a full-screen slot prefers a picture fit to fill it (FW1-FW5)
                 fit = [c for c in ok if _full_ok(c, ctx.project.dir)[0]]
                 ok = fit or ok
             s["pick"] = max(ok, key=lambda c: c["verdict"]["score"]) if ok else None
@@ -526,78 +641,119 @@ def run(ctx) -> None:
             _diagram_retry(ctx, spec, failed, report)
     ctx.progress(0.9)
 
-    # ---- never more than max_silence s with nothing on screen (UC1-UC4)
-    _mark_unfit_diagrams(diagrams)
+    # ---- a picture nobody could read in a window (LOOK: needs_detail): a diagram of the same point
+    #      stands by for the full screen (FS2)
+    unread = [s for s in slots if s.get("pick") and s["pick"].get("kind") != "diagram"
+              and (s["pick"].get("verdict") or {}).get("needs_detail")]
+    if unread and spec != "none":
+        ctx.log(f"{len(unread)} picked picture(s) depend on small text or fine detail - asking for diagrams of the same points")
+        for i, dspec in _diagram_specs(ctx, spec, unread, "diagram instead of an unreadable picture").items():
+            next(s for s in unread if s["index"] == i)["alt_spec"] = dspec
+    ctx.progress(0.92)
+
+    # ---- which slots have something to show: a pick that is not a repeat, a terminal, a diagram of value
+    kept, dropped = [], []
+    used: list = []
+    live: list[dict] = []
+    for s in sorted(slots + terms + diagrams, key=lambda x: x["start"]):
+        if s.get("kind") == "terminal":
+            live.append(s)
+        elif s.get("kind") == "diagram":
+            if clean_diagram(s.get("spec"), s["spoken"]) is None:
+                dropped.append({"index": s["index"], "title": s["title"], "spoken": s["spoken"],
+                                "reason": "diagram had nothing of value"})
+                audit.decision(f'#{s["index"]} planned diagram "{s["title"]}"', "dropped",
+                               "nothing of value after re-checking against the speech", "CD1-CD6")
+                s["no_fit"] = "diagram had nothing of value"
+            else:
+                live.append(s)
+        elif s.get("pick") is not None:
+            live.append(s)
+
+    # ---- layout: window, split or full screen for each (layout_rules), then never more than
+    #      max_silence s with nothing on screen (UC1-UC4) - a slot the layout cannot show covers no time
+    def lay(quiet: bool) -> dict:
+        placed = _layout(ctx, [s for s in live if not s.get("repeat")], pace, tl, track, runs, cfg,
+                         ctx.project.dir, quiet)
+        for s in slots + terms + diagrams:
+            if s["index"] in placed:
+                s["no_fit"] = placed[s["index"]]["why"] if placed[s["index"]]["mode"] == "none" else None
+        return placed
+
+    def mark_repeats() -> None:             # the same picture twice in one reel: the later one goes
+        used.clear()
+        for s in live:
+            c = s.get("pick") if s.get("kind") not in ("terminal", "diagram") else None
+            s["repeat"] = bool(c and c.get("kind") != "diagram" and c.get("hash")
+                               and any(history.hamming(c["hash"], h) <= 8 for h in used))
+            if c and c.get("hash") and not s["repeat"]:
+                used.append(c["hash"])
+            if s["repeat"]:
+                s["no_fit"] = "the picked image repeats one already used"
+
+    ctx.status(f"arranging {len(live)} overlay(s): window, split or full screen ({pace} pace)")
+    mark_repeats()
+    lay(True)
+    had = {s["index"] for s in slots if s.get("pick") is not None}
     _rescue_gaps(ctx, slots, terms, diagrams, tl["duration"], cfg)
+    live += [s for s in slots if s.get("pick") is not None and s["index"] not in had]
+    live.sort(key=lambda x: x["start"])
+    mark_repeats()
+    placed = lay(False)
 
     # ---- frame the winners
     out_dir = ctx.dir / "assets"
     out_dir.mkdir(exist_ok=True)
-    kept, dropped = [], []
-    used = []
-    from PIL import Image
     for s in slots:
         c = s.get("pick")
-        if c is None or (c.get("kind") != "diagram" and any(history.hamming(c["hash"], h) <= 8 for h in used)):
+        if c is None or s.get("repeat"):
             dropped.append({"index": s["index"], "title": s["title"], "spoken": s["spoken"],
                             "reason": "no candidate passed the check"})
             ctx.log(f'#{s["index"]} dropped "{s["title"]}" - nothing relevant enough')
             audit.decision(f'#{s["index"]} window "{s["title"]}"', "dropped",
                            "no candidate passed the check" if c is None else "the picked image repeats one already used",
                            None, spoken=s["spoken"])
+    for s in live:
+        d = placed.get(s["index"])
+        if d is None:
             continue
-        used.append(c["hash"])
-        audit.decision(f'#{s["index"]} window "{s["title"]}"', f'shown: {Path(c["path"]).name}',
-                       "best-scoring candidate that passed the check" if c.get("verdict", {}).get("pass") else
-                       "rescued near miss (see above)", None, score=c.get("verdict", {}).get("score"),
-                       source=c.get("source"), url=c.get("url"), start=s["start"], end=s["end"], layout=s["layout"])
-        img = Image.open(ctx.project.dir / c["path"]).convert("RGB")
-        if s["layout"] == "full":
-            fit, why = _full_ok(c, ctx.project.dir)
-            audit.decision(f'#{s["index"]} full screen "{s["title"]}"', "kept full screen" if fit else "shown in a window",
-                           why, "full_worthy FW1-FW5", size=list(img.size), source=c.get("source"))
-            if not fit:                      # still shown - in a window, where it reads well
-                ctx.log(f'#{s["index"]} "{s["title"]}" not good enough for full screen ({why}) - shown in a window')
-                s["layout"] = "top"
-                s["rect"] = list(graphics.place("top", tuple(s["face"]) if s.get("face") else None))
-        layer = out_dir / f"{s['index']:02d}.png"
-        graphics.overlay_canvas(img, s["layout"], s["title"], tuple(s["rect"]) if s.get("rect") else None).save(layer)
-        kept.append({k: s.get(k) for k in ("index", "start", "end", "layout", "rect", "face", "kind", "query", "prompt",
-                                           "reason", "spoken")}
-                    | {"label": s["title"], "raw": c["path"], "layer": ctx.project.rel(layer), "hash": c["hash"],
-                       "check": c.get("verdict", {}),
-                       **({"spec": c["spec"]} if c.get("spec") else {}),     # a fallback diagram (e.g. checklist)
-                       **{k: c.get(k, "") for k in ("source", "url", "license", "creator", "landing")}})
-        ctx.artifact(layer, f'{s["index"]:02d} {s["title"]}')
-
-    # ---- terminal inserts: no image to check; the static layer is the PNG fallback
-    from .. import sources
-    for s in terms:
-        x, y, w, h = s["rect"]
-        body = graphics.terminal_body(s.get("lines") or [], w - 2 * graphics.BORDER,
-                                      h - graphics.TITLE_H - graphics.BORDER - graphics.BORDER // 2)
-        layer = out_dir / f"{s['index']:02d}.png"
-        graphics.overlay_canvas(body, s["layout"], s["title"], tuple(s["rect"])).save(layer)
-        kept.append({k: s.get(k) for k in ("index", "start", "end", "layout", "rect", "face", "kind", "lines",
-                                           "reason", "spoken")}
-                    | {"label": s["title"], "raw": None, "layer": ctx.project.rel(layer),
-                       "hash": sources.dhash(body), "source": "terminal", "license": "generated",
-                       "query": "|".join(l["text"] for l in s.get("lines") or [])[:80]})
-        ctx.artifact(layer, f'{s["index"]:02d} {s["title"]} (terminal)')
-    # ---- planned diagrams: drawn directly; one that does not fit its window is dropped (DG4)
-    _frame_diagrams(ctx, diagrams, out_dir, kept, dropped)
+        rec = _frame(ctx, s, d, out_dir) if d["mode"] != "none" else d["why"]
+        if isinstance(rec, str):                                                         # DG4 / FS4
+            dropped.append({"index": s["index"], "title": s["title"], "spoken": s["spoken"], "reason": rec})
+            if d["mode"] != "none":
+                audit.decision(f'#{s["index"]} overlay "{s["title"]}"', "dropped", rec, "DG4", rect=d["rect"])
+                ctx.log(f'#{s["index"]} dropped "{s["title"]}" - {rec}')
+            continue
+        c = s.get("pick") or {}
+        if s.get("kind") not in ("terminal", "diagram"):
+            audit.decision(f'#{s["index"]} window "{s["title"]}"', f'shown: {Path(rec.get("raw") or "").name}',
+                           "best-scoring candidate that passed the check" if c.get("verdict", {}).get("pass") else
+                           "rescued near miss (see above)", None, score=c.get("verdict", {}).get("score"),
+                           source=rec.get("source"), url=rec.get("url"), start=rec["start"], end=rec["end"],
+                           layout=rec["layout"])
+        elif s.get("kind") == "diagram":
+            audit.decision(f'#{s["index"]} planned diagram "{s["title"]}"', f"shown ({rec['spec'].get('type')})",
+                           "planned by the model and passes the value rules", "CD1-CD6", spec=rec["spec"])
+        kept.append(rec)
+        ctx.artifact(out_dir / f"{s['index']:02d}.png", f'{s["index"]:02d} {s["title"]}'
+                     + (" (terminal)" if s.get("kind") == "terminal" else " (diagram)" if rec.get("spec") else "")
+                     + ("" if rec["mode"] == "window" else f" - {rec['mode']}"))
+    before = {k["index"]: (k["start"], k["end"]) for k in kept}
     _hold_gaps(ctx, kept, tl["duration"], cfg)
+    _settle_holds(ctx, kept, before, track, runs, tl.get("fps", 30), tl["duration"])
     kept.sort(key=lambda r: r["start"])
 
-    write_json(ctx.dir / "overlays.json", {"overlays": kept, "dropped": dropped})
+    write_json(ctx.dir / "overlays.json", {"pace": pace, "overlays": kept, "dropped": dropped})
     write_json(ctx.dir / "check.json", report)
     history.record(ctx.project.slug, {
         "keys": [(r.get("query") or r.get("prompt") or r.get("url") or "")[:80] for r in kept] + [r["label"] for r in kept],
         "hashes": [r["hash"] for r in kept],
         "urls": [r["url"] for r in kept if r.get("url")],
         "layouts": [r["layout"] for r in kept]})
+    modes = [r["mode"] for r in kept]
     ctx.log(f"kept {len(kept)}/{len(slots) + len(terms) + len(diagrams)} overlays "
-            f"({len(terms)} terminal, {len(diagrams)} planned diagram), "
+            f"({len(terms)} terminal, {len(diagrams)} planned diagram; "
+            f"{modes.count('window')} window, {modes.count('split')} split, {modes.count('full')} full screen), "
             f"{len(report['titles'])} titles rewritten, "
             f"{len(dropped)} dropped")
     ctx.artifact(ctx.dir / "overlays.json", "kept overlays + verdicts")

@@ -4,7 +4,7 @@ import re
 import subprocess
 
 from ..core import read_json
-from ..tools import MissingTool, install_hint, melt_missing_plugins, need
+from ..tools import SPLIT_PLUGIN, MissingTool, install_hint, melt_missing_plugins, need
 
 PCT = re.compile(r"percentage:\s*(\d+)")
 
@@ -16,7 +16,9 @@ def run(ctx) -> None:
     out_dir.mkdir(exist_ok=True)
     out = out_dir / f"{proj.slug}.mp4"
     melt = need("melt")
-    lacking = melt_missing_plugins(melt)
+    # a split moves the speaker with qtblend: without it the panel would sit on the face
+    uses_split = '"mlt_service">qtblend<' in kd.read_text(encoding="utf-8", errors="replace")
+    lacking = melt_missing_plugins(melt, (SPLIT_PLUGIN,) if uses_split else ())
     if lacking:
         raise MissingTool("melt cannot render this project: it lacks " + ", ".join(lacking)
                           + ". The video would come out black behind the captions. Install it with:  "

@@ -52,6 +52,7 @@
     "max_gap": 5.0,
     "max_silence": 10.0,
     "max_fullscreen": 2,
+    "pace": "auto",
     "history_videos": 3,
     "candidates_per_slot": 3,
     "min_relevance": 6,

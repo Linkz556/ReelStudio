@@ -236,7 +236,7 @@ def three_plots():
                      {"point": "what changed", "text": "Then I found the right model size."}]),
         plan(3, "Try it on your own card tonight", "try", "You can have this running in ten minutes.",
              "And then there is also the other thing with the drives.", 46.0, kind="result", cta=CTA, status="held", weak=True,
-             weak_reason="The hook promises a running model in ten minutes; the ending changes the subject and never shows it running.",
+             note="short: only 31 s of on-topic speech", weak_reason="The hook promises a running model in ten minutes; the ending changes the subject and never shows it running.",
              suggested_line="And that's it: ten minutes, and it's answering on my own machine.")]
 
 
@@ -559,7 +559,7 @@ def test_GP4_a_weak_plot_says_why_and_is_rendered_only_when_asked(open_page, api
     page = open_page(REC, READY)
     card = page.locator(".plot[data-plot='3']")
     text = card.inner_text()
-    assert "WEAK ENDING" in text and "NOT RENDERED" in text and "changes the subject" in text and "ten minutes, and it's answering" in text
+    assert "WEAK ENDING" in text and "NOT RENDERED" in text and "changes the subject" in text and "short: only 31 s" in text and "ten minutes, and it's answering" in text
     pick(page, 3)
     assert "has no video" in page.locator("#rvPlayer").inner_text() and page.locator("#rvPlayer video").count() == 0
     assert page.locator("#approve, #reject, #download, #openKd").count() == 0            # nothing there to approve
@@ -630,6 +630,7 @@ def test_GP5_a_clip_that_could_not_be_planned(open_page, api):
     text = page.locator("#reviewBody").inner_text()
     assert "no plots yet" in text and "failed at PLOT: the model server is not answering at" in text
     assert page.locator("#approve, .plot").count() == 0 and caption(page).is_hidden()
+    assert page.locator("#reject").get_attribute("data-slug") == FAILED                    # it can still be put aside
     page.locator("#rvPlayer").get_by_role("button", name="TRY AGAIN").click()
     page.wait_for_timeout(200)
     assert (f"/api/projects/{FAILED}/rerun", {"step": "plot"}) in api.posts
@@ -641,6 +642,14 @@ def test_GP5_a_reel_from_before_plots_reads_as_it_did(open_page, api):
     assert page.locator(".plot, #rvPlots h2").count() == 0 and page.locator("#rvShown").inner_text() == ""
     assert page.locator("#approve").inner_text() == "APPROVE ✓" and page.locator("#captionLabel").inner_text().upper() == "CAPTION"
     assert page.locator("#partShared, #partPlot").first.is_hidden()
+    asked = []
+    page.on("dialog", lambda d: (asked.append(d.message), d.dismiss()))
+    page.get_by_role("button", name=re.compile("EXPAND ALL|COLLAPSE ALL")).click()
+    page.locator(".step[data-step=plot] .rerun").click()                                  # would replace the finished reel: asks
+    page.locator(".step[data-step=render] .rerun").click()                                # runs in place: does not
+    page.locator(".toast", has_text="re-running from Render").wait_for()
+    assert len(asked) == 1 and "made before plots existed" in asked[0]
+    assert [b for p, b in api.posts if p.endswith("/rerun")] == [{"step": "render"}]
 
 
 def test_GP5_one_plot_has_no_numbers(open_page, api):

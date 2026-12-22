@@ -59,7 +59,7 @@ def app(tmp_path_factory):
 
 
 def row(page, title: str):
-    return page.locator("#projects li").filter(has_text=title)
+    return page.locator("#recordings li").filter(has_text=title)
 
 
 def chip(page, title: str, text: str, timeout: float = 20_000):
@@ -100,8 +100,8 @@ def test_stop_a_queued_and_a_running_project_from_the_projects_list(app):
         s, c = stop.bounding_box(), tag.bounding_box()
         assert 0 <= s["x"] - (c["x"] + c["width"]) < 24, "STOP is not right beside the status"
         assert abs((s["y"] + s["height"] / 2) - (c["y"] + c["height"] / 2)) < 6, "not on the status' line"
-        assert s["x"] + s["width"] <= page.locator("#projects").bounding_box()["x"] + page.locator("#projects").bounding_box()["width"]
-    assert page.locator("#projects button.stop").count() == 2
+        assert s["x"] + s["width"] <= page.locator("#recordings").bounding_box()["x"] + page.locator("#recordings").bounding_box()["width"]
+    assert page.locator("#recordings button.stop").count() == 2
     if sys.platform.startswith("linux"):
         assert len(ffmpegs(app)) == 1                            # Ingest of the long take is at work
 
@@ -121,24 +121,24 @@ def test_stop_a_queued_and_a_running_project_from_the_projects_list(app):
     # ---- a running project asks first: STOP -> STOP? ... and forgets the question after 3 s
     stop = row(page, "long take").locator("button.stop")
     stop.click()
-    page.wait_for_function("() => [...document.querySelectorAll('#projects button.stop')].some(b => b.textContent === 'STOP?')")
+    page.wait_for_function("() => [...document.querySelectorAll('#recordings button.stop')].some(b => b.textContent === 'STOP?')")
     assert "Really stop" in stop.get_attribute("aria-label")
     assert len(page.stops) == 1                                  # nothing was sent yet
-    page.wait_for_function("() => [...document.querySelectorAll('#projects button.stop')].every(b => b.textContent === 'STOP')",
+    page.wait_for_function("() => [...document.querySelectorAll('#recordings button.stop')].every(b => b.textContent === 'STOP')",
                            timeout=6000)
     assert len(page.stops) == 1 and stored(app, "long take")["status"] == "running"
 
     # ---- ... and the second click stops it: STOPPING… until the server says STOPPED
     stop.click()
-    page.wait_for_function("() => [...document.querySelectorAll('#projects button.stop')].some(b => b.textContent === 'STOP?')")
+    page.wait_for_function("() => [...document.querySelectorAll('#recordings button.stop')].some(b => b.textContent === 'STOP?')")
     page.evaluate("""() => { window.__labels = [];
-        new MutationObserver(() => { const b = document.querySelector('#projects button.stop');
+        new MutationObserver(() => { const b = document.querySelector('#recordings button.stop');
           if (b) window.__labels.push(b.textContent + (b.disabled ? ' (disabled)' : '')); })
-          .observe(document.querySelector('#projects'), { childList: true, subtree: true }); }""")
+          .observe(document.querySelector('#recordings'), { childList: true, subtree: true }); }""")
     stop.click()
     chip(page, "long take", "STOPPED")
     assert "STOPPING… (disabled)" in page.evaluate("window.__labels")
-    assert page.locator("#projects button.stop").count() == 0
+    assert page.locator("#recordings button.stop").count() == 0
     assert len(page.stops) == 2 and "long-take" in page.stops[1]
 
     st = stored(app, "long take")

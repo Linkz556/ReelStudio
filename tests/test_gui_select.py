@@ -18,7 +18,7 @@ import time
 import pytest
 
 from tests.conftest import make_video, needs_ffmpeg
-from tests.test_gui import _chromium
+from tests.test_gui import OLD_STEPS, _chromium
 from tests.test_launcher import Install
 
 pytestmark = [pytest.mark.browser, needs_ffmpeg]
@@ -35,7 +35,7 @@ def app(tmp_path_factory):
     proj.mkdir(parents=True)
     (proj / "project.json").write_text(json.dumps({
         "slug": OLD, "source_name": "old.mp4", "status": "awaiting_review", "created": time.time() - 86400,
-        "steps": {}, "selected_hook": None, "notes": []}), encoding="utf-8")
+        "steps": {n: {"status": "done"} for n in OLD_STEPS}, "selected_hook": None, "notes": []}), encoding="utf-8")
     (proj / "caption.md").write_text(OLD_CAPTION, encoding="utf-8")
     for name in INSTA:                       # stand-ins under the camera's names: only the Inbox list matters here
         make_video(inbox / "stand-in.mp4", seconds=1).rename(inbox / name)
@@ -108,5 +108,5 @@ def test_GS2_run_all_shows_the_new_projects_caption(app):
     page.wait_for_timeout(2500)
     assert _caption(page) == ""
     page.click(f"button.proj[data-slug='{OLD}']")          # and the old project still has its own caption
-    page.wait_for_function("v => document.querySelector('#caption').value === v", arg=OLD_CAPTION)
+    page.wait_for_function("v => document.querySelector('#caption')?.value === v", arg=OLD_CAPTION)
     assert not page.problems, page.problems

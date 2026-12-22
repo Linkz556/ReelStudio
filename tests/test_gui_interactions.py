@@ -137,7 +137,7 @@ def test_approve_when_the_caption_cannot_be_saved_does_not_approve(open_page, ap
 def test_think_checkbox_goes_back_when_saving_it_fails(open_page):
     page = open_page()
     fail_with(page, "**/api/settings/think", detail="settings are read-only")
-    card = page.locator('.step[data-step="cut"]')
+    card = page.locator('.step[data-step="plot"]')
     card.get_by_role("button", name=re.compile("details")).click()
     box = card.get_by_role("checkbox", name=re.compile("THINK"))
     before = box.is_checked()
@@ -149,11 +149,11 @@ def test_think_checkbox_goes_back_when_saving_it_fails(open_page):
 
 def test_model_choice_goes_back_when_saving_it_fails(open_page):
     page = open_page()
-    card = page.locator('.step[data-step="cut"]')
+    card = page.locator('.step[data-step="plot"]')
     card.get_by_role("button", name=re.compile("details")).click()
     sel = card.get_by_role("combobox")
     before = sel.input_value()
-    page.evaluate("""() => { const s = document.querySelector('.step[data-step="cut"] select');
+    page.evaluate("""() => { const s = document.querySelector('.step[data-step="plot"] select');
         s.insertAdjacentHTML('beforeend', '<option value="llamacpp:other">other</option>'); }""")
     fail_with(page, "**/api/settings/step", status=400, detail="unknown model")
     sel.select_option("llamacpp:other")
@@ -241,8 +241,8 @@ def test_unsaved_caption_survives_a_status_update_from_the_server(open_page, app
     state = stored(app, SLUG)
     page.ws_send({"type": "project", "slug": SLUG, "state": {**state, "status": "running", "current_step": "assemble"}})
     page.wait_for_function("() => document.querySelector('#projHead').textContent.includes('running')")
-    page.ws_send({"type": "project", "slug": SLUG, "state": {**state, "selected_hook": 2}})
-    page.wait_for_function("() => document.querySelector('input[name=hook][value=\"2\"]')?.checked")
+    page.ws_send({"type": "project", "slug": SLUG, "state": {**state, "status": "rejected"}})
+    page.wait_for_function("() => document.querySelector('#projHead').textContent.includes('rejected')")
     assert page.get_by_label("Caption", exact=True).input_value() == "words I have not saved yet"
 
 
@@ -253,7 +253,7 @@ def test_keyboard_focus_in_the_lists_survives_the_background_refresh(open_page):
     with page.expect_response("**/api/state"):                        # the 5-second refresh
         pass
     page.wait_for_timeout(200)
-    assert page.evaluate("document.activeElement.closest('#projects') !== null")
+    assert page.evaluate("document.activeElement.closest('#recordings') !== null")
 
 
 # ------------------------------------------------------------------ what the server pushes
@@ -279,6 +279,7 @@ def test_every_server_event_updates_the_page_and_bad_ones_are_ignored(open_page,
 
 def test_a_log_line_only_touches_its_own_log_and_a_burst_stays_fast(open_page):
     page = open_page(mock_ws=True)
+    page.wait_for_selector(".cutbar")                                 # the last part of the review has arrived
     page.evaluate("""() => { window.__muts = [];
         new MutationObserver(ms => ms.forEach(m => window.__muts.push(m.target.nodeType === 3 ? 'log'
             : (m.target.className || m.target.id || m.target.tagName))))
@@ -319,8 +320,6 @@ def test_hostile_text_is_shown_literally_and_runs_no_script(open_page, app):
     (d / "steps/05_cut/log.txt").write_text(XSS + "\n")
     (d / "steps/05_cut/cuts.json").write_text(json.dumps({"source_duration": 20.0, "kept_duration": 12.0, "removed": [
         {"start": 2.0, "end": 4.0, "kind": 'content" onmouseover="window.__xss=2" x="', "reason": XSS, "text": XSS}]}))
-    (d / "steps/06_hooks/hooks.json").write_text(json.dumps({"options": [
-        {"id": '1" onfocus="window.__xss=3" autofocus x="', "card_text": XSS, "angle": XSS, "why": XSS, "spoken_text": XSS}]}))
     try:
         (app.home / "Inbox" / "<img src=x onerror=window.__xss=4>.mp4").write_bytes(b"x")
     except OSError:
@@ -328,7 +327,7 @@ def test_hostile_text_is_shown_literally_and_runs_no_script(open_page, app):
     try:
         page = open_page(select=None, mock_ws=True)
         page.expect_problems = True                                   # the hostile image path 404s
-        page.locator('#projects [data-slug="2026-02-07_hostile"]').click()
+        page.locator('#recordings [data-slug="2026-02-07_hostile"]').click()
         page.wait_for_selector("#reviewBody [data-for='2026-02-07_hostile']")
         page.locator(".cutbar span").first.hover(force=True)
         page.ws_send({"type": "toast", "text": XSS})
@@ -338,7 +337,7 @@ def test_hostile_text_is_shown_literally_and_runs_no_script(open_page, app):
         page.locator('.step[data-step="cut"]').get_by_role("button", name=re.compile("LIVE")).click()
         page.wait_for_timeout(600)
         assert page.evaluate("window.__xss") is None
-        assert page.locator("#reviewBody img[src='x'], #projects img, #inbox img, #projHead img").count() == 0
+        assert page.locator("#reviewBody img[src='x'], #recordings img, #inbox img, #projHead img").count() == 0
         assert "<img src=x" in page.locator("#projHead").inner_text()             # shown as text
         assert page.get_by_label("Caption", exact=True).input_value().startswith("</textarea>")
         assert not any("pageerror" in p for p in page.problems)
@@ -354,9 +353,9 @@ def test_review_of_a_project_that_has_not_been_cut_yet_is_usable(open_page, app)
     (d / "project.json").write_text(json.dumps(state))
     shutil.rmtree(d / "render")
     page = open_page("2026-02-08_fresh")
-    page.expect_problems = True                                       # cuts.json / hooks.json are 404 by design
-    assert "not rendered yet" in page.locator("#reviewBody").inner_text()
-    assert page.get_by_role("button", name=re.compile("APPROVE")).is_disabled()
+    page.expect_problems = True                                       # cuts.json is 404 by design
+    assert "no plots yet — it failed at INGEST: cannot read take.mp4" in page.locator("#reviewBody").inner_text()
+    assert page.get_by_role("button", name=re.compile("APPROVE")).count() == 0            # there is nothing to approve
     assert page.get_by_role("button", name="REJECT", exact=True).is_enabled()
     assert not any("pageerror" in p for p in page.problems)
 
@@ -378,19 +377,20 @@ def test_a_hand_edited_cuts_file_that_is_wrong_does_not_break_the_review(open_pa
 @pytest.mark.parametrize("stored_value", ["{ broken", "5", '{"a": 1}', "null", '["cut", "no-such-step"]'])
 def test_corrupt_fold_preferences_are_ignored(open_page, stored_value):
     page = open_page(init=f"localStorage.setItem('reelstudio.open', {json.dumps(stored_value)})")
-    assert page.locator("#pipeline .step").count() == 15
+    from app.pipeline import STEPS
+    assert page.locator("#pipeline .step").count() == len(STEPS)
     page.get_by_role("button", name=re.compile("EXPAND ALL|COLLAPSE ALL")).click()
     page.get_by_role("button", name=re.compile("EXPAND ALL|COLLAPSE ALL")).click()
 
 
 def test_fold_state_is_remembered_after_a_reload(open_page):
     page = open_page()
-    card = page.locator('.step[data-step="hooks"]')
+    card = page.locator('.step[data-step="captions"]')
     card.get_by_role("button", name=re.compile("details")).click()
     assert card.get_by_role("button", name=re.compile("details")).get_attribute("aria-expanded") == "true"
     page.reload()
     page.wait_for_selector("#pipeline .step")
-    assert "folded" not in page.locator('.step[data-step="hooks"]').get_attribute("class")
+    assert "folded" not in page.locator('.step[data-step="captions"]').get_attribute("class")
 
 
 # ------------------------------------------------------------------ keyboard and accessibility (WCAG 2.2 AA)
@@ -406,7 +406,7 @@ def test_a_project_can_be_chosen_with_the_keyboard_alone(open_page, app):
 
 def test_live_dialog_takes_focus_keeps_it_and_gives_it_back(open_page):
     page = open_page()
-    opener = page.locator('.step[data-step="cut"]').get_by_role("button", name=re.compile("CLIP & CUT"))
+    opener = page.locator('.step[data-step="cut"]').get_by_role("button", name=re.compile(r"\bCUT\b"))
     opener.focus()
     page.keyboard.press("Enter")
     dialog = page.get_by_role("dialog", name=re.compile("LIVE"))
@@ -422,7 +422,7 @@ def test_live_dialog_takes_focus_keeps_it_and_gives_it_back(open_page):
 
 def test_live_dialog_closes_by_button_and_by_clicking_outside(open_page):
     page = open_page()
-    live = page.locator('.step[data-step="cut"]').get_by_role("button", name=re.compile("CLIP & CUT"))
+    live = page.locator('.step[data-step="cut"]').get_by_role("button", name=re.compile(r"\bCUT\b"))
     live.click()
     page.get_by_role("dialog").get_by_role("button", name="close").click()
     page.get_by_role("dialog").wait_for(state="hidden")
@@ -504,7 +504,7 @@ def test_pointer_targets_are_at_least_24px(open_page):
 
 def test_page_needs_no_other_host_and_violates_no_content_policy(open_page):
     page = open_page()
-    page.locator('.step[data-step="cut"]').get_by_role("button", name=re.compile("CLIP & CUT")).click()
+    page.locator('.step[data-step="cut"]').get_by_role("button", name=re.compile(r"\bCUT\b")).click()
     page.wait_for_timeout(300)
     assert page.external == [] and page.problems == []               # no CDN, no CSP violation, no error
 
@@ -544,7 +544,8 @@ def test_a_damaged_project_is_listed_explained_and_left_alone(open_page, app):
     page = open_page("2026-03-02_damaged")
     page.expect_problems = True                                      # the 409 below is the point
     assert "project.json is damaged" in page.locator("#projHead .why").inner_text()
-    page.once("dialog", lambda d: d.accept("x"))
-    page.get_by_role("button", name="REJECT", exact=True).click()
+    assert "is damaged" in page.locator("#reviewBody").inner_text()                  # where its clips would be, too
+    assert page.locator("#approve, #reject").count() == 0
+    page.locator("#reviewBody").get_by_role("button", name="TRY AGAIN").click()
     page.locator(".toast.error", has_text="damaged").wait_for()
     assert (folder / "project.json").read_text() == "{ half a file"

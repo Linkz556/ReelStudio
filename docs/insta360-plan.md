@@ -174,10 +174,11 @@ Each command makes v360 rebuild its table (~15 ms at 1080x1920, cubic), so only 
 
 Chosen: (a). (b) would need coarse, seam-aware tables to keep up, for no gain.
 
-Decoding and encoding arguments are one helper each (`reel360.decode_args`, `encode_args`): GPU
-decode (NVDEC) and encode (NVENC) are switched in there.
+Decoding and encoding arguments are one helper each (`reel360.decode_args`, `encode_args`), and
+both ask `app/gpu.py`: the camera's two lenses are decoded by the graphics card (NVDEC) and the
+reel is encoded by it (NVENC) - see "GPU first" below. The projection (`v360`) stays on the CPU.
 
-### Measured on shoot 079 (2026-12-21, REELSTUDIO_HOME in a scratch folder, CPU only)
+### Measured on shoot 079 (2026-12-21, REELSTUDIO_HOME in a scratch folder, CPU only - before "GPU first")
 
 | | before (full stitch) | now |
 |---|---|---|
@@ -236,6 +237,95 @@ pixels instead of bilinear stitch -> x264 -> bilinear view.
 - New to know: the `.insv` files must stay in the project until its reels are rendered (there is
   no stitched copy), stitch settings take effect on a re-run from Reframe, and a clip made by
   path reference (no hard links) needs its recording's project to stay where it is.
+
+## GPU first (2026-12-21)
+
+The user's rule: everything that can run on the graphics card does; when the card cannot, the CPU
+does it and the step carries a visible warning; and ReelStudio is the background job - an
+interactive use of the card (the local model answering somebody) always goes first. The four
+rules, the settings and the priority drop-in are in the README ("GPU first"); the invariants
+(EN, FB, VR, IW, HM) are in `app/gpu.py` and `app/llm.py`, tested in `tests/test_gpu.py`.
+
+### What moved, on the 360 path
+
+| Where | Before | Now |
+|---|---|---|
+| Ingest: the still of the first frame | CPU decode of both lenses | NVDEC |
+| Reframe: ~6 frames a second of each piece, to look for faces | CPU decode (2 x 2880x2880 H.264) | NVDEC; the frames come back into memory for `v360` and the face finder |
+| Reframe: faces on the six flat views of each sample | OpenCV YuNet on the CPU, one view after the other (24 ms a sample) | the same network run by PyTorch on the card, six views in one go (6 ms a sample); boxes within 0.2 px, the camera path within 0.04 deg, the same shots |
+| Reframe: voices (pyannote embeddings) | GPU | GPU, with the CPU as a warned fallback |
+| Reframe: the 9:16 view | CPU decode -> `v360` -> x264 fast CRF 17 | NVDEC -> `v360` (CPU) -> h264_nvenc p5 CQ 19 High |
+| Render (melt) | x264 medium CRF 19 | h264_nvenc p5 CQ 21 High, the reframed video decoded by NVDEC (`MLT_AVFORMAT_HWACCEL=cuda`) |
+
+Not moved: `v360` itself (no GPU version in ffmpeg; "kept on the card" variants with
+`hwaccel_output_format cuda` + `hwdownload` ran out of the card's memory beside the model and gave
+no speed), the lossless transparent overlay clips, sound.
+
+### Choosing the NVENC settings (the lossless 9:16 view of a 61 s clip of shoot 079, and its reel)
+
+| Reframe picture | time | file | SSIM | PSNR |
+|---|---|---|---|---|
+| x264 fast CRF 17 (before) | 11.9 s | 168 MB | 0.98680 | 46.20 |
+| NVENC p5 CQ 17-20, as ffmpeg sets it up (Main, the card's 16 Mbit/s ceiling) | 4.8 s | 122 MB whatever the CQ | 0.9831-0.9832 | 45.77-45.82 |
+| NVENC p5 High, ceiling lifted, CQ 18 | 6.1 s | 163 MB | 0.98696 | 47.25 |
+| **NVENC p5 High, ceiling lifted, CQ 19** | 6.1 s | 143 MB | 0.98581 | 46.75 |
+| NVENC p5 High, ceiling lifted, CQ 20 | 6.1 s | 127 MB | 0.98464 | 46.29 |
+| ... CQ 20 with spatial AQ | 6.1 s | 140 MB | 0.98576 | 45.80 |
+| ... CQ 20 at preset p7 | 8.6 s | 128 MB | 0.98464 | 46.29 |
+
+| Reel picture (melt's output) | time | file | SSIM | PSNR |
+|---|---|---|---|---|
+| x264 medium CRF 19 (before) | 8.2 s | 64 MB | 0.99004 | 46.09 |
+| **NVENC p5 High CQ 21** | 4.3 s | 71 MB | 0.99226 | 48.57 |
+| NVENC p5 High CQ 22 | 4.3 s | 64 MB | 0.99147 | 48.00 |
+
+Hence: High profile, the ceiling lifted (`-maxrate 100M`; without it the quality number did
+nothing on a detailed picture), CQ = CRF + 2, preset p5, no spatial AQ (a bigger file with a
+lower PSNR), not p7 (1.4 times the time for the same picture).
+
+### Measured: CPU path against GPU path (one 61 s clip, 139.5-200.5 s of shoot 079, one piece; its 42 s reel)
+
+| | CPU (`REELSTUDIO_GPU=off`) | GPU |
+|---|---|---|
+| Reframe, whole step: wall | 49.1 s | 42.2 s |
+| ... CPU average / peak / CPU-seconds | 1533% / 1874% / 752 | 670% / 1267% / 283 |
+| ... memory (process tree, peak) | 3.6 GB | 4.3 GB (PyTorch with CUDA) |
+| ... card: load / decoder / encoder (average, peak) | 0 | 16%, 33% / 23%, 44% / 7%, 19% |
+| Reframe, render alone (camera path locked): wall | 26.0 s | 22.7 s |
+| ... CPU average / peak / CPU-seconds | 1656% / 1824% / 430 | 966% / 1294% / 219 |
+| ... memory | 2.7 GB | 2.6 GB |
+| ... card: decoder / encoder (average, peak) | 0 | 22%, 36% / 11%, 19% |
+| ... picture against lossless: SSIM / PSNR / file | 0.98676 / 46.15 dB / 170 MB | 0.98579 / 46.74 dB / 145 MB |
+| Render: wall | 16.9 s | 15.8 s |
+| ... CPU average / peak / CPU-seconds | 1253% / 1731% / 212 | 272% / 602% / 43 |
+| ... memory | 2.5 GB | 2.3 GB |
+| ... card: decoder / encoder (average, peak) | 0 | 4%, 21% / 12%, 21% |
+| ... picture against lossless: SSIM / PSNR / file | 0.99030 / 46.08 dB / 70 MB | 0.99196 / 48.24 dB / 75 MB |
+| Both files | H.264 High, 1080x1920, yuv420p, 30 fps, faststart | the same |
+
+Ingest of the whole 12.4 min recording: 9.5 s, 120% CPU, 0.8 GB. Transcribe: 16.2 s, 145% CPU,
+4.4 GB, the card at 34% on average (WhisperX was on the card before, too). The whole clip, from
+Ingest to "awaiting review" (all 15 steps, gemma-4 for the text and vision steps): 572 s, of
+which Reframe 42 s and Render 17 s - the model steps are the rest.
+
+What the numbers say: the wall time barely moves (the 360 projection is the slow part and it is
+CPU work; in the render it is melt's compositing), but the CPU work halves in Reframe and falls
+to a fifth in Render. A second run on a busier machine gave the same picture numbers and walls
+a fifth longer on both sides.
+
+### The card's memory (16 GB, gemma-4 loaded: about 1.5-1.6 GB free)
+
+Per process, `nvidia-smi`: a program that touches the card 290 MB; a decoder for one 2880x2880
+lens 596 MB with its program, both lenses in one ffmpeg 930 MB, with the encoder 988 MB; an
+encoder for 1080x1920 404 MB, 4K 635 MB, 5760x2880 HEVC 949 MB; PyTorch with YuNet 400 MB looking
+at one picture, 614 MB at six; melt with NVENC 404 MB, with NVDEC as well 1054 MB (it keeps
+several decoders open). Opening an encoder needs about 550 MB more than it keeps (found by
+filling the card to a chosen level). `gpu.vram_mb` adds these up, `gpu.make_room` compares with
+what is free: a flat video's face search fits beside the model; a 360 Reframe (about 2.3 GB)
+and the Render (about 1.5 GB) do not, so the model server is emptied for them - after waiting
+for anybody it is answering - and `llamacpp.home_model` is loaded again right after the step
+(4 s). Where the estimate is wrong the rule of the fallback holds: the CPU does it, with the
+warning (seen once: melt's decoders with 1506 MB free).
 
 ## Where the current code stands (first version, history)
 

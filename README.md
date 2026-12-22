@@ -113,7 +113,9 @@ GUI (each step card has a model picker):
   `whisperx:small` or `medium`).
 
 With an 8-12 GB card: use a smaller GGUF model in `models.ini`, and `whisperx:medium`.
-Motion graphics, captions, reframing and the final render need no GPU.
+Motion graphics, captions, reframing and the final render need no GPU: without one (or with
+`gpu.video` / `gpu.faces` set to `"off"`) they run on the CPU as they always did - see
+[GPU first](#gpu-first).
 
 ## Windows
 Use **WSL2**: in PowerShell run `wsl --install`, restart, open **Ubuntu**, then follow *Install*
@@ -311,7 +313,8 @@ pairs them. One recording is one line in the Inbox (`Insta360 · 2 lenses+LRV`) 
   computes pixels, and only for those pieces: about a second of work per second of reel, instead
   of two seconds per second of *recording* before anything else could start. Keep the `.insv`
   files in the project until its reels are done - there is no stitched copy to fall back on.
-  (Planned, not switched on: decoding and encoding on the GPU - NVDEC / NVENC - by a setting.)
+  The camera's files are decoded and the reel encoded by the graphics card - see
+  [GPU first](#gpu-first).
 - **Who is talking:** each voice is given the person who moves most while it is heard - hands,
   shoulders, a pen on a whiteboard, and the mouth where it can be seen - so someone who talks with
   their face turned away is still found. A voice gets a face only when one person clearly leads.
@@ -342,6 +345,76 @@ pairs them. One recording is one line in the Inbox (`Insta360 · 2 lenses+LRV`) 
   moves most then - that can be a listener. People more than about 60 degrees apart do not fit one
   9:16 picture.
 
+## GPU first
+With an NVIDIA card, everything that can run on it does. Four rules (`app/gpu.py`, invariants
+in its docstring, property tests in `tests/test_gpu.py`):
+
+1. **Video is decoded and encoded by the card** (NVDEC / NVENC): Ingest's normalized copy, the
+   frames Reframe and the overlay check look at, the 9:16 crop (flat and 360), the clips cut out
+   of a long recording, and the final reel (melt). H.264 up to 4096 pixels, HEVC above; always
+   `yuv420p` with the index at the front - what Instagram takes. The quality number is two above
+   the x264 one it replaces (`-cq` = CRF + 2, preset p5, High profile, no bitrate ceiling).
+2. **Models run on the card:** WhisperX and its alignment, the voice model (pyannote), the face
+   finder (YuNet, run by PyTorch on the card - the same network, boxes within a fifth of a pixel
+   of OpenCV's), the local LLM and the vision check (llama.cpp), FLUX (ComfyUI).
+3. **When the card cannot, the CPU does the job and the step says so** - never silently, never a
+   failed reel. The warning is in the step's log, in the audit trail (`audit.jsonl`, rule
+   `gpu-first`) and stays on the step's card in the GUI as a line starting **WARNING:**, with the
+   card's own reason (out of memory, no such encoder, ...). The same for a local model that
+   llama.cpp placed mostly on the CPU, and for a ComfyUI that runs on the CPU.
+4. **Interactive always wins.** ReelStudio is the background job on this machine. Before a step,
+   before every model call and about once a second inside its long loops it looks at the model
+   server (`/models`, `/slots`): while somebody else is being answered, or a model is being
+   loaded for somebody, the step waits - its card shows *waiting - GPU in use by an interactive
+   app*, the running ffmpeg / melt is put to sleep - and goes on once the server has been quiet
+   for `gpu.quiet_seconds`. STOP works during the wait. ReelStudio only empties the model server
+   when its work does not fit beside the loaded model (the card's free memory against a measured
+   estimate), and when it switched or unloaded models it puts `llamacpp.home_model` back after
+   the step - also after a failure or a stop.
+
+Settings (`gpu` in `config/settings.json`): `video`, `faces`, `models` - each `"auto"` (the card
+when `nvidia-smi` lists one; a machine without an NVIDIA card works on the CPU, without
+warnings), `"off"` (CPU, no warning) or `"on"` (always try the card); `yield_to_interactive`
+(true), `quiet_seconds` (2.0). `llamacpp.home_model` (`"gemma-4"`): the model other programs on this machine expect to
+find loaded; `""` to leave the server as it is. `REELSTUDIO_GPU=off` in the environment switches
+all three to the CPU for one run (the tests do this), `REELSTUDIO_YIELD=off` the waiting.
+`./launch.sh --doctor` has a line for the card's video encoder and decoder.
+
+**Not on the card, on purpose:** the animated overlay clips (lossless with transparency - the
+card's encoders have no transparency and its decoder does not read that format), sound-only
+ffmpeg runs, and the 360 projection itself (ffmpeg's `v360` filter; only the decoding before it
+and the encoding after it moved, which is why a 360 Reframe still uses about half the CPU it did).
+
+**Measured** on shoot 079 (RTX 5080 16 GB, 20 cores, 2026-12-21; one 61 s clip of 360 footage and
+its 42 s reel; SSIM / PSNR against a lossless render of the same pictures):
+
+| | CPU (`gpu.* = off`) | GPU (default) |
+|---|---|---|
+| Reframe, whole step: wall / CPU / memory | 49.1 s / 1533% (752 CPU-s) / 3.6 GB | **42.2 s / 670% (283 CPU-s)** / 4.3 GB |
+| Reframe, the render alone (same camera path) | 26.0 s / 1656% (430 CPU-s) / 2.7 GB | **22.7 s / 966% (219 CPU-s)** / 2.6 GB |
+| ... picture: SSIM / PSNR / file | 0.9868 / 46.15 dB / 170 MB (x264 fast, CRF 17) | 0.9858 / 46.74 dB / 145 MB (NVENC, CQ 19) |
+| Render (melt): wall / CPU / memory | 16.9 s / 1253% (212 CPU-s) / 2.5 GB | **15.8 s / 272% (43 CPU-s)** / 2.3 GB |
+| ... picture: SSIM / PSNR / file | 0.9903 / 46.08 dB / 70 MB (x264 medium, CRF 19) | 0.9920 / 48.24 dB / 75 MB (NVENC, CQ 21) |
+| Card while it works: decoder / encoder / memory | - | 23% (peak 44%) / 7-12% (peak 21%) / 1.0-2.3 GB beside or instead of the model |
+
+The camera path the two ways find is the same (same shots; view direction within 0.04°). Ingest
+of the whole 12.4 min recording takes 9.5 s and Transcribe 16.2 s (WhisperX on the card, as
+before). The time saved is modest; what changes is who does the work: a render now leaves 17 of
+20 cores to whatever else is running.
+
+### Running it at the lowest priority
+`deploy/reelstudio.service.d/priority.conf` makes the systemd **user** service the last in line
+for the CPU and the disk (`Nice=19`, `CPUWeight=idle`, `IOSchedulingClass=idle`): everything it
+starts - ffmpeg, melt, WhisperX - inherits that. It is not installed for you:
+```
+mkdir -p ~/.config/systemd/user/reelstudio.service.d
+cp deploy/reelstudio.service.d/priority.conf ~/.config/systemd/user/reelstudio.service.d/
+systemctl --user daemon-reload && systemctl --user restart reelstudio
+systemctl --user show reelstudio -p Nice -p CPUWeight -p IOSchedulingClass    # check
+```
+Undo: delete the copied file, then the same `daemon-reload` and `restart`. (The model server is
+a separate program and keeps its own priority.)
+
 ## Fixing mistakes
 - **In Kdenlive:** "Open in Kdenlive" in the GUI → edit → render from Kdenlive, or save and
   re-run *Render* in ReelStudio (it renders the saved .kdenlive). Re-running any step
@@ -368,7 +441,7 @@ and restart `llama-server`.
   inserts per video.
 - `motion`: `enabled` (animated clips on/off — off = still PNGs + `.ass` subtitles as before),
   `overlays`, `captions` (animate each part separately).
-- `insta360`: see *Insta360 footage* above.
+- `insta360`: see *Insta360 footage* above. `gpu` and `llamacpp.home_model`: see *GPU first*.
 - `fps` (30), `server.port`, `comfyui.base_url` / `comfyui.autostart`, `split` (long videos:
   `min_seconds` before a video is split, `max_clips`, clip length `min_raw`-`max_raw`).
 - `server.host` (127.0.0.1 = this computer only) and `server.allowed_hosts`. ReelStudio has no
@@ -404,6 +477,7 @@ folders. Parts that need a tool this machine lacks (melt, Chromium, bash) are sk
 | `test_server_api.py` | Every HTTP call the browser makes, on the real server: missing folders, bad input, path traversal, no desktop, no GPU, a broken settings file. |
 | `test_state_and_queue.py`, `test_settings.py` | Project files under concurrent writes; the job queue (one job at a time, no duplicates, renames); defaults + your local settings. |
 | `test_stop.py`, `test_gui_stop.py` (`-m browser`) | The **STOP** button (`app/cancel.py`, invariants C1-C5 and ST1-ST6): a stopped job's programs are gone within seconds even when they ignore SIGTERM, the next job starts, nothing stopped ever runs, half-made outputs are dropped and raw footage is not; any mix of submit and stop against a model of the queue; and in the browser, a real hour-long ingest stopped by clicking. |
+| `test_gpu.py`, `test_faces.py`, `test_gui_warnings.py` (`-m browser`) | **GPU first** (`app/gpu.py`, `app/faces.py`): which encoder and settings for which picture, the CPU fallback always ends in a result plus exactly one warning (and a stop is never swallowed), the memory estimate against the measured cases, "interactive wins" against a fake model server that is busy for somebody else (wait, sleep the running ffmpeg, go on, STOP during the wait), the home model put back after a step, a failure and a stop; YuNet by PyTorch against OpenCV's; the warning line on the step's card in the browser. All without a card. `REELSTUDIO_TEST_GPU=1 pytest tests/test_gpu_real.py` runs the same rules on the real card (NVDEC pixels equal to the CPU's, NVENC as close to the source as x264, HEVC above 4096, a forced encoder failure). |
 | `test_llm_server.py` | The LLM layer against a fake llama.cpp server: no `nvidia-smi`, a plain server, other model names, a busy GPU, streaming. |
 | `test_pipeline_e2e.py` (`-m e2e`) | **All 15 steps for real** - ffmpeg, OpenCV, headless Chromium, melt - on a generated clip; only WhisperX and the LLM are replaced by canned answers. Also: missing tools, no browser, corrupt footage. |
 | `test_gui.py` (`-m browser`) | The GUI in headless Chromium: review, approve, reject, captions, settings, live errors, the setup banner. |
@@ -415,9 +489,11 @@ folders. Parts that need a tool this machine lacks (melt, Chromium, bash) are sk
 | `test_backend_robustness.py` | **The back end when its inputs are wrong**: every route fuzzed with malformed paths and bodies (no 5xx), a damaged `project.json` is never overwritten and never stops the server, a failed job always ends as "error" with the reason, an interrupted move of raw footage is finished on the next run, odd ffprobe / image-API answers, oversized downloads, one clip made once. Written to `docs/testing/backend-test-agent.md`. |
 | `test_launcher.py`, `test_scripts.py` (`-m scripts`), `test_doctor.py` | Starting and stopping the server; `setup.sh` / `launch.sh` / `stop.sh` / `install_launcher.sh` in a sandbox with stub programs (re-runs, half-finished installs, failed downloads, paths with spaces); every doctor check. |
 
-**What the tests cannot cover** (no GPU in CI): WhisperX transcription quality, FLUX image
-generation, the vision check, and the VRAM hand-over between llama.cpp, WhisperX and ComfyUI.
-After changing those, run one real video through on the GPU machine.
+**What the tests cannot cover** (no GPU in CI; the suite itself runs with `REELSTUDIO_GPU=off`):
+WhisperX transcription quality, FLUX image generation, the vision check, the card's video
+encoder and decoder, and the VRAM hand-over between llama.cpp, WhisperX and ComfyUI. After
+changing those, run `REELSTUDIO_TEST_GPU=1 pytest tests/test_gpu_real.py` and one real video
+through on the GPU machine.
 
 ### Math first
 All timing/geometry math lives in pure functions (`app/timing.py`, `app/motion_math.py`, `graphics.place`, `graphics._fit`),

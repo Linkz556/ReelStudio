@@ -17,21 +17,28 @@ its direction (yaw, pitch - app/sphere.py). The same tracker follows the talker 
 x as a circle (the short way round, never a pan across the whole room), and every frame of the
 reel is a flat 9:16 view in that direction.
 The recording is never stitched into a 360 video. This step is the only place where pixels of
-the sphere are computed, and only for the clip's pieces (app/reel360.py): ~6 frames a second are
-read from the camera's files and the flat views cut STRAIGHT out of the two fisheye pictures
-(sphere.fisheye_maps); then ffmpeg renders the 1080x1920 view from the same files in one
-resampling (v360, fisheye -> flat), piece by piece, steered frame by frame by view-NN.cmd
-(sendcmd scripts made from the camera track: a cut stays a cut, reel360 CS1-CS5).
+the sphere are computed (app/reel360.py): to look for faces, ~6 small frames a second are read
+from the camera's files and the flat views cut STRAIGHT out of the two fisheye pictures
+(sphere.fisheye_maps) - of the whole recording, once, by the first reel made from it; then ffmpeg
+renders the 1080x1920 view of the clip's pieces from the same files in one resampling (v360,
+fisheye -> flat), piece by piece, steered frame by frame by view-NN.cmd (sendcmd scripts made
+from the camera track: a cut stays a cut, reel360 CS1-CS5).
 What is different there (all of it only on 360 footage; flat footage is tracked byte for byte as
 before - tests/test_reframe_flat_unchanged.py):
   - who is who: a face keeps its id by its place in the picture OR in the room (a hand turns the
-    camera; how far is read off the horizon - sphere.turn_between)
-  - who talks: each voice gets the person whose BODY moves most while it is heard (a patch hung
-    on the face: hands, shoulders, a pen), the mouth counting a little where it can be seen -
-    someone talking to a whiteboard has no mouth to measure
-  - not sure: a voice gets a face only when one person clearly leads (speaker.confident_links).
-    Otherwise its sentences are shown WIDE - the likely people in one picture, up to
-    insta360.wide_vfov (sphere.wide_view) - and the log, the audit trail and crop_track.json say so.
+    camera; how far is read off the horizon - sphere.turn_between), for as long as it stays in
+    sight: a track ends when the person is gone for a second, and wherever the footage jumps
+  - who talks is asked of the whole RECORDING the clip was cut out of, once (app/links360.py):
+    every track is measured against itself - does its mouth (a face that looks at the camera) or
+    else its body (hands, shoulders, a pen) move more while this voice is heard than while it is
+    not? What was seen and what was decided is kept in the recording's project (tracker360/), so
+    the first reel of a recording pays for it and the others do not
+  - not sure: a sentence gets a face only when that face clearly answers to its voice AND nobody
+    else in the picture could be the one (speaker.sentence_links). Otherwise it is shown WIDE -
+    the people who may be talking in one picture, up to insta360.wide_vfov (sphere.wide_view) -
+    and the log, the audit trail and crop_track.json say so
+  - a clip is its pieces: each piece is framed afresh from its first frame; nothing is measured,
+    linked or smoothed across the jump from one piece to the next.
 """
 import subprocess
 
@@ -40,9 +47,8 @@ from .. import audit
 import numpy as np
 
 from ..core import read_json, write_json
-from ..speaker import (camera_path, choose_speaker, combine_evidence, confident_links, crop_at, link_tracks,
-                       match_voices, pauses_from_words, sentence_scores, speaker_by_segment, speech_mask,
-                       voice_candidates, voice_face_scores, zoom_at)
+from ..speaker import (Linker, camera_path, choose_speaker, crop_at, link_tracks, match_voices, pauses_from_words,
+                       sentence_scores, speaker_by_segment, speech_mask)
 
 OUT_W, OUT_H = 1080, 1920
 DEADZONE = 0.04      # ignore face moves smaller than 4% of frame width
@@ -57,25 +63,33 @@ MAX_JUMP_360 = 12 / 360    # a face moves less than 12 degrees between samples (
 MIN_FACE_DEG = 4.0         # a "face" narrower than this is a pattern on the wall (real ones: 7 degrees and up)
 DEADZONE_360 = 0.018       # the same share of the 9:16 view as DEADZONE is of a flat crop (~6 degrees)
 ANALYSIS_SIDE = 1440       # faces are looked for with each fisheye circle shrunk to this (7.4 pixels a degree)
-# Where the mouth is in a face box depends on where the camera is: held low it looks up at people
-# and the mouth sits much higher in the box than from eye level (seen on real footage: the fixed
-# "80% down" patch was all beard and chin, and that man's talking went unnoticed). So on 360
-# footage the lower face is kept as a strip, and each PERSON's mouth window is placed where the
-# detector's mouth corners are for that person on average (steady: one place per person).
-STRIP_TOP, STRIP_BOTTOM, STRIP_ROWS = 0.40, 1.05, 48      # the strip: this part of the box height, in 48 rows
-MOUTH_HIGH = 0.35                                         # the mouth window is this much of the box height
-JAW = 0.04                                                # centred a little below the mouth corners (mouth + jaw)
-# Two more things real handheld footage showed (2026-12-20, three people in a dim room):
+# The mouth, on 360 footage. Three things real handheld footage showed (2026-12-20/21, three people in
+# a dim room, the camera in a hand):
+#  - where the mouth is in a face box depends on where the camera is: held low it looks up at
+#    people and the mouth sits much higher in the box than from eye level. So the mouth window is
+#    placed by the detector's mouth corners (JAW below them: mouth + jaw)
 #  - a dark beard round a dark mouth changes far fewer grey levels than a mouth in a lit face, so
-#    patches are compared by their PATTERN (brightness and contrast evened out), not their levels
+#    faces are compared by their PATTERN (brightness and contrast evened out), not their levels
+#  - a head that moves changes the whole face, mouth included; taking a share of the upper face's
+#    change off the mouth's (the couch rule) left nothing to tell a talker by. What does: put the
+#    two pictures of the face ON each other first (the best whole-pixel offset, upper face and
+#    mouth each), and take the mouth's change as a RATIO of what is left in the upper face - a
+#    blurred or noisy pair of pictures then counts for little, a moving mouth in a still face for
+#    much (mouth_change). Talking against not talking, same person: 0.68-0.86 of the pairs in the
+#    right order, where the old measure had 0.5 (a coin).
 #  - a face in profile has no mouth to measure: the patch is half background, which moves when the
 #    camera does. Eyes closer together than FRONTAL of the face width = turned away = not measured
+FACE = 96                 # a face's own picture: FACE x FACE grey, the face FACE_BOX pixels wide in its middle
+FACE_BOX = 60.0
+FACE_TALL = 1.3           # a face box is this much taller than wide (the detector's boxes: 1.25-1.35)
+JAW = 0.04                # the mouth window is centred this much of the box height below the mouth corners
+MOUTH_REACH, UPPER_REACH = 2, 4     # pixels the mouth / the upper face may sit off between two samples
 FRONTAL = 0.33            # measured: facing the camera 0.40-0.48, in profile 0.12-0.26
 # Someone who talks with their face turned away still talks with their BODY: hands, shoulders, a
 # pen on a whiteboard. So every person also gets a body patch - a view centred on their own yaw,
 # BODY_WIDE face widths wide, from just above the head down BODY_TALL face heights - and how much
 # it changes between samples is their body activity. The patch hangs on the face, so a camera
-# that turns takes it along; what shake is left moves everybody and cancels in the scoring (VS3).
+# that turns takes it along; each person is scored against themselves (speaker.contrast_scores).
 BODY_WIDE, BODY_TALL, BODY_ABOVE = 3.0, 4.0, 0.6     # in face widths / face heights; above = over the face centre
 GRIP_PITCH = -55.0        # below this the picture is the hand and the grip of the camera: never looked at
 BODY_W, BODY_H = 48, 64   # the patch, in pixels (small on purpose: gestures, not cloth texture)
@@ -87,10 +101,6 @@ BODY_REACH = 2            # the patch may sit this many pixels off between two s
 # every voice found its face; without them, or at 5-6 degrees, one or two voices went to a listener.
 CAMERA_STILL = 3.0
 WALK = 3.0
-W_MOUTH = 0.25            # how much a measurable mouth counts beside the body (speaker.combine_evidence)
-LINK_MARGIN = 0.25        # a voice gets a face only when its best face leads by this much (speaker.confident_links)
-SPREAD_FLOOR = 0.3        # a spread of patch change below this is noise, not motion: just under the calmest real
-                          # person standing silent (0.34; others up to 1.7) - speaker NS5
 MIN_WIDE = 1.0            # s: a sentence in an unknown voice shorter than this never moves the camera
 DEADZONE_WIDE = 6.0       # degrees: a wide shot ignores smaller moves of its people
 
@@ -194,7 +204,7 @@ class Lenses:
 
 
 def _faces_360(frame, lenses: Lenses, views: list, det) -> list[dict]:
-    """Every face in one frame of 360 footage, each person once, with mouth + upper-face patches.
+    """Every face in one frame of 360 footage, each person once, with its own picture + body patch.
     views: [(View, map_x, map_y)] - the flat views to look in (their lookup tables made once)."""
     import cv2
 
@@ -219,22 +229,14 @@ def _faces_360(frame, lenses: Lenses, views: list, det) -> list[dict]:
     for d in sphere.merge_detections(found):                                           # SP4
         # the patches come from a small view centred on the face itself: undistorted, and the same
         # whichever of the six views found the face (a person on an edge does not seem to "move")
-        box = 60.0                                        # the face is this many pixels wide in its own view
-        own = sphere.View(d["yaw"], d["pitch"], 128, 128, box / 2 / np.tan(np.radians(d["ang_w"]) / 2))
+        own = sphere.View(d["yaw"], d["pitch"], FACE, FACE, FACE_BOX / 2 / np.tan(np.radians(d["ang_w"]) / 2))
         gray = cv2.cvtColor(lenses.cut(frame, own), cv2.COLOR_BGR2GRAY)
-        w, h = box, box * min(d["ratio"], 2.0)
-        x, y = 64 - w / 2, 64 - h / 2
         fx, fy = sphere.angles_to_xy(d["yaw"], d["pitch"])
-        strip_h = (STRIP_BOTTOM - STRIP_TOP) * h
-        strip = gray[int(max(y + STRIP_TOP * h, 0)):int(y + STRIP_TOP * h) + max(int(strip_h), 1),
-                     int(x + 0.225 * w):int(x + 0.775 * w)]
         out.append({"x": fx, "y": fy, "w": d["ang_w"] / 360.0,
                     "yaw": round(d["yaw"], 2), "pitch": round(d["pitch"], 2), "ang_w": round(d["ang_w"], 2),
                     "mouth_at": round(min(max(d["mouth_at"], 0.0), 1.5), 3), "eyes": round(d["eyes"], 3),
-                    "lower": cv2.resize(strip, (32, STRIP_ROWS)).astype(np.float32) if strip.size else None,
-                    "mouth": None,                                         # placed per person: _place_mouths
-                    "body": _body(frame, lenses, d["yaw"], d["pitch"], d["ang_w"], d["ang_w"] * min(d["ratio"], 2.0)),
-                    "upper": _patch(gray, x + w / 2, y + 0.38 * h, 0.80 * w, 0.30 * h)})
+                    "face": _even(cv2.GaussianBlur(gray.astype(np.float32), (0, 0), 1.0)),
+                    "body": _body(frame, lenses, d["yaw"], d["pitch"], d["ang_w"], d["ang_w"] * min(d["ratio"], 2.0))})
     return out
 
 
@@ -274,32 +276,48 @@ def patch_change(a, b, reach: int = BODY_REACH) -> float:
     return best if best is not None else 0.0
 
 
-def mouth_rows(mouth_at: float) -> tuple[int, int]:
-    """Rows of the lower-face strip that hold the mouth, for mouth corners `mouth_at` of the way
-    down the face box. Invariant MR1: always MOUTH_HIGH of the box high and inside the strip,
-    whatever mouth_at is; centred JAW below the corners when that fits."""
-    per_box = STRIP_ROWS / (STRIP_BOTTOM - STRIP_TOP)                 # strip rows per box height
-    n = round(MOUTH_HIGH * per_box)
-    top = round((mouth_at + JAW - MOUTH_HIGH / 2 - STRIP_TOP) * per_box) if mouth_at == mouth_at else 0
-    top = min(max(top, 0), STRIP_ROWS - n)
-    return top, top + n
+def face_boxes(mouth_at: float) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+    """Where the mouth and the upper face are in a face's own picture (FACE x FACE, the face
+    FACE_BOX wide in the middle), for mouth corners `mouth_at` of the way down the face box:
+    (top, bottom, left, right) of each.
+    Invariant FB1: both boxes lie inside the picture, whatever mouth_at is; the upper face ends
+    above the middle of the mouth window."""
+    h = FACE_BOX * FACE_TALL
+    top = FACE / 2 - h / 2
+    my = top + ((mouth_at if mouth_at == mouth_at else 0.75) + JAW) * h
+    my = min(max(my, 0.0), float(FACE))
+    mouth = (int(min(max(my - 0.15 * h, 0), FACE)), int(min(my + 0.15 * h, FACE)), 32, 64)
+    upper = (int(max(top + 0.15 * h, 0)), int(min(max(my - 0.2 * h, 10), FACE)), 26, 70)
+    return mouth, upper
 
 
-def _place_mouths(samples: list[dict]) -> None:
-    """Give every face of a 360 video its mouth patch: the rows of its lower-face strip where that
-    PERSON's mouth is (the median of the detector's mouth corners over the person's whole track).
-    A face turned away (FRONTAL) gets no mouth patch: it is not scored in that sample."""
-    ids = people_360(samples)
-    seen: dict[int, list[float]] = {}
-    for s, row in zip(samples, ids):
-        for f, p in zip(s["faces"], row):
-            seen.setdefault(p, []).append(f["mouth_at"])
-    rows = {p: mouth_rows(float(np.median(v))) for p, v in seen.items()}              # MR1
-    for s, row in zip(samples, ids):
-        for f, p in zip(s["faces"], row):
-            low = f.pop("lower", None)
-            f["mouth"] = _even(low[rows[p][0]:rows[p][1]]) if low is not None and f["eyes"] >= FRONTAL else None
-            f["upper"] = _even(f["upper"])
+def _laid_on(a, b, box: tuple[int, int, int, int], reach: int) -> float:
+    """The mean absolute difference between `box` of picture a and the same box of picture b,
+    moved by the best of all whole-pixel offsets up to `reach` (those that stay in the picture)."""
+    y0, y1, x0, x1 = box
+    h, w = b.shape
+    part = a[y0:y1, x0:x1]
+    best = None
+    for dy in range(-reach, reach + 1):
+        for dx in range(-reach, reach + 1):
+            if y0 + dy < 0 or y1 + dy > h or x0 + dx < 0 or x1 + dx > w:
+                continue
+            d = float(np.abs(part - b[y0 + dy:y1 + dy, x0 + dx:x1 + dx]).mean())
+            best = d if best is None or d < best else best
+    return best if best is not None else 0.0
+
+
+def mouth_change(a, b, mouth_at: float) -> float | None:
+    """How much the mouth moved between two pictures of one face (FACE x FACE, evened):
+    the mouth window's change after the two are laid on each other, as a ratio of the upper
+    face's change after ITS best laying-on (+1: a perfectly still pair is not a division by 0).
+    None when the windows are too low to hold a mouth (mouth corners far off where a mouth is).
+    Invariants: MC1 >= 0, and 0 for two equal pictures; MC2 never more than the plain mean
+    absolute difference of the mouth windows (the upper face can only make it smaller)."""
+    mouth, upper = face_boxes(mouth_at)                                                     # FB1
+    if mouth[1] - mouth[0] < 8 or upper[1] - upper[0] < 8:
+        return None
+    return _laid_on(a, b, mouth, MOUTH_REACH) / (_laid_on(a, b, upper, UPPER_REACH) + 1.0)
 
 
 RING = 720                # the horizon as a ring of this many columns (half a degree each)
@@ -326,29 +344,78 @@ def room_frames(samples: list[dict]) -> list[list[dict]]:
     camera's turning so far (sample["turned"], degrees) taken out. People are told apart by where
     they stand in the room, so a hand that turns the camera does not break anybody's track -
     except the person holding the camera, who turns with it and keeps their place in the PICTURE.
-    Hence both placings go to link_tracks (LT6): people_360."""
+    Hence both placings go to speaker.Linker (LT6): _Watch."""
     return [[{"x": (f["x"] - s.get("turned", 0.0) / 360.0) % 1.0, "y": f["y"] / 2, "w": f["w"]} for f in s["faces"]]
             for s in samples]
 
 
-def people_360(samples: list[dict]) -> list[list[int]]:
-    """Who is who in a 360 video: a person id per face, steady while the face keeps its place in
-    the picture (the camera holder) or in the room (everybody else)."""
-    # y is halved for both placings: x counts full turns and y half turns, and a face that moves 8
-    # degrees up is no further away than one that moves 8 degrees sideways
-    picture = [[{"x": f["x"], "y": f["y"] / 2, "w": f["w"]} for f in s["faces"]] for s in samples]
-    return link_tracks(picture, MAX_JUMP_360, True, also=room_frames(samples))                        # LT1-LT6
+class _Watch:
+    """Who is who in 360 footage and what moved, one sample at a time (a whole recording is
+    read as a stream: the pictures of a face are let go as soon as the next sample is in).
+    A person id per face, steady while the face keeps its place in the picture (the camera
+    holder) or in the room (everybody else) and is never gone for longer than links360.EXPIRE
+    samples (speaker.Linker, LT6-LT8); and, per face, how much its mouth and its body changed
+    since the sample right before. Nothing is measured while the picture itself moves: the camera
+    turned (CAMERA_STILL), the person walked (WALK - in the room AND in the picture: whoever holds
+    the camera stands still in the picture), the face is turned away in either sample (mouth
+    only), or there is no sample of this person right before."""
+
+    def __init__(self) -> None:
+        from ..links360 import EXPIRE
+        self.linker = Linker(MAX_JUMP_360, True, EXPIRE)
+        self.before: dict[int, dict] = {}
+        self.turned: float | None = None
+
+    def fresh(self) -> None:
+        """The footage jumps here (a new piece): nobody is who they were, nothing is compared."""
+        self.linker.fresh()                                                                 # LT8
+        self.before, self.turned = {}, None
+
+    def step(self, turned: float, faces: list[dict]) -> list[dict]:
+        """The faces of the next sample (from _faces_360; `turned`: degrees the camera has turned
+        so far) as {"yaw", "pitch", "ang_w", "p": person, "m": mouth change, "b": body change} -
+        m / b None where it could not be measured."""
+        # y is halved for both placings: x counts full turns and y half turns, and a face that moves 8
+        # degrees up is no further away than one that moves 8 degrees sideways
+        picture = [{"x": f["x"], "y": f["y"] / 2} for f in faces]
+        ids = self.linker.step(picture, room_frames([{"turned": turned, "faces": faces}])[0])   # LT1-LT8
+        still = self.turned is not None and abs(turned - self.turned) <= CAMERA_STILL
+        self.turned = turned
+        now: dict[int, dict] = {}
+        out = []
+        for f, p in zip(faces, ids):
+            here = {**f, "room": f["yaw"] - turned}
+            now[p] = here
+            o = self.before.get(p)
+            m = b = None
+            if o is not None and still:
+                dp = here["pitch"] - o["pitch"]
+                walked = min(np.hypot((here["yaw"] - o["yaw"] + 180.0) % 360.0 - 180.0, dp),
+                             np.hypot((here["room"] - o["room"] + 180.0) % 360.0 - 180.0, dp))
+                if walked <= WALK:
+                    if here["eyes"] >= FRONTAL and o["eyes"] >= FRONTAL:
+                        m = mouth_change(here["face"], o["face"], (here["mouth_at"] + o["mouth_at"]) / 2)   # MC1, MC2
+                    if here["body"] is not None and o["body"] is not None:
+                        b = patch_change(here["body"], o["body"])                          # PC1-PC3
+            out.append({"yaw": f["yaw"], "pitch": f["pitch"], "ang_w": f["ang_w"], "p": int(p),
+                        "m": None if m is None else round(m, 4), "b": None if b is None else round(b, 4)})
+        self.before = now                         # only compare with the sample right before
+        return out
 
 
-def _detect_360(frames, lenses: Lenses, step: float, log, progress=None, expect: int = 0) -> list[dict]:
-    """Every face per sample of 360 footage, as directions. Same samples as _detect, with x = yaw
-    as a fraction of the full turn (it wraps) and y = pitch from straight up (0) to straight down (1).
+def _detect_360(frames, lenses: Lenses, where: list, log, progress=None) -> list[dict]:
+    """Every face per sample of 360 footage: where it is (a direction), who it is, and how much
+    its mouth and body moved since the sample before (_Watch).
     frames: the samples' pictures, in order (the two fisheye circles side by side, as `lenses`
-    says - insta360_io.analysis_frames); step: seconds from one sample to the next."""
+    says - insta360_io.analysis_frames); where[k] = (frame of the camera's files, piece) of
+    sample k (links360.sample_frames): where the piece changes the footage jumps, and everything
+    starts afresh. Returns [{"frame", "piece", "turned", "faces": [{"x", "y", "w", "yaw", "pitch",
+    "ang_w", "p", "m", "b"}]}] - x = yaw as a fraction of the full turn (it wraps), y = pitch
+    from straight up (0) to straight down (1). No picture is kept."""
     import cv2
 
     from .. import faces as face_finder
-    from .. import gpu, sphere
+    from .. import gpu, links360, sphere
 
     det = face_finder.detector((VIEW_W, VIEW_H), 0.6, 0.3, 50, log)                  # on the graphics card first
     views = []
@@ -357,16 +424,24 @@ def _detect_360(frames, lenses: Lenses, step: float, log, progress=None, expect:
         views.append((v, *lenses.maps(v)))                                             # FM1, made once
     band = lenses.band()
     samples = []
-    ring, turned = None, 0.0
+    watch = _Watch()
+    ring, turned, piece = None, 0.0, None
+    expect = len(where)
     for k, frame in enumerate(frames):
+        if k >= expect:
+            break
+        if where[k][1] != piece:                  # the footage jumps: the horizon of the piece before says nothing
+            piece, ring = where[k][1], None
+            watch.fresh()
         now = _ring(frame, band)
         turned += _turn(ring, now) if ring is not None else 0.0
         ring = now
-        samples.append({"t": round(k * step, 3), "turned": round(turned, 2), "faces": _faces_360(frame, lenses, views, det)})
+        samples.append({"frame": int(where[k][0]), "piece": int(piece), "turned": round(turned, 2),
+                        "faces": watch.step(round(turned, 2), _faces_360(frame, lenses, views, det))})
         if progress and expect and k % 12 == 0:
             progress(min(k / expect, 1.0))
             gpu.breathe()                             # interactive wins: a safe point every two seconds of video
-    _place_mouths(samples)
+    samples = links360.unpack_samples(links360.pack_samples(samples))     # exactly what a kept file gives back
     most = max((len(s["faces"]) for s in samples), default=0)
     log(f"sampled {len(samples)} frames of the two fisheye pictures ({len(VIEW_YAWS)} flat views each), faces found in "
         f"{sum(1 for s in samples if s['faces'])}, 2+ faces in {sum(1 for s in samples if len(s['faces']) > 1)}, "
@@ -377,142 +452,205 @@ def _detect_360(frames, lenses: Lenses, step: float, log, progress=None, expect:
 HEAD_K = 0.8         # mouth motion minus this much upper-face motion = talking, not head movement
 
 
-def _evidence_360(samples: list[dict], ids: list[list[int]]) -> tuple[list[dict], list[dict]]:
-    """Per sample: person -> mouth activity, person -> body activity (360 footage). A person is
-    left out of a sample when nothing can be measured then: the camera turned (CAMERA_STILL), the
-    person walked (WALK - in the room AND in the picture: whoever holds the camera stands still in
-    the picture), the face is turned away (mouth only) or there is no sample right before."""
-    mouth: list[dict[int, float]] = []
-    body: list[dict[int, float]] = []
-    before: dict[int, dict] = {}
-    turned = samples[0].get("turned", 0.0) if samples else 0.0
-    for s, row in zip(samples, ids):
-        am, ab, now = {}, {}, {}
-        now_turned = s.get("turned", 0.0)
-        camera_still = abs(now_turned - turned) <= CAMERA_STILL
-        turned = now_turned
-        for f, p in zip(s["faces"], row):
-            here = {"yaw": f["yaw"], "pitch": f["pitch"], "room": f["yaw"] - now_turned,
-                    "mouth": f.get("mouth"), "upper": f.get("upper"), "body": f.get("body")}
-            now[p] = here
-            o = before.get(p)
-            if o is None or not camera_still:
-                continue
-            dp = here["pitch"] - o["pitch"]
-            walked = min(np.hypot((here["yaw"] - o["yaw"] + 180.0) % 360.0 - 180.0, dp),
-                         np.hypot((here["room"] - o["room"] + 180.0) % 360.0 - 180.0, dp))
-            if walked > WALK:
-                continue
-            if here["mouth"] is not None and o["mouth"] is not None:
-                dm = float(np.abs(here["mouth"] - o["mouth"]).mean())
-                du = (float(np.abs(here["upper"] - o["upper"]).mean())
-                      if here["upper"] is not None and o["upper"] is not None else 0.0)
-                am[p] = max(0.0, dm - HEAD_K * du)
-            if here["body"] is not None and o["body"] is not None:
-                ab[p] = patch_change(here["body"], o["body"])                          # PC1-PC3
-        before = now                              # only compare with the sample right before
-        mouth.append(am)
-        body.append(ab)
-    return mouth, body
+def seen_360(home, files: list, layout: str, pieces: list, rate, cfg: dict, fisheye_h: int, log, progress=None) -> list[dict]:
+    """The face samples of `pieces` of a 360 recording (detect_clip), read once: they are kept in
+    `home`/faces.json and read back from there for as long as the camera's files, the pieces and
+    the settings they were made from are the same."""
+    from pathlib import Path
+
+    from .. import links360
+    from ..core import file_lock
+    path = Path(home) / "faces.json"
+    made_from = links360.digest({
+        "files": [[f.name, f.stat().st_size] for f in files], "layout": layout, "pieces": pieces, "rate": str(rate),
+        "cfg": [cfg["fisheye_fov"], cfg["swap_lenses"], cfg["yaw"], cfg["pitch"], cfg["roll"]],
+        "look": [ANALYSIS_SIDE, int(fisheye_h), VIEW_YAWS, VIEW_W, VIEW_H, MIN_FACE_DEG, MAX_JUMP_360, links360.EXPIRE,
+                 FRONTAL, CAMERA_STILL, WALK, FACE, FACE_BOX, BODY_W, BODY_H]})
+    with file_lock(path):                         # two reels of one recording: the second waits and reads
+        kept = links360.read_kept(path, made_from)
+        if kept is not None:
+            samples = links360.unpack_samples(kept)
+            log(f"the faces of these {len(pieces)} piece(s) were looked for before: {len(samples)} samples read from {path.name}")
+            return samples
+        samples = detect_clip(files, layout, pieces, rate, cfg, fisheye_h, log, progress)
+        links360.keep(path, made_from, links360.pack_samples(samples))
+    return samples
 
 
-def _who_360(samples: list[dict], ids: list[list[int]], times: list[float], segments: list[dict],
-             voices: list, speaking: list[bool], lead: float, log) -> tuple[list, dict[int, list[int]], dict[int, str]]:
-    """360 footage: who is shown for each sentence. Returns (assigned, groups, reasons):
-    assigned[i] = a person id (their voice has a clear face), a negative id (a WIDE shot: its
-    people are groups[id], the most likely first; reasons[i] says why) or None (the sentence does
-    not move the camera). Evidence = body motion, plus the mouth where it can be seen (CE1-CE4);
-    a voice gets a face only when it is clear (WV1-WV4)."""
-    mouth, body = _evidence_360(samples, ids)
-    ms = sentence_scores(times, mouth, segments, speaking, SPREAD_FLOOR)                # NS1-NS5
-    bs = sentence_scores(times, body, segments, speaking, SPREAD_FLOOR)
-    present: list[dict[int, float]] = []          # per sentence: person -> share of its samples they are seen in
-    in_reach: list[set[int]] = []                 # ... and who is seen at all from `lead` before it to its end
-    share: list[dict[int, float]] = []            # ... person -> share of those in which the mouth could be seen
-    for g in segments:
-        a, b = float(g["start"]), float(g["end"])
-        n, seen, frontal, reach = 0, {}, {}, set()
-        for t, s, row in zip(times, samples, ids):
-            if a - lead <= t <= b:
-                reach.update(row)
-            if a <= t <= b:
-                n += 1
-                for f, p in zip(s["faces"], row):
-                    seen[p] = seen.get(p, 0) + 1
-                    frontal[p] = frontal.get(p, 0) + (f.get("mouth") is not None)
-        present.append({p: k / n for p, k in seen.items()})
-        share.append({p: frontal[p] / k for p, k in seen.items()})
-        in_reach.append(reach)
-    evidence = combine_evidence(ms, bs, share, W_MOUTH)                                 # CE1-CE4
-    # a "face" that flickers up for a sample or two (a pattern on a blanket) is nobody: only people
-    # seen for at least half of a sentence are weighed in it
-    evidence = [{p: x for p, x in e.items() if present[i].get(p, 0.0) >= 0.5} for i, e in enumerate(evidence)]
-    scores = voice_face_scores(voices, evidence)                                        # VS1-VS3
-    link = confident_links(scores, LINK_MARGIN)                                         # WV1, WV2, WV4
-    likely = voice_candidates(scores)
+def answer_360(home, samples: list[dict], pieces: list, rate, sentences: list[dict], sound, log) -> dict:
+    """Who is shown for every sentence of a recording (links360.links): its voices are told apart
+    (app/voices.py), every track scored against itself, every sentence given a face or "wide".
+    samples: seen_360 of `pieces`; sentences: the transcript on the timeline of those pieces.
+    Kept in `home`/links.json for as long as samples and sentences are the same."""
+    from pathlib import Path
 
-    def told(v: int) -> str:
-        c = sorted(((x, p) for (vv, p), x in scores.items() if vv == v), reverse=True)
-        return ", ".join(f"person {p} {x:+.2f}" for x, p in c[:3]) or "no face seen often enough"
+    from .. import links360
+    from ..core import file_lock
+    path = Path(home) / "links.json"
+    spoken = [[g.get("start"), g.get("end"), [[w.get("s", w.get("start")), w.get("e", w.get("end"))] for w in g.get("words", [])]]
+              for g in sentences]
+    made_from = links360.digest({"samples": links360.digest(links360.pack_samples(samples)), "sentences": spoken,
+                                 "sound": [str(getattr(sound, "name", sound)), Path(sound).stat().st_size if Path(sound).is_file() else 0],
+                                 "rule": [links360.MIN_SCORE, links360.MARGIN, links360.MIN_N, links360.MIN_SENTENCES,
+                                          links360.PRESENT, links360.PAD, links360.WIDE_MOST]})
+    with file_lock(path):
+        kept = links360.read_kept(path, made_from)
+        if kept is not None:
+            log(f"who talks was worked out before: read from {path.name}")
+            answer = links360.unpack_answer(kept)
+        else:
+            for s, (_, _, t) in zip(samples, links360.clip_samples([s["frame"] for s in samples], pieces, rate)):   # CL1-CL4
+                s["t"] = round(t, 3)
+            voices = None
+            if sentences and max((len(s["faces"]) for s in samples), default=0) > 1:    # someone to choose between
+                from ..voices import sentence_voices
+                voices = sentence_voices(str(sound), sentences, log) or [None] * len(sentences)
+            answer = links360.links(samples, sentences, voices)                            # LK1-LK4
+            links360.keep(path, made_from, links360.pack_answer(answer))
+    scores, by = answer["scores"], answer["by"]
+    own: dict[int, list[str]] = {}
+    for (v, p), x in sorted(scores.items()):
+        if x >= links360.MIN_SCORE and all(scores.get((u, p), x) <= x for u in {u for u, _ in scores}):
+            own.setdefault(v, []).append(f"track {p} {x:+.2f} by {by[(v, p)]}")
+    counts = links360.summary(answer)
+    log("voice -> face, over the whole of " + (f"{len(samples)} samples" if samples else "nothing") + ": " + ("; ".join(
+        (f"voice {v}" if v is not None else "unknown voice") + f": {f} sentence(s) get a face, {w} are shown wide"
+        + (f" (its face: {', '.join(own[v][:4])}{' ...' if len(own.get(v, [])) > 4 else ''})" if v in own else "")
+        for v, (f, w) in sorted(counts.items(), key=lambda kv: (kv[0] is None, kv[0] or 0))) or "no sentence"))
+    audit.decision("voices linked to faces (whole recording)",
+                   {("unknown voice" if v is None else f"voice {v}"): f"{f} sentence(s) with a face, {w} wide" for v, (f, w) in counts.items()},
+                   "every track of a person is scored against itself: how much more its mouth (else its body) moves "
+                   f"while a voice is heard than while it is not. A sentence gets a face when that score is at least "
+                   f"{links360.MIN_SCORE}, the voice is that face's own, and everybody else in the picture trails by "
+                   f"{links360.MARGIN} or is known to be another voice; otherwise it is shown wide",
+                   "CS1-CS4, SL1-SL5, LK1-LK4",
+                   scores={f"voice {v} / track {p}": f"{x:+.3f} by {by[(v, p)]}" for (v, p), x in sorted(scores.items())},
+                   min_score=links360.MIN_SCORE, margin=links360.MARGIN, min_samples=links360.MIN_N,
+                   min_sentences=links360.MIN_SENTENCES, sentences=len(sentences))
+    return answer
 
-    heard = sorted({v for v in voices if v is not None})
-    log("voice -> face (body motion + visible mouths): " + "; ".join(
-        f"voice {v} = person {link[v]} ({told(v)})" if v in link else f"voice {v} = nobody for sure ({told(v)}) -> wide shot"
-        for v in heard))
-    audit.decision("voices linked to faces", {f"voice {v}": (f"person {link[v]}" if v in link else "wide shot") for v in heard},
-                   "a voice gets the face that moves most while it talks (body, plus the mouth where it can be "
-                   f"seen) - but only when that face leads the next one by {LINK_MARGIN}; otherwise its sentences "
-                   "are shown wide", "CE1-CE4, VS1-VS3, WV1-WV4",
-                   scores={f"voice {v} / person {p}": round(x, 3) for (v, p), x in sorted(scores.items())},
-                   margin=LINK_MARGIN, mouth_weight=W_MOUTH, sentences=sum(v is not None for v in voices))
 
-    groups: dict[int, list[int]] = {}
+def clip_of(samples: list[dict], answer: dict, of_sentence: list, pieces: list, rate, starts: list | None = None
+            ) -> tuple[list[dict], list[dict]]:
+    """What a clip is handed of its recording: the samples that lie inside its pieces, on the
+    clip's own timeline (links360.clip_samples, CL1-CL4), and the recording's answer for each of
+    the clip's sentences (of_sentence[i] = which sentence of the recording clip sentence i is;
+    None: not one of them - shown wide on whoever is there). Nothing is decided anew."""
+    from .. import links360
+    mine = []
+    for j, k, t in links360.clip_samples([s["frame"] for s in samples], pieces, rate, starts):
+        mine.append({"t": round(t, 3), "piece": k, "frame": samples[j]["frame"], "faces": samples[j]["faces"]})
+    shown = [dict(answer["sentences"][j]) if j is not None and 0 <= j < len(answer["sentences"])
+             else {"voice": None, "person": None, "wide": None, "why": "this sentence is not in the recording's transcript"}
+             for j in of_sentence]
+    return mine, shown
+
+
+def follow_360(samples: list[dict], segments: list[dict], shown: list[dict], log,
+               vfov: float = 80.0, wide_vfov: float = 110.0) -> list[dict]:
+    """The camera track of a 360 clip. samples: the clip's (clip_of: "t", "piece", faces with
+    their person "p"); segments: its sentences; shown[i]: the recording's answer for sentence i -
+    a person, or the people of a wide shot.
+    Every piece is framed by itself: who is shown is decided from the sentences in that piece
+    (speaker.speaker_by_segment, SS8: the answer decides, nothing else), the camera follows inside
+    it (camera_path CP1-CP5, sphere.wide_shots) and starts anew at its first frame - track samples
+    carry "piece", and the picture cuts wherever the piece changes.
+    Before the first sentence of a piece that the camera can act on, the piece is shown wide.
+    Returns the track: {"t", "x", "y", "speaker", "piece", "vfov"} and "wide": [people] on wide shots."""
+    groups: dict[int, list[int]] = {}             # the people of each wide shot (negative ids)
     key_of: dict[tuple, int] = {}
-    reasons: dict[int, str] = {}
-    assigned: list[int | None] = []
-    for i, g in enumerate(segments):
-        v = voices[i] if i < len(voices) else None
-        around = sorted((p for p, sh in present[i].items() if sh >= 0.5),
-                        key=lambda p: (-evidence[i].get(p, float("-inf")), p))        # everybody seen, busiest first
-        who: int | None = None
-        people: list[int] = []
-        if v is not None and v in link:
-            if link[v] in in_reach[i]:
-                who = link[v]
+
+    def wide(people) -> int:
+        key = tuple(people)
+        k = key_of.setdefault(key, -1 - len(key_of))
+        groups[k] = list(people)
+        return k
+
+    track: list[dict] = []
+    shots: list[tuple] = []
+    cuts: list[tuple[float, int]] = []
+    n_pieces = max((s["piece"] for s in samples), default=-1) + 1
+    bounds = {}
+    for k, s in enumerate(samples):
+        a, _ = bounds.get(s["piece"], (k, k))
+        bounds[s["piece"]] = (a, k + 1)
+    for piece in sorted(bounds):
+        a, b = bounds[piece]
+        part = samples[a:b]
+        times = [s["t"] for s in part]
+        ids = [[f["p"] for f in s["faces"]] for s in part]
+        until = samples[b]["t"] if b < len(samples) else float("inf")
+        mine = [i for i, g in enumerate(segments) if times[0] <= (float(g["start"]) + float(g["end"])) / 2 < until]
+        seen: dict[int, int] = {}
+        for row in ids:
+            for p in row:
+                seen[p] = seen.get(p, 0) + 1
+        everybody = wide(sorted(seen, key=lambda p: (-seen[p], p)))
+        assigned: list[int | None] = []
+        reasons: dict[int, str] = {}
+        for n, i in enumerate(mine):
+            sh, g = shown[i], segments[i]
+            who: int | None = None
+            if sh["person"] is not None:
+                who = sh["person"]
+            elif sh["voice"] is not None or float(g["end"]) - float(g["start"]) >= MIN_WIDE:
+                here = {p for row, t in zip(ids, times) if float(g["start"]) <= t <= float(g["end"]) for p in row}
+                people = [p for p in (sh["wide"] if sh["wide"] is not None else sorted(here)) if p in seen]
+                who = wide(people)
+                reasons[n] = sh["why"]
+            assigned.append(who)
+        # a wide shot is "in frame" in every sample: speaker_by_segment may cut to it like to a person
+        activity = [{**{p: 0.0 for p in row}, **{k: 0.0 for k in groups}} for row in ids]
+        why: list[dict] = []
+        speaker = speaker_by_segment(times, activity, [segments[i] for i in mine], [everybody] * len(part),
+                                     explain=why, assigned=assigned)                    # SS1-SS8
+        for w in why:
+            i = mine[w["sentence"]]
+            if w["sentence"] in reasons:
+                people = groups[assigned[w["sentence"]]]
+                audit.decision(f"wide shot: sentence {i} [{w['start']}-{w['end']}s]",
+                               "wide on " + (" + ".join(f"person {p}" for p in people) or "where the camera was"),
+                               reasons[w["sentence"]], "SL1-SL5, WV3", text=w["text"], people=people, widest_vfov=wide_vfov)
+            elif assigned[w["sentence"]] is not None:
+                audit.decision(f"who is talking: sentence {i} [{w['start']}-{w['end']}s]", w["choice"],
+                               shown[i]["why"], "SL1-SL5, SS8", text=w["text"])
             else:
-                people, why = around, f"voice {v} belongs to person {link[v]}, who is not in sight during this sentence"
-        elif v is not None:
-            people = [p for p in likely.get(v, []) if present[i].get(p, 0.0) > 0] or around
-            why = f"voice {v} has no clear face ({told(v)}; the best must lead by {LINK_MARGIN})"
-        elif float(g["end"]) - float(g["start"]) >= MIN_WIDE:
-            people, why = around, "this voice could not be told (heard too little of it to know it)"
-        if who is None and people:
-            key = tuple(people)
-            who = key_of.setdefault(key, -1 - len(key_of))
-            groups[who] = people
-            reasons[i] = why
-        assigned.append(who)
-    return assigned, groups, reasons
+                audit.decision(f"who is talking: sentence {i} [{w['start']}-{w['end']}s]", "no cut here",
+                               "a short sentence in a voice that could not be told never moves the camera", "SS8", text=w["text"])
+        tr = camera_path(part, ids, speaker, DEADZONE_360, SMOOTH, True)                    # CP1-CP5
+        shots += _widen(tr, part, ids, speaker, groups, vfov, wide_vfov)
+        for p in tr:
+            p["piece"] = piece
+        cuts += [(round(times[k], 2), speaker[k]) for k in range(1, len(speaker))
+                 if speaker[k] is not None and speaker[k - 1] is not None and speaker[k] != speaker[k - 1]]
+        track += tr
+    if shots:
+        log(f"{len(shots)} wide shot(s) where the talker could not be named: " + ", ".join(
+            f"{a:.1f}-{b:.1f}s " + (" + ".join(f"person {q}" for q in people) or "nobody in sight") + f" at {v:g}°"
+            for a, b, people, v in shots))
+    people = len({f["p"] for s in samples for f in s["faces"]})
+    log(f"{people} person track(s) round the sphere in {n_pieces} piece(s); following whoever is talking - "
+        f"{len(cuts)} change(s) of shot inside the pieces")
+    audit.decision("camera cuts", [f"{t}s -> " + (f"person {p}" if p >= 0 else "wide") for t, p in cuts] or "no cut inside a piece",
+                   "hard cut at the first sample of each new speaker's turn (HC1) and at the first frame of every "
+                   "piece; within a turn the view follows that face smoothly (CP1-CP5)", "HC1-HC4, CP1-CP5, CL3",
+                   people=people, samples=len(samples), pieces=n_pieces, deadzone=DEADZONE_360, smooth=SMOOTH)
+    return track
 
 
-def _follow_speaker(samples: list[dict], segments: list[dict], log, voices: list | None = None,
-                    wrap: bool = False, vfov: float = 80.0, wide_vfov: float = 110.0) -> list[dict]:
-    """Faces -> person ids -> mouth activity -> who says each sentence -> camera path.
-    voices: voice id per sentence (app/voices.py) - when given, the voice decides who talks.
-    wrap: 360 footage - x is a circle (LT5, CP5); a voice without a clear face is shown wide
-    (vfov / wide_vfov: the normal and the widest field of view; every sample then carries "vfov")."""
-    jump, deadzone = (MAX_JUMP_360, DEADZONE_360) if wrap else (0.08, DEADZONE)
-    ids = people_360(samples) if wrap else link_tracks([s["faces"] for s in samples], jump, wrap)    # LT1-LT6
+def _follow_speaker(samples: list[dict], segments: list[dict], log, voices: list | None = None) -> list[dict]:
+    """Faces -> person ids -> mouth activity -> who says each sentence -> camera path (flat
+    footage; 360 footage: follow_360).
+    voices: voice id per sentence (app/voices.py) - when given, the voice decides who talks."""
+    jump, deadzone = 0.08, DEADZONE
+    ids = link_tracks([s["faces"] for s in samples], jump)                                           # LT1-LT4
     activity: list[dict[int, float]] = []
     prev: dict[int, tuple] = {}
-    unseen: list[tuple[int, int]] = []            # 360: (sample, person) in shot with the mouth out of sight
     for s, row in zip(samples, ids):
         act, cur = {}, {}
         for f, p in zip(s["faces"], row):
             m, u = f["mouth"], f.get("upper")
             if m is None:
-                if wrap:
-                    unseen.append((len(activity), p))
                 continue
             if p in prev:
                 dm = float(np.abs(m - prev[p][0]).mean())
@@ -523,30 +661,12 @@ def _follow_speaker(samples: list[dict], segments: list[dict], log, voices: list
             cur[p] = (m, u)
         prev = cur                                # only compare with the sample right before
         activity.append(act)
-    if unseen:
-        # A face turned away is still a person in shot (the camera may cut to them when their voice
-        # says so); their mouth just says nothing then: neither talking nor silent = their own middle.
-        own: dict[int, list[float]] = {}
-        for act in activity:
-            for p, a in act.items():
-                own.setdefault(p, []).append(a)
-        for k, p in unseen:
-            activity[k][p] = float(np.median(own[p])) if p in own else 0.0
     times = [s["t"] for s in samples]
     fallback = [max(zip(s["faces"], row), key=lambda fp: fp[0]["w"])[1] if s["faces"] else None
                 for s, row in zip(samples, ids)]                       # largest face, to start on
     words = [w for seg in segments for w in seg.get("words", [])]
     assigned = None
-    groups: dict[int, list[int]] = {}             # 360: the people of each wide shot (negative ids)
-    reasons: dict[int, str] = {}
-    if wrap and segments and voices and any(v is not None for v in voices):
-        wt = [{"s": w.get("start", w.get("s")), "e": w.get("end", w.get("e"))} for w in words
-              if w.get("start", w.get("s")) is not None and w.get("end", w.get("e")) is not None]
-        speaking = speech_mask(times, wt, pad=0.1)
-        assigned, groups, reasons = _who_360(samples, ids, times, segments, voices, speaking, 0.1, log)
-        # a wide shot is "in frame" in every sample: speaker_by_segment may cut to it like to a person
-        activity = [{**a, **{k: 0.0 for k in groups}} for a in activity]
-    elif segments and voices and any(v is not None for v in voices):
+    if segments and voices and any(v is not None for v in voices):
         wt = [{"s": w.get("start", w.get("s")), "e": w.get("end", w.get("e"))} for w in words
               if w.get("start", w.get("s")) is not None and w.get("end", w.get("e")) is not None]
         speaking = speech_mask(times, wt, pad=0.1)        # per sample: True = someone speaks, False = silence
@@ -566,28 +686,19 @@ def _follow_speaker(samples: list[dict], segments: list[dict], log, voices: list
         speaker = speaker_by_segment(times, activity, segments, fallback, explain=why,
                                      assigned=assigned)                                 # SS1-SS8
         for w in why:
-            if w["sentence"] in reasons:          # 360: this sentence is shown wide
-                people = groups[assigned[w["sentence"]]]
-                audit.decision(f"wide shot: sentence {w['sentence']} [{w['start']}-{w['end']}s]",
-                               "wide on " + " + ".join(f"person {p}" for p in people), reasons[w["sentence"]],
-                               "WV1, WV3", text=w["text"], people=people, widest_vfov=wide_vfov)
-                continue
             audit.decision(f"who is talking: sentence {w['sentence']} [{w['start']}-{w['end']}s]", w["choice"],
                            w["why"], "SS1-SS7", text=w["text"], mouth_scores=w["mouth_scores"],
                            **({"turn_starts": w["turn_starts"]} if "turn_starts" in w else {}))
     else:                                         # no transcript: sliding-window fallback
         speaker = choose_speaker(times, activity, speech_mask(times, words), fallback,
                                  pauses=pauses_from_words(words))                         # SP1-SP6
-    track = camera_path(samples, ids, speaker, deadzone, SMOOTH, wrap)                 # CP1-CP5
-    if wrap:
-        _widen(track, samples, ids, speaker, groups, vfov, wide_vfov, log)
+    track = camera_path(samples, ids, speaker, deadzone, SMOOTH)                       # CP1-CP4
     people = len({p for row in ids for p in row})
     switches = sum(1 for a, b in zip(speaker, speaker[1:]) if a is not None and b is not None and a != b)
-    log(f"{people} person track(s)" + (" round the sphere" if wrap else "")
-        + f"; following whoever is talking - {switches} speaker change(s)")
+    log(f"{people} person track(s); following whoever is talking - {switches} speaker change(s)")
     cuts = [(round(times[k], 2), speaker[k]) for k in range(1, len(speaker))
             if speaker[k] is not None and speaker[k - 1] is not None and speaker[k] != speaker[k - 1]]
-    audit.decision("camera cuts", [f"{t}s -> " + (f"person {p}" if p >= 0 else "wide") for t, p in cuts] or "no cut",
+    audit.decision("camera cuts", [f"{t}s -> person {p}" for t, p in cuts] or "no cut",
                    "hard cut at the first sample of each new speaker's turn (HC1); within a turn the crop "
                    "follows that face smoothly (CP1-CP4)", "HC1-HC3, CP1-CP4", people=people,
                    samples=len(times), deadzone=deadzone, smooth=SMOOTH)
@@ -595,10 +706,11 @@ def _follow_speaker(samples: list[dict], segments: list[dict], log, voices: list
 
 
 def _widen(track: list[dict], samples: list[dict], ids: list[list[int]], speaker: list, groups: dict[int, list[int]],
-           vfov: float, wide_vfov: float, log) -> None:
+           vfov: float, wide_vfov: float) -> list[tuple]:
     """360: give every track sample its field of view, and turn the samples of wide shots
     (speaker[k] < 0) into the wide camera: centred between the shot's people, opened to hold
-    them (sphere.wide_shots, WV3-WV7). A wide sample has speaker None and "wide": [people]."""
+    them (sphere.wide_shots, WV3-WV7). A wide sample has speaker None and "wide": [people].
+    Returns the wide shots: (from, to, people, field of view)."""
     from .. import sphere
     places = [{p: (f["yaw"], f["pitch"], f["ang_w"]) for f, p in zip(s["faces"], row)} for s, row in zip(samples, ids)]
     wide = sphere.wide_shots(speaker, places, groups, vfov, wide_vfov, DEADZONE_WIDE, SMOOTH, OUT_W, OUT_H, HEADROOM)
@@ -617,10 +729,7 @@ def _widen(track: list[dict], samples: list[dict], ids: list[list[int]], speaker
             shots[-1] = (shots[-1][0], p["t"], shots[-1][2], shots[-1][3])
         else:
             shots.append((p["t"], p["t"], p["wide"], p["vfov"]))
-    if shots:
-        log(f"{len(shots)} wide shot(s) where the talker could not be named: " + ", ".join(
-            f"{a:.1f}-{b:.1f}s " + (" + ".join(f"person {q}" for q in people) or "nobody in sight") + f" at {v:g}°"
-            for a, b, people, v in shots))
+    return shots
 
 
 def shot_key(p: dict):
@@ -729,14 +838,14 @@ def run(ctx) -> None:
 
 
 def detect_clip(files: list, layout: str, pieces: list, rate, cfg: dict, fisheye_h: int, log, progress=None) -> list[dict]:
-    """The face samples of a 360 clip: ~6 frames a second of its pieces, read from the camera's
-    files (each lens shrunk to at most ANALYSIS_SIDE), the faces found on flat views cut straight
-    out of the two fisheye pictures. cfg: insta360.stitch_settings."""
-    from .. import insta360_io, reel360, sphere
+    """The face samples of pieces of 360 footage (_detect_360): ~6 frames a second, read from the
+    camera's files (each lens shrunk to at most ANALYSIS_SIDE), the faces found on flat views cut
+    straight out of the two fisheye pictures. cfg: insta360.stitch_settings."""
+    from .. import insta360_io, links360, reel360, sphere
     side = min(ANALYSIS_SIDE, int(fisheye_h))
     every = max(1, round(float(rate) / 6))
-    n = len(reel360.samples(reel360.clip_frames(pieces), every))                           # SM1
-    log(f"reading {n} of the clip's {reel360.clip_frames(pieces)} frames from the camera's files "
+    where = links360.sample_frames(pieces, every)                                          # SF1-SF3 (= SM1)
+    log(f"reading {len(where)} of {reel360.clip_frames(pieces)} frames from the camera's files "
         f"({len(pieces)} piece(s), every {every}th frame, each lens at {side}x{side})")
     from .. import faces as face_finder
     from .. import gpu
@@ -745,9 +854,49 @@ def detect_clip(files: list, layout: str, pieces: list, rate, cfg: dict, fisheye
     try:
         return gpu.first("video", "the camera's files are decoded to look for faces", lambda on_gpu: _detect_360(
             insta360_io.analysis_frames(files, layout, pieces, rate, cfg["swap_lenses"], every, side, on_gpu),
-            lenses, float(every / rate), log, progress, n), log)
+            lenses, where, log, progress), log)
     finally:
         face_finder.release()
+
+
+def _recording_of(ctx, whole: dict, tr: dict, names: list[str], log) -> dict | None:
+    """The recording this 360 clip was cut out of, when it is still there and still the same:
+    where its tracker files are kept (its project's tracker360/), its one piece, its sentences
+    and sound, and which of its sentences each of the clip's is. None (said in the log) when the
+    clip has to answer for itself."""
+    from pathlib import Path
+
+    from .. import insta360_io
+    from ..core import Project
+    slug = tr.get("from_source") or ctx.project.state.get("parent")
+    if not slug:
+        return None                               # not a clip: the project is its own recording
+
+    def no(why: str) -> None:
+        log(f"who talks cannot be asked of the whole recording ({why}) - this clip answers for itself, "
+            "which leaves more of it wide")
+
+    parent = Project(str(slug))
+    probe = read_json(parent.dir / "steps" / "01_ingest" / "probe.json") or {}
+    if probe.get("projection") != "dfisheye" or probe.get("pieces") != [[0, probe.get("frames")]]:
+        return no(f"its project '{slug}' is gone or was not ingested as 360° footage")
+    if probe.get("rate") != whole.get("rate") or sorted(probe.get("lenses") or []) != sorted(whole.get("lenses") or names):
+        return no(f"project '{slug}' holds other camera files than this clip")
+    if any(fe > probe["frames"] for _, fe in whole["pieces"]):
+        return no(f"this clip reaches past the end of '{slug}'")
+    found = sorted((parent.dir / "steps").glob("[0-9][0-9]_transcribe/transcript.json"))
+    sentences = (read_json(found[0]) or {}).get("segments") if found else None
+    if not sentences:
+        return no(f"project '{slug}' has no transcript")
+    at = {g.get("id"): i for i, g in enumerate(sentences)}
+    of_sentence = [at.get(g.get("src_id")) for g in tr.get("segments", [])]
+    if any(i is None for i in of_sentence):
+        return no(f"the transcript of '{slug}' has changed since this clip was made")
+    sound = parent.dir / "steps" / "01_ingest" / str(probe.get("sound") or insta360_io.SOUND)
+    if not Path(sound).is_file():
+        return no(f"the sound of '{slug}' is gone")
+    return {"home": parent.dir / "tracker360", "pieces": [[0, int(probe["frames"])]], "sentences": sentences,
+            "sound": sound, "of_sentence": of_sentence, "what": f"the whole recording '{slug}', once"}
 
 
 def _run_360(ctx, whole: dict) -> None:
@@ -779,17 +928,20 @@ def _run_360(ctx, whole: dict) -> None:
         ctx.decide("camera path", "hand-edited track", "crop_track.json is marked locked")
         track = existing["track"]
     else:
-        ctx.status("looking for faces all round the camera")
-        samples = detect_clip(files, layout, pieces, rate, cfg, fh, ctx.log, lambda f: ctx.progress(0.25 * f))
         tr = read_json(ctx.out("transcribe") / "transcript.json") or {}
         segments = tr.get("segments", [])
-        voices = None
+        # who talks is asked of the recording this clip was cut out of (or, without one, of the clip itself)
+        rec = _recording_of(ctx, whole, tr, [f.name for f in files], ctx.log) or {
+            "home": ctx.dir, "pieces": pieces, "sentences": segments, "sound": sound,
+            "of_sentence": list(range(len(segments))), "what": "this clip"}
+        ctx.status(f"looking for faces all round the camera ({rec['what']})")
+        seen = seen_360(rec["home"], files, layout, rec["pieces"], rate, cfg, fh, ctx.log, lambda f: ctx.progress(0.25 * f))
+        ctx.status("working out who talks")
+        answer = answer_360(rec["home"], seen, rec["pieces"], rate, rec["sentences"], rec["sound"], ctx.log)
+        starts = [a / fps for a, _ in reel360.out_plan(pieces, rate, fps)]                # OP1: when the reel shows each piece
+        samples, shown = clip_of(seen, answer, rec["of_sentence"], pieces, rate, starts)   # CL1-CL4: a restriction
         people_seen = max((len(x["faces"]) for x in samples), default=0)
-        if segments and people_seen > 1:          # only needed when there is someone to choose between
-            ctx.status("telling the voices apart")
-            from ..voices import sentence_voices
-            voices = sentence_voices(str(sound), segments, ctx.log)
-        track = _follow_speaker(samples, segments, ctx.log, voices, wrap=True, vfov=vfov, wide_vfov=wide_vfov)
+        track = follow_360(samples, segments, shown, ctx.log, vfov, wide_vfov)
         for p in track:
             if p["speaker"] is None and p.get("wide") is None:   # nobody seen yet: look straight ahead (front lens)
                 p["x"], p["y"] = 0.0, 0.5
@@ -806,7 +958,8 @@ def _run_360(ctx, whole: dict) -> None:
                                         "down. yaw/pitch (degrees) are x/y for reading only. vfov = degrees the "
                                         "picture shows from top to bottom. A sample with \"wide\": [people] is a "
                                         "wide shot (the talker could not be named); the picture cuts wherever "
-                                        "speaker or wide changes. t = seconds into this clip. width/height = the "
+                                        "speaker, wide or piece changes (piece = which of the clip's pieces of the "
+                                        "recording). t = seconds into this clip. width/height = the "
                                         "camera's two fisheye pictures side by side",
                                 "track": track})
     ctx.artifact(track_path, "crop track (editable)")
@@ -815,7 +968,8 @@ def _run_360(ctx, whole: dict) -> None:
     ts = [float(p["t"]) for p in track] if track else [0.0]
     xs = [float(p["x"]) for p in track] if track else [0.0]
     ys = [float(p["y"]) for p in track] if track else [0.5]
-    shots = [shot_key(p) for p in track] if track else [None]      # a shot is a speaker or a wide group ...
+    # a shot is a speaker or a wide group inside one piece of the recording ...
+    shots = [(p.get("piece", 0), shot_key(p)) for p in track] if track else [None]
     vfl = [float(p.get("vfov", vfov)) for p in track] if track else [float(vfov)]      # ... and has a field of view
     plan = reel360.out_plan(pieces, rate, fps)                                            # OP1
     n_out = plan[-1][0] + plan[-1][1]

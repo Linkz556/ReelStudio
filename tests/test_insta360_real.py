@@ -151,13 +151,11 @@ def test_the_default_fisheye_angle_lines_the_real_seam_up(shoot, tmp_path):
 def test_real_faces_are_found_round_the_camera_and_keep_their_identity(shoot):
     """Three people stand round the handheld camera: each is one track for the whole excerpt (no
     half faces counted as extra people), and they are where they are in the picture."""
-    from app.steps import reframe
     samples = faces(shoot.project)
-    ids = reframe.people_360(samples)
     seen: dict[int, list[float]] = {}
-    for s, row in zip(samples, ids):
-        for f, i in zip(s["faces"], row):
-            seen.setdefault(i, []).append(f["yaw"])
+    for s in samples:
+        for f in s["faces"]:
+            seen.setdefault(f["p"], []).append(f["yaw"])
     steady = {i: y for i, y in seen.items() if len(y) >= 0.8 * len(samples)}
     print("\ntracks:", {i: (len(y), round(float(np.median(y)))) for i, y in seen.items()})
     assert len(steady) == 3                                                       # the three men, nobody twice
@@ -194,42 +192,67 @@ def test_a_real_clip_reads_exactly_its_frames_of_the_29_97_grid(shoot):
 
 
 def test_real_voices_find_their_faces_and_the_silent_man_is_never_shown(tmp_path_factory):
-    """The case that failed with mouths alone: the presenter talks to the whiteboard (no mouth to
-    see), a third man stands by and says nothing. With body motion as evidence the camera holder's
-    voice finds the camera holder, and the presenter's voice the presenter - or, when his lead over
-    the bystander is too small to be sure, a WIDE shot centred on the presenter. Either way the
+    """The case that failed with mouths alone: the presenter talks to the whiteboard, a third man
+    stands by and says nothing. Forty seconds put in the Inbox by themselves are their own
+    recording (app/links360.py): little to go by, so a sentence gets a face only where a track
+    clearly answers to its voice - the presenter's sentences do - and is shown WIDE otherwise.
+    Whatever it is short of, nobody is ever shown in close-up while somebody else talks, and the
     silent man is never the one the camera looks at."""
     need(*SHOOT)
+    from fractions import Fraction
+
+    from app import links360
     from app.steps import reframe
     mp = pytest.MonkeyPatch()
     try:
         ws = isolate(mp, tmp_path_factory.mktemp("real40"))
         excerpt(ws.inbox, 120.0, 40.0)
         project = queue(ws)[0]
-        ingest(project)
+        probe_ = ingest(project)
         samples = faces(project)
     finally:
         mp.undo()
-    ids = reframe.people_360(samples)
+    pieces, rate = probe_["pieces"], Fraction(*probe_["rate"])
+    where = links360.sample_frames(pieces, 5)                                         # SF1-SF3
+    assert [(s["frame"], s["piece"]) for s in samples] == where[:len(samples)]       # (a stream copy's last frames
+    assert len(where) - 5 <= len(samples)                                             # may not decode: a few short)
+    for s, (_, _, t) in zip(samples, links360.clip_samples([s["frame"] for s in samples], pieces, rate)):
+        s["t"] = round(t, 3)
     yaws: dict[int, list[float]] = {}
-    for s, row in zip(samples, ids):
-        for f, i in zip(s["faces"], row):
-            yaws.setdefault(i, []).append(f["yaw"])
-    steady = {i: float(np.median(y)) for i, y in yaws.items() if len(y) >= 0.8 * len(samples)}
-    who = {name: next(i for i, y in steady.items() if lo < y < hi)
+    for s in samples:
+        for f in s["faces"]:
+            yaws.setdefault(f["p"], []).append(f["yaw"])
+    place = {i: float(np.median(y)) for i, y in yaws.items()}
+    who = {name: {i for i, y in place.items() if lo < y < hi}                       # a person may be several tracks
            for name, (lo, hi) in {"presenter": (15, 75), "silent": (105, 155), "holder": (175, 225)}.items()}
+    assert all(who.values())
     segments = [{"id": i, "start": a, "end": b, "text": f"sentence {i}", "words": [{"w": "x", "s": a, "e": b}]}
                 for i, (a, b, _) in enumerate(HEARD)]
+    voices = [v for _, _, v in HEARD]
+    answer = links360.links(samples, segments, voices)                                # the excerpt answers for itself
+    print("\n" + "\n".join(f"{g['start']:6.2f}-{g['end']:6.2f} voice {a['voice']}: "
+                           + (f"person {a['person']}" if a["person"] is not None else f"wide {a['wide']}") + f" - {a['why']}"
+                           for g, a in zip(segments, answer["sentences"])))
+    talker = {0: "presenter", 1: "holder"}
+    for a in answer["sentences"]:
+        if a["person"] is not None:
+            assert a["person"] in who[talker[a["voice"]]]                              # a face is the right face
+    long_ones = [a for (start, end, v), a in zip(HEARD, answer["sentences"]) if v == 0 and end - start > 3]
+    assert all(a["person"] in who["presenter"] for a in long_ones)                    # the presenter's long sentences: him
+    mine, shown = reframe.clip_of(samples, answer, list(range(len(segments))), pieces, rate)
+    assert len(mine) == len(samples) and [a["person"] for a in shown] == [a["person"] for a in answer["sentences"]]
     log: list[str] = []
-    track = reframe._follow_speaker(samples, segments, log.append, [v for _, _, v in HEARD], wrap=True, vfov=80.0, wide_vfov=110.0)
-    print("\n" + "\n".join(log))
-    said = next(line for line in log if line.startswith("voice -> face"))
-    assert f"voice 1 = person {who['holder']}" in said
-    assert f"voice 0 = person {who['presenter']}" in said or "voice 0 = nobody for sure" in said
-    looked_at = lambda p: p["speaker"] if p.get("wide") is None else (p["wide"][0] if p["wide"] else None)
-    assert who["silent"] not in {looked_at(p) for p in track}                          # never the silent man
+    track = reframe.follow_360(mine, segments, shown, log.append, vfov=80.0, wide_vfov=110.0)
+    print("\n".join(log))
+    for (start, end, v), a in zip(HEARD, answer["sentences"]):
+        if v is None:
+            continue
+        for p in track:
+            if start + 0.3 <= p["t"] <= end and p["speaker"] is not None:             # a close-up while this voice talks ...
+                assert p["speaker"] in who[talker[v]], (p["t"], p["speaker"])         # ... is a close-up of its owner
+    assert not who["silent"] & {p["speaker"] for p in track}                          # never a close-up of the silent man
+    assert not any(p.get("wide") and p["wide"][0] in who["silent"] for p in track)   # nor is a wide shot built round him
     at = lambda t: min(track, key=lambda p: abs(p["t"] - t))
-    assert looked_at(at(20.0)) == who["presenter"] and looked_at(at(25.0)) == who["presenter"]     # mid-sentence, his own
-    assert at(32.0)["speaker"] == who["holder"]
+    assert at(20.0)["speaker"] in who["presenter"] and at(25.0)["speaker"] in who["presenter"]     # mid-sentence, his own
     assert all(p["vfov"] == 80.0 or p.get("wide") is not None for p in track)                      # wide only where it says so
     assert all(80.0 <= p["vfov"] <= 110.0 for p in track)

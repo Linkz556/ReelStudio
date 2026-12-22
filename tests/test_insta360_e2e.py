@@ -29,10 +29,10 @@ def rooms(tmp_path_factory):
     made: dict = {}
     folder = tmp_path_factory.mktemp("rooms")
 
-    def room(yaw: float, listener: float | None = None, pauses: tuple = ()) -> Path:
-        key = (yaw, listener, pauses)
+    def room(yaw: float, listener: float | None = None, pauses: tuple = (), seconds: float = SECONDS) -> Path:
+        key = (yaw, listener, pauses, seconds)
         if key not in made:
-            made[key] = fx.make_equirect(folder / f"room-{len(made)}.mp4", CLIP, yaw, SECONDS, listener_yaw=listener,
+            made[key] = fx.make_equirect(folder / f"room-{len(made)}.mp4", CLIP, yaw, seconds, listener_yaw=listener,
                                          pauses=pauses)
         return made[key]
     return room
@@ -264,23 +264,36 @@ def test_reframe_follows_the_talker_wherever_they_sit(ws, rooms, layout, yaw, re
 
 
 def test_a_still_listener_elsewhere_in_the_room_does_not_get_the_camera(ws, rooms, monkeypatch):
-    """Two people, 150 degrees apart; only one of them talks: three sentences with a second of
-    silence between (the talker holds still then - a mouth is measured against its own silence).
-    One voice, linked to the face that moves with it."""
-    yaw, listener = 200.0, 350.0
-    said = [(0.2, 1.4), (2.4, 3.6), (4.6, 5.8)]
-    fx.make_recording(ws.inbox, rooms(yaw, listener, ((1.4, 2.4), (3.6, 4.6))), "sbs")
-    transcript = {"language": "en", "duration": SECONDS, "segments": [
+    """Two people, 150 degrees apart; only one of them talks: seven sentences with a good second
+    of silence between (the talker holds still then - a mouth is measured against its own
+    silence). Twenty seconds are enough to know whose voice it is (app/links360.py: 3 s of the
+    voice and 3 s without it, over 3 sentences, for every track of the talker): wherever the
+    voice gets a face it is the face that moves with it, and the still listener is never shown."""
+    from app.sphere import arc
+    yaw, listener, seconds = 200.0, 350.0, 20.0
+    said = [(0.2 + 2.8 * k, 1.8 + 2.8 * k) for k in range(7)]
+    pauses = tuple((b, b + 1.2) for _, b in said)
+    fx.make_recording(ws.inbox, rooms(yaw, listener, pauses, seconds), "sbs")
+    transcript = {"language": "en", "duration": seconds, "segments": [
         {"id": i, "start": a, "end": b, "text": "one two three four",
-         "words": [{"w": w, "s": round(a + k * 0.3, 2), "e": round(a + k * 0.3 + 0.28, 2)} for k, w in enumerate("one two three four".split())]}
+         "words": [{"w": w, "s": round(a + k * 0.4, 2), "e": round(a + k * 0.4 + 0.38, 2)} for k, w in enumerate("one two three four".split())]}
         for i, (a, b) in enumerate(said)]}
     p = queue(ws)[0]
     track = reframe(p, voices=lambda segments: [0] * len(segments), monkeypatch=monkeypatch, transcript=transcript)
-    errors = yaw_errors(track, yaw)
-    print(f"\nwith a listener at yaw {listener:g}: camera yaw error max {max(errors):.2f} deg")
-    assert len(errors) > 25 and max(errors) <= 15
     log = (p.dir / "steps" / "04_reframe" / "log.txt").read_text()
-    assert "2 person track(s) round the sphere" in log and "voice 0 = person" in log and "at most 2 at once" in log
+    print("\n" + "\n".join(line for line in log.splitlines() if "voice" in line or "track(s)" in line or "wide" in line))
+    assert "by mouth" in log and "at most 2 at once" in log and "round the sphere in 1 piece(s)" in log
+    close = [q for q in track["track"] if q["speaker"] is not None]
+    assert len(close) >= 0.5 * len(track["track"]) > 50                              # most of it: a close-up ...
+    assert max(abs(arc(q["yaw"], yaw)) for q in close) <= 15                         # ... of the talker, every time
+    for q in track["track"]:                                                         # a wide shot is never built round
+        assert q.get("wide") is None or abs(arc(q["yaw"], listener)) > 40            # the listener either
+    assert all(q["piece"] == 0 for q in track["track"])
+    kept = p.dir / "steps" / "04_reframe"                           # not a clip: the project is its own recording
+    assert (kept / "faces.json").is_file() and (kept / "links.json").is_file()
+    answer = json.loads((kept / "links.json").read_text())["data"]
+    assert all(how == "mouth" for _, _, _, how in answer["scores"])
+    assert sum(a["person"] is not None for a in answer["sentences"]) >= 4
 
 
 def test_a_locked_track_is_honoured_on_360_footage(ws, rooms):
@@ -456,13 +469,10 @@ def faces_in(video: Path, t: float) -> list:
     return sorted(((f[0] + f[2] / 2) / 540, (f[1] + f[3] / 2) / 960, f[2] / 540) for f in (faces if faces is not None else []))
 
 
-def quiet_scene(ws, rooms, monkeypatch, yaw: float, other: float, margin: float | None = None):
+def quiet_scene(ws, rooms, monkeypatch, yaw: float, other: float):
     """Two people; a voice is heard, but neither of them moves at all (both frozen): there is no way
-    to tell whose voice it is. margin: ask for a lead no evidence can have (the scene is then about
-    the wide picture alone, whatever the video compression does to two still faces)."""
-    if margin is not None:
-        from app.steps import reframe as step
-        monkeypatch.setattr(step, "LINK_MARGIN", margin)
+    to tell whose voice it is. (Six seconds without a moment of silence are too little to score
+    anybody anyway - app/links360.py - whatever the video compression does to two still faces.)"""
     said = [(0.2, 1.8), (2.4, 3.8), (4.4, 5.8)]
     fx.make_recording(ws.inbox, rooms(yaw, other, ((0.0, SECONDS),)), "sbs", proxy=False)
     transcript = {"language": "en", "duration": SECONDS, "segments": [
@@ -481,7 +491,7 @@ def test_a_voice_without_a_clear_face_gets_a_wide_shot_of_both_people(ws, rooms,
     p, track = quiet_scene(ws, rooms, monkeypatch, yaw, other)
     step = p.dir / "steps" / "04_reframe"
     log = (step / "log.txt").read_text()
-    assert "voice 0 = nobody for sure" in log and "wide shot(s) where the talker could not be named" in log
+    assert "voice 0: 0 sentence(s) get a face, 3 are shown wide" in log and "wide shot(s) where the talker could not be named" in log
     wide = [q for q in track["track"] if q.get("wide") is not None]
     assert len(wide) >= 0.9 * len(track["track"]) and track["wide_vfov"] == 110
     assert all(q["speaker"] is None and sorted(q["wide"]) == [0, 1] for q in wide)   # both people, nobody singled out
@@ -495,14 +505,14 @@ def test_a_voice_without_a_clear_face_gets_a_wide_shot_of_both_people(ws, rooms,
         assert len(seen) == 2 and seen[0][0] < 0.5 < seen[1][0], seen                # the reel really shows both faces
     from app import audit
     wides = [e for e in audit.load(step / "audit.jsonl") if e.get("kind") == "decision" and str(e.get("what", "")).startswith("wide shot")]
-    assert len(wides) == 3 and all("no clear face" in e["why"] and e["evidence"]["people"] for e in wides)
+    assert len(wides) == 3 and all("no sure face" in e["why"] and e["evidence"]["people"] for e in wides)
 
 
 def test_people_too_far_apart_for_one_picture_get_the_widest_picture_of_the_likelier_one(ws, rooms, monkeypatch):
     """150 degrees apart: no 9:16 picture holds both. The likelier person is shown at the widest
     field of view the settings allow (insta360.wide_vfov, here 95) - still not a close shot."""
     ws.local.write_text(json.dumps({"insta360": {"wide_vfov": 95}}))
-    p, track = quiet_scene(ws, rooms, monkeypatch, 200.0, 350.0, margin=99.0)
+    p, track = quiet_scene(ws, rooms, monkeypatch, 200.0, 350.0)
     wide = [q for q in track["track"] if q.get("wide") is not None]
     assert len(wide) >= 0.9 * len(track["track"]) and track["wide_vfov"] == 95
     assert all(len(q["wide"]) == 1 and q["vfov"] == 95 and q["speaker"] is None for q in wide)

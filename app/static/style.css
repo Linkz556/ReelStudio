@@ -57,11 +57,21 @@ code { font-family: var(--mono); background: var(--panel); padding: 0 4px; }
 
 /* ---------- layout */
 .layout {
-  display: grid; grid-template-columns: 300px minmax(0, 1fr) 420px;
+  display: grid; grid-template-columns: 300px minmax(0, 1fr) 420px; grid-template-rows: auto 1fr;
+  grid-template-areas: "left head right" "left pipe right";
   gap: 24px; padding: 24px; align-items: start;
 }
-@media (max-width: 1250px) { .layout { grid-template-columns: 280px minmax(0, 1fr); } .right { grid-column: 1 / -1; } }
-@media (max-width: 760px)  { .layout { grid-template-columns: 1fr; padding: 16px; } }
+.left { grid-area: left; } .proj-head { grid-area: head; } .right { grid-area: right; } .mid { grid-area: pipe; min-width: 0; }
+.narrow-only { display: none !important; }
+/* narrower: what is shown and its review come before the pipeline (also the order in the page) */
+@media (max-width: 1250px) { .layout { grid-template-columns: 280px minmax(0, 1fr); grid-template-rows: auto auto 1fr;
+  grid-template-areas: "left head" "left right" "left pipe"; } }
+@media (max-width: 760px)  {
+  .layout { grid-template-columns: minmax(0, 1fr); grid-template-areas: "left" "head" "right" "pipe"; padding: 16px; }
+  .btn.narrow-only { display: inline-block !important; } .crumbs.narrow-only { display: flex !important; }
+  .left, .proj-head, #rvShown, #rvPlayer { scroll-margin-top: 104px; }          /* under the top bar, which stays */
+  .left .win { scroll-margin-top: 104px; }
+}
 .col { display: flex; flex-direction: column; gap: 24px; min-width: 0; }
 
 /* ---------- retro window */
@@ -117,13 +127,25 @@ textarea { width: 100%; min-height: 170px; resize: vertical; font-size: 13px; li
 .proj span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
 .proj:hover { border-color: var(--ink); }
 .proj.sel { border-color: var(--ink); background: var(--ink); color: var(--paper); }
+/* a recording: its whole title, and under it the date and status (STOP stands beside the status) */
+.recordings li { align-items: flex-end; border-bottom: 1px dashed var(--muted); padding-bottom: 6px; }
+.recordings li:last-child { border-bottom: 0; }
+.recordings li::before { align-self: flex-start; padding-top: 9px; }
+.recordings .proj { flex-wrap: wrap; gap: 5px 8px; }
+.recordings .proj .name { flex: 1 0 100%; white-space: normal; overflow-wrap: anywhere; line-height: 1.3; }
+.recordings .proj .t { flex: 1; }
+.recordings .btn.stop { margin-bottom: 7px; }
 .chip { font-size: 10px; font-weight: 700; letter-spacing: 1px; padding: 2px 5px; border: 2px solid currentColor; white-space: nowrap; }
 .chip.running, .chip.queued { color: var(--red-ink); }
 .chip.awaiting_review { background: var(--red); color: #fff; border-color: var(--red); }
 .chip.error { background: var(--ink); color: var(--paper); }
 .chip.stopping { color: var(--red-ink); border-style: dashed; }
-.chip.stopped { color: var(--muted); }
-.proj.sel .chip.running, .proj.sel .chip.queued, .proj.sel .chip.stopping, .proj.sel .chip.stopped { color: var(--paper); }
+.chip.stopped, .chip.rejected, .chip.missing { color: var(--muted); }
+.chip.held { color: var(--red-ink); border-style: dashed; }
+.chip.approved { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+.proj.sel .chip.running, .proj.sel .chip.queued, .proj.sel .chip.stopping, .proj.sel .chip.stopped,
+.proj.sel .chip.rejected, .proj.sel .chip.held { color: var(--paper); }
+.proj.sel .chip.approved, .proj.sel .chip.error { border-color: var(--paper); }
 /* STOP beside the status of a running / queued project: a small red key with the hard shadow */
 .btn.stop { flex: none; background: var(--red); color: #fff; margin-right: 4px; min-width: 52px; text-align: center; }
 .btn.stop.confirm { background: var(--panel); color: var(--red-ink); border-color: var(--red); box-shadow: 3px 3px 0 var(--red); }
@@ -184,12 +206,58 @@ textarea { width: 100%; min-height: 170px; resize: vertical; font-size: 13px; li
 .cutlist { list-style: none; padding: 0; margin: 8px 0 0; font-size: 12px; max-height: 180px; overflow: auto; }
 .cutlist li { padding: 4px 0; border-bottom: 1px dashed var(--muted); }
 .cutlist li b { color: var(--red-ink); }
-.hooks { display: flex; flex-direction: column; gap: 8px; }
-.hook { border: 3px solid var(--ink); padding: 8px; cursor: pointer; display: flex; gap: 10px; align-items: flex-start; }
-.hook.sel { box-shadow: 5px 5px 0 var(--red); border-color: var(--red); }
-.hook input { margin-top: 3px; accent-color: var(--red); }
-.hook .t { font-family: var(--display); font-style: italic; font-size: 20px; text-transform: uppercase; line-height: 1.05; }
-.hook .m { font-size: 11px; color: var(--muted); margin-top: 3px; }
+
+/* ---------- where you are: recording > clip */
+.crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 4px solid var(--ink); }
+.crumbs .here { font-weight: 700; font-size: 12px; letter-spacing: 1px; }
+
+/* ---------- one clip: the video of a plot, and its plots to compare */
+.right .win { container-type: inline-size; }
+.shown { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0; padding: 7px 10px; background: var(--red); color: #fff;
+  border: 4px solid var(--ink); border-bottom: 0; font-size: 12px; overflow-wrap: anywhere; }
+.shown b { letter-spacing: 2px; font-size: 14px; white-space: nowrap; }
+.shown span { min-width: 0; }
+.state { margin: 0; padding: 14px; border: 3px dashed var(--muted); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.state p { margin: 0; }
+.state.busy { border-color: var(--red-ink); color: var(--red-ink); }
+.state.bad { border: 3px solid var(--red); }
+.novideo { min-height: 150px; display: flex; flex-direction: column; justify-content: center; }
+.plots { display: flex; flex-direction: column; gap: 14px; margin-top: 10px; }
+.plot { border: 3px solid var(--ink); padding: 10px; cursor: pointer; min-width: 0; overflow-wrap: anywhere; }
+.plot.sel { box-shadow: 6px 6px 0 var(--red); border-color: var(--red); }
+.plot.weak { border-style: dashed; }
+.plot label { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; cursor: pointer; }
+.plot input { margin: 0; width: 20px; height: 20px; accent-color: var(--red); }
+.plot .top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.plot .no { letter-spacing: 1px; white-space: nowrap; }
+.plot .goal { background: var(--ink); color: var(--paper); font-size: 11px; font-weight: 700; letter-spacing: 1px; padding: 2px 6px; }
+.plot .len { margin-left: auto; font-family: var(--display); font-style: italic; font-size: 24px; line-height: 1; }
+.plot .t, .cliplist .t { font-family: var(--display); font-style: italic; font-size: 20px; text-transform: uppercase; line-height: 1.1; }
+.plot .t { grid-column: 1 / -1; }
+.tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 8px; font-size: 12px; }
+.plot dl { display: grid; grid-template-columns: 62px minmax(0, 1fr); gap: 6px 8px; margin: 10px 0 0; font-size: 13px; line-height: 1.4; }
+.plot dt { font-weight: 700; font-size: 11px; letter-spacing: 1px; color: var(--red-ink); padding-top: 2px; }
+.plot dd { margin: 0; }
+.plot dd small { color: var(--muted); white-space: nowrap; }
+.plot .same { color: var(--muted); }             /* the same in every plot: nothing to compare */
+.plot .goal.same { background: none; border: 2px solid var(--muted); padding: 0 4px; }
+.weakbox { margin-top: 10px; padding: 8px 10px; border-left: 6px solid var(--red); background: repeating-linear-gradient(var(--dots) 0 1px, transparent 1px 100%); font-size: 12px; line-height: 1.5; }
+.weakbox p { margin: 0 0 8px; }
+.weakbox b { letter-spacing: 1px; }
+.weakmark { background: var(--paper); color: var(--red-ink); border-style: dashed; }
+.plot details { margin-top: 8px; font-size: 12px; line-height: 1.5; cursor: auto; }
+.plot summary { cursor: pointer; min-height: 24px; width: fit-content; text-decoration: underline; padding: 3px 0; }
+.plot details p { margin: 4px 0; } .plot details ol { margin: 4px 0; padding-left: 22px; }
+.allweak { border: 3px solid var(--red); padding: 10px; font-size: 12px; line-height: 1.5; margin: 10px 0; }
+/* room for two columns (a tablet, a small laptop): the video stays beside the plots it is compared with */
+@container (min-width: 640px) {
+  .clip-view { display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); column-gap: 20px; align-items: start; grid-template-rows: auto auto auto auto 1fr; }
+  #rvShown, #rvPlayer, #rvActions, #rvCuts, #rvCaption { grid-column: 1; }
+  #rvPlots { grid-column: 2; grid-row: 1 / 7; }
+  #rvPlots h2 { margin-top: 0; }
+}
+.pipe-part { grid-column: 1 / -1; margin: 0; color: var(--on-bg); font-weight: 700; letter-spacing: 3px; font-size: 13px; border-bottom: 3px solid var(--on-bg-muted); padding-bottom: 4px; }
+.pipe-part + .step { margin-top: 0; }
 .toast {
   position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
   background: var(--ink); color: var(--paper); padding: 10px 18px; font-weight: 700; z-index: 10;
@@ -223,7 +291,7 @@ dialog#live::backdrop { background: rgba(0,0,0,.55); }
 .call .output::before { content: "REPLY · "; font-weight: 700; color: var(--red-ink); }
 .call img { max-height: 140px; border: 2px solid var(--ink); margin: 6px 10px; }
 .proj .t { display: block; font-size: 10px; color: var(--muted); }
-.proj.sel .t, .proj.sel .kid { color: var(--paper); }
+.proj.sel .t { color: var(--paper); }
 
 /* background is fixed; only the panels move */
 html, body { background-attachment: fixed !important; }
@@ -260,14 +328,19 @@ html, body { background-attachment: fixed !important; }
 /* ---------- long videos: clip list */
 .step.skipped { opacity: .3; }
 .chip.split { background: var(--ink); color: #fff; border-color: var(--ink); }
-.projects small.kid { display: block; color: var(--red-ink); font-size: 10px; letter-spacing: 1px; }
 .cliplist { list-style: none; padding: 0; margin: 8px 0; display: flex; flex-direction: column; gap: 8px; }
 .cliplist .clip { border: 3px solid var(--ink); padding: 8px; display: flex; gap: 10px; align-items: flex-start; }
-.cliplist .clip.made { box-shadow: 5px 5px 0 var(--red); border-color: var(--red); }
+.cliplist .clip > div { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.cliplist .clip.made { cursor: pointer; }
+.cliplist .clip.made:hover { box-shadow: 5px 5px 0 var(--red); border-color: var(--red); }
+.cliplist button.t { all: unset; box-sizing: border-box; cursor: pointer; min-height: 24px; font-family: var(--display); font-style: italic; font-size: 20px; text-transform: uppercase; line-height: 1.1; }
+.cliplist button.t:focus-visible { outline: 3px solid var(--red-ink); outline-offset: 2px; }
+.rec-view h2 { font-family: var(--display); font-style: italic; font-weight: 400; font-size: 26px; margin: 18px 0 8px; text-transform: uppercase; }
+.rec-view h2:first-child { margin-top: 0; }
+.counts { font-size: 13px; margin: 0 0 12px; }
 .cliplist label { display: flex; flex-direction: column; align-items: center; gap: 4px; }
 .cliplist input { accent-color: var(--red); }
 .cliplist .score { font-family: var(--display); font-size: 22px; line-height: 1; color: var(--red-ink); }
-.cliplist .t { font-family: var(--display); font-style: italic; font-size: 20px; text-transform: uppercase; line-height: 1.05; }
 .cliplist .m { font-size: 11px; color: var(--muted); margin-top: 3px; }
 .cliplist .m a { color: var(--ink); }
 
@@ -306,7 +379,7 @@ button.link:focus-visible { outline: 3px solid var(--red-ink); }
 .toast.error { background: var(--red); color: #fff; box-shadow: 6px 6px 0 var(--ink); }
 .proj-head .red { color: #FF7A73; }            /* on the dark page background, not on a panel */
 .arts a { display: inline-flex; align-items: center; min-height: 24px; }      /* WCAG 2.5.8 target size */
-.proj-head .why { color: var(--red-ink); overflow-wrap: anywhere; }
+.proj-head .why { color: #FF7A73; overflow-wrap: anywhere; }
 
 /* ---------- STUDIO / POST PLANNER tabs */
 [hidden] { display: none !important; }
@@ -388,6 +461,11 @@ dialog#planPlayer::backdrop { background: rgba(0,0,0,.55); }
 .pp-row input { min-height: 28px; min-width: 0; }
 .pp-cap { font-size: 12px; line-height: 1.5; color: var(--muted); margin: 12px 0 0; max-height: 120px; overflow: auto;
   white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 760px) {                     /* the top bar stays on the screen: keep it to two lines */
+  .topbar { padding: 8px 16px; gap: 8px 14px; } .clock { display: none; }
+  .brand { font-size: 24px; } .gpu { font-size: 11px; } .gpu .meter { width: 56px; }
+  .tabs { flex-basis: calc(100% + 32px); margin: 0 -16px -8px; }
+}
 @media (max-width: 560px) {
   .planner { padding: 14px 12px 32px; }
   .plan-head h1 { font-size: 34px; }

@@ -19,8 +19,8 @@
 </header>
 
 <main class="layout" id="studio">
-  <!-- left: inbox + projects -->
-  <aside class="col left" aria-label="Inbox and projects">
+  <!-- left: inbox + raw recordings -->
+  <aside class="col left" aria-label="Inbox and recordings">
     <section class="win">
       <div class="win-title"><i></i><b>INBOX</b><i></i></div>
       <div class="win-body">
@@ -32,29 +32,30 @@
         </div>
         <input type="file" id="uploadPick" accept="video/*,.mp4,.mov,.mkv,.m4v,.webm,.avi,.insv,.lrv" multiple hidden>
         <div id="uploads" class="uploads"></div>
-        <p class="hint">&gt; drop one-topic footage in <code>ReelStudio/Inbox</code>, or upload it from this device _</p>
+        <p class="hint">&gt; drop footage in <code>ReelStudio/Inbox</code>, or upload it from this device _</p>
       </div>
     </section>
     <section class="win">
-      <div class="win-title"><i></i><b>PROJECTS</b><i></i></div>
-      <div class="win-body"><ul id="projects" class="list projects"></ul></div>
+      <div class="win-title"><i></i><b>RECORDINGS</b><i></i></div>
+      <div class="win-body"><ul id="recordings" class="list recordings"></ul></div>
+    </section>
+  </aside>
+
+  <!-- what is shown: its title and status. Then the review, then the pipeline: also the order on a phone -->
+  <div id="projHead" class="proj-head"><h1>NO RECORDING<span class="red">?</span></h1>
+    <p class="mono">&gt; pick a recording or press RUN ALL _</p></div>
+
+  <!-- right: the clips of a recording, or one clip with its plots -->
+  <aside class="col right" aria-label="Review">
+    <section class="win">
+      <div class="win-title"><i></i><b>REVIEW</b><i></i></div>
+      <nav id="crumbs" class="crumbs" aria-label="Where you are" hidden></nav>
+      <div class="win-body" id="reviewBody"><p class="hint">&gt; the finished reel shows up here _</p></div>
     </section>
   </aside>
 
   <!-- middle: pipeline -->
-  <section class="col mid" aria-label="Pipeline">
-    <div id="projHead" class="proj-head"><h1>NO PROJECT<span class="red">?</span></h1>
-      <p class="mono">&gt; pick a project or press RUN ALL _</p></div>
-    <div id="pipeline" class="pipeline"></div>
-  </section>
-
-  <!-- right: review -->
-  <aside class="col right" aria-label="Review">
-    <section class="win" id="review">
-      <div class="win-title"><i></i><b>REVIEW</b><i></i></div>
-      <div class="win-body" id="reviewBody"><p class="hint">&gt; the finished reel shows up here _</p></div>
-    </section>
-  </aside>
+  <section class="mid" aria-label="Pipeline"><div id="pipeline" class="pipeline"></div></section>
 </main>
 
 <!-- post planner: its own tab - December 2026 up to 90 days past today (planner.js) -->
@@ -70,6 +71,22 @@
   <div id="planProblem" class="plan-problem" role="alert" hidden></div>
   <div id="planScroll" class="plan-scroll"></div>
 </main>
+
+<!-- one clip: its parts are redrawn one by one, so a playing video and a half-typed caption stay put -->
+<template id="clipTpl">
+  <div class="clip-view">
+    <div id="rvShown"></div>
+    <div id="rvPlayer"></div>
+    <div id="rvActions"></div>
+    <div id="rvPlots"></div>
+    <div id="rvCaption" hidden>
+      <h2><label for="caption" id="captionLabel">Caption</label> <span class="red" id="captionDraft" hidden>not saved</span></h2>
+      <textarea id="caption" spellcheck="true"></textarea>
+      <div class="row"><button class="btn small" id="saveCap" data-act="save-caption">SAVE</button><button class="btn small" id="copyCap" data-act="copy-caption">COPY CAPTION</button></div>
+    </div>
+    <div id="rvCuts"></div>
+  </div>
+</template>
 
 <dialog id="planPlayer" aria-labelledby="ppTitle">
   <section class="win plan-win">

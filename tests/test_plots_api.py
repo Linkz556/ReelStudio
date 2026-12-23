@@ -135,6 +135,14 @@ def test_first_step_FS1_to_FS4(kind, is_plot, had_hooks, start):
         assert got == start                                                           # FS4
 
 
+@given(st.lists(st.sampled_from(["Um,", "so", "join", "us.", "uh", "Every", "day", "UM"]), max_size=8))
+def test_spoken_SK1(ws):
+    out = plots.spoken(" ".join(ws), ["um", "uh"])
+    want = [w for w in ws if w.lower().strip(",.") not in ("um", "uh")]
+    assert out.lower().split() == [w.lower() for w in want] and out[1:] == " ".join(want)[1:]
+    assert plots.spoken("Um, so join us.", ["um"]) == "So join us."
+
+
 def test_step_order_keeps_the_numbers_of_the_edit_steps():
     """'hooks' went and 'plot' came in before 'cut': Assemble .. Post Caption keep 07..15, so the
     folders of every reel already made keep their names."""

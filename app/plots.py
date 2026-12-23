@@ -301,6 +301,16 @@ def _text(ids, by_id: dict) -> str:
     return " ".join(str(by_id[i].get("text", "")).strip() for i in ids if i in by_id)
 
 
+def spoken(text: str, fillers) -> str:
+    """`text` as the reel says it: without the filler words Pace & Cut removes ("Um, so join us."
+    -> "So join us."). Invariant SK1: the words left are the words of `text` that are not
+    fillers, in order; only the first letter may change case."""
+    from .pace_math import norm_word
+    fill = {norm_word(f) for f in fillers or []}
+    out = " ".join(w for w in str(text or "").split() if norm_word(w) not in fill)
+    return out[:1].upper() + out[1:]
+
+
 def clip_plots(slug: str) -> dict:
     """GET /api/clips/{slug}/plots: the plots of one clip, each with its reel's status.
     legacy true: a reel made before plots existed - no plots, `legacy_reel` is its project.
@@ -320,6 +330,7 @@ def clip_plots(slug: str) -> dict:
     tr = read_json(d / "transcript.json") if d else None
     by_id = {g["id"]: g for g in tr.get("segments", [])} if isinstance(tr, dict) else {}
     cta = plan.get("cta") if isinstance(plan.get("cta"), dict) else None
+    fillers = (core.load_settings().get("cutting") or {}).get("fillers") or []
     plots = []
     for p in plan.get("plots", []):
         reel = reels.get(p.get("id"))
@@ -332,7 +343,7 @@ def clip_plots(slug: str) -> dict:
             "middle": [{"point": m.get("point") or "", "text": _text(m.get("ids") or [], by_id)}
                        for m in p.get("middle") or []],
             "ending": {"text": _text((p.get("ending") or {}).get("ids") or [], by_id)},
-            "cta": (cta or {}).get("text") if p.get("cta_ids") else None,
+            "cta": spoken((cta or {}).get("text"), fillers) or None if p.get("cta_ids") else None,
             "seconds": (pace or {}).get("seconds") or p.get("seconds"),
             "weak": bool(p.get("weak")), "weak_reason": p.get("weak_reason") or None,
             "suggested_line": p.get("suggested_line") or None, "note": p.get("note") or None,

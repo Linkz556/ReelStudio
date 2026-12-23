@@ -731,12 +731,13 @@ def test_the_pipeline_puts_the_home_model_back_after_a_step_and_after_a_failed_j
 def test_the_next_steps_model(workspace, monkeypatch):
     monkeypatch.setattr(llm, "resolve", lambda spec: spec)
     names = pipeline.STEP_NAMES
-    core.save_settings({**core.load_settings(), "steps": {**core.load_settings()["steps"], "hooks": "llamacpp:qwen", "cut": "claude:sonnet"}})
-    assert pipeline._next_local_model(names.index("cut"), ()) == "qwen"              # hooks is next
-    assert pipeline._next_local_model(names.index("reframe"), ()) is None            # cut runs Claude: not local
-    assert pipeline._next_local_model(names.index("hooks"), ()) is None              # assemble runs no model
+    core.save_settings({**core.load_settings(), "steps": {**core.load_settings()["steps"], "plot": "llamacpp:qwen", "split": "claude:sonnet"}})
+    assert pipeline._next_local_model(names.index("reframe"), ()) == "qwen"          # plot is next
+    assert pipeline._next_local_model(names.index("transcribe"), ()) is None         # split runs Claude: not local
+    assert pipeline._next_local_model(names.index("plot"), ()) is None               # Pace & Cut runs no model
+    assert pipeline._next_local_model(names.index("cut"), ()) is None                # nor does assemble
     assert pipeline._next_local_model(names.index("assemble"), ()) == "gemma-4"
-    assert pipeline._next_local_model(names.index("cut"), ("hooks",)) is None        # hooks is kept: assemble is next
+    assert pipeline._next_local_model(names.index("reframe"), ("plot",)) is None     # plot is kept: cut is next
     assert pipeline._next_local_model(len(names) - 1, ()) is None
 
 

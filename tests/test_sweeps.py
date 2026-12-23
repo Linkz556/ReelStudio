@@ -1,4 +1,5 @@
-"""Step-level tests for the keep-list cut and the multi-sweep Find Clips, with a fake model.
+"""Step-level tests for the multi-sweep Find Clips, with a fake model (the Plot and Pace & Cut
+steps: tests/test_plots_api.py).
 No GPU, no network, no LLM: chat_json and make_child are replaced.
 
 Run:  .venv/bin/python -m pytest -q tests/test_sweeps.py
@@ -10,7 +11,6 @@ from pathlib import Path
 
 import pytest
 
-import app.steps.cut as cut
 import app.steps.split as split
 
 
@@ -60,42 +60,8 @@ class FakeCtx:
         audit.decision(what, choice, why, rule, **evidence)
 
 
-CUT_SETTINGS = {"target_seconds": 60, "cutting": {"max_pause": 0.3, "pad_before": 0.05,
-                                                  "pad_after": 0.08, "fillers": ["um"]}}
-
-
-def test_cut_keep_list_becomes_removals(tmp_path, monkeypatch):
-    monkeypatch.setattr(cut, "chat_json", lambda *a, **k: {"topic": "T", "keep": [1, 3, 4]})
-    ctx = FakeCtx(tmp_path, _segs(6), CUT_SETTINGS)
-    cut.run(ctx)
-    out = json.loads((ctx.dir / "cuts.json").read_text())
-    assert sorted(r["id"] for r in out["llm_removed"]) == [0, 2, 5]
-    assert out["kept_ids"] == [1, 3, 4]
-
-
-def test_cut_bare_list_reply_is_the_keep_list(tmp_path, monkeypatch):
-    monkeypatch.setattr(cut, "chat_json", lambda *a, **k: [0, 2])
-    ctx = FakeCtx(tmp_path, _segs(4), CUT_SETTINGS)
-    cut.run(ctx)
-    assert json.loads((ctx.dir / "cuts.json").read_text())["kept_ids"] == [0, 2]
-
-
-def test_cut_old_remove_reply_still_works(tmp_path, monkeypatch):
-    monkeypatch.setattr(cut, "chat_json", lambda *a, **k: {"topic": "T", "remove": [0, 1]})
-    ctx = FakeCtx(tmp_path, _segs(4), CUT_SETTINGS)
-    cut.run(ctx)
-    assert json.loads((ctx.dir / "cuts.json").read_text())["kept_ids"] == [2, 3]
-
-
-def test_cut_empty_keep_stops_with_a_clear_error(tmp_path, monkeypatch):
-    monkeypatch.setattr(cut, "chat_json", lambda *a, **k: {"topic": "Video production", "keep": []})
-    ctx = FakeCtx(tmp_path, _segs(3), CUT_SETTINGS)
-    with pytest.raises(RuntimeError, match="kept no segments"):
-        cut.run(ctx)
-
-
 def _split_settings():
-    return {"fps": 30, "think": {}, "split": {"min_seconds": 100, "min_raw": 30, "max_raw": 60,
+    return {"fps": 30, "think": {}, "split": {"min_raw": 30, "max_raw": 60,
                                               "max_clips": 8, "min_score": 6, "max_listed": 16}}
 
 
@@ -135,8 +101,22 @@ def test_split_sweeps_one_clip_per_idea_without_shared_footage(tmp_path, monkeyp
     assert any("sweep 4/4 'D': not a standalone reel" in m for m in ctx.logs)
 
 
-def test_split_no_ideas_is_a_clear_error(tmp_path, monkeypatch):
-    monkeypatch.setattr(split, "chat_json", lambda *a, **k: {"ideas": []})
-    ctx = FakeCtx(tmp_path, _segs(30), _split_settings())
-    with pytest.raises(RuntimeError, match="no topic ideas"):
+def test_split_without_two_topics_is_one_clip_never_an_error(tmp_path, monkeypatch):
+    """SP-A: a recording about one thing is one clip - the Plot step plans it, whatever its length."""
+    for ideas in ([], [{"title": "Only one", "topic": "x"}], "nonsense"):
+        monkeypatch.setattr(split, "chat_json", lambda *a, **k: {"ideas": ideas})
+        d = tmp_path / str(len(str(ideas)))
+        d.mkdir()
+        ctx = FakeCtx(d, _segs(30), _split_settings())
         split.run(ctx)
+        out = json.loads((ctx.dir / "split.json").read_text())
+        assert out["split"] is False and ctx.project.state["kind"] == "clip"
+
+
+def test_split_asks_no_model_about_a_recording_too_short_for_two_clips(tmp_path, monkeypatch):
+    def never(*a, **k):
+        raise AssertionError("the model was asked")
+    monkeypatch.setattr(split, "chat_json", never)
+    ctx = FakeCtx(tmp_path, _segs(5), _split_settings())          # 50 s < 2 x 30 s
+    split.run(ctx)
+    assert json.loads((ctx.dir / "split.json").read_text())["split"] is False and ctx.project.state["kind"] == "clip"

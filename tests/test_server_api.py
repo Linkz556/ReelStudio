@@ -147,12 +147,12 @@ def test_settings_patch_rejects_bad_values(client, workspace, patch):
 def test_gui_changes_never_touch_the_tracked_defaults(client, workspace):
     """The GUI used to rewrite config/settings.json, so `git pull` conflicted on every machine."""
     before = workspace.config.read_bytes()
-    client.post("/api/settings/step", json={"step": "cut", "model": "claude:opus"})
-    client.post("/api/settings/think", json={"step": "hooks", "think": True})
+    client.post("/api/settings/step", json={"step": "plot", "model": "claude:opus"})
+    client.post("/api/settings/think", json={"step": "plot", "think": True})
     client.post("/api/settings", json={"target_seconds": 30, "keys": {"pexels": "secret"}})
     assert workspace.config.read_bytes() == before
     local = json.loads(workspace.local.read_text())
-    assert local == {"steps": {"cut": "claude:opus"}, "think": {"hooks": True},
+    assert local == {"steps": {"plot": "claude:opus"}, "think": {"plot": True},
                      "target_seconds": 30, "keys": {"pexels": "secret"}}
 
 
@@ -196,7 +196,11 @@ def test_run_ignores_missing_files_and_path_traversal(client, workspace, no_jobs
     ("get", "/api/projects/ghost/audit", None),
     ("get", "/api/projects/ghost/audit/cut", None),
     ("post", "/api/projects/ghost/rerun", {"step": "cut"}),
-    ("post", "/api/projects/ghost/hook", {"hook_id": 1}),
+    ("get", "/api/recordings/ghost", None),
+    ("get", "/api/clips/ghost/plots", None),
+    ("post", "/api/clips/ghost/plot", {"plot_id": 0}),
+    ("post", "/api/clips/ghost/plots/0/render", None),
+    ("post", "/api/clips/ghost/replan", None),
     ("post", "/api/projects/ghost/clips", {"indices": [0]}),
     ("post", "/api/projects/ghost/caption", {"text": "x"}),
     ("post", "/api/projects/ghost/approve", {}),
@@ -243,26 +247,11 @@ def test_rerun_validates_the_step_and_queues(client, workspace, no_jobs):
     assert Project("2026-01-01-demo").state["status"] == "queued"
 
 
-def _with_hooks(ws, slug="2026-01-01-demo"):
-    d = ws.projects / slug / "steps" / f"{STEP_NAMES.index('hooks') + 1:02d}_hooks"
-    d.mkdir(parents=True)
-    (d / "hooks.json").write_text(json.dumps({"options": [{"id": 1}, {"id": 3}]}))
-
-
-def test_choose_hook_rejects_an_id_the_project_does_not_have(client, workspace, no_jobs):
-    _project(workspace)
-    assert client.post("/api/projects/2026-01-01-demo/hook", json={"hook_id": 99}).status_code == 400
-    _with_hooks(workspace)
-    assert client.post("/api/projects/2026-01-01-demo/hook", json={"hook_id": 99}).status_code == 400
-    assert Project("2026-01-01-demo").state["selected_hook"] is None and no_jobs.submitted == []
-
-
-def test_rerun_and_hook_are_refused_while_the_project_runs(client, workspace, no_jobs):
+def test_rerun_is_refused_while_the_project_runs_and_the_hook_choice_is_gone(client, workspace, no_jobs):
     _project(workspace, status="running")
-    _with_hooks(workspace)
     no_jobs.busy_slugs.add("2026-01-01-demo")
     assert client.post("/api/projects/2026-01-01-demo/rerun", json={"step": "cut"}).status_code == 409
-    assert client.post("/api/projects/2026-01-01-demo/hook", json={"hook_id": 1}).status_code == 409
+    assert client.post("/api/projects/2026-01-01-demo/hook", json={"hook_id": 1}).status_code in (404, 405)   # plots replaced it
     assert no_jobs.submitted == [] and Project("2026-01-01-demo").state["status"] == "running"
 
 
@@ -271,14 +260,6 @@ def test_run_refuses_files_that_are_not_videos(client, workspace, no_jobs):
     (workspace.inbox / "folder.mp4").mkdir()
     r = client.post("/api/run", json={"files": ["notes.txt", "folder.mp4"]})
     assert r.json()["started"] == [] and (workspace.inbox / "notes.txt").exists()
-
-
-def test_choose_hook_saves_it_and_reassembles(client, workspace, no_jobs):
-    _project(workspace)
-    _with_hooks(workspace)
-    assert client.post("/api/projects/2026-01-01-demo/hook", json={"hook_id": 3}).status_code == 200
-    assert Project("2026-01-01-demo").state["selected_hook"] == 3
-    assert no_jobs.submitted == [("2026-01-01-demo", "assemble")]
 
 
 def test_clips_only_for_long_source_videos(client, workspace):

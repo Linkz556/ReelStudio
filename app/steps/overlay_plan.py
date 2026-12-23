@@ -17,8 +17,8 @@ from ..history import recent
 from .. import audit
 from ..layout_rules import MAX_DELAY, PACES, PICTURE_FULL_MAX, pace_of
 from ..llm import chat_json
-from ..overlay_rules import (clean_diagram, diagram_key, fill_windows, is_echo, named_things, short_title,
-                             uncovered)
+from ..overlay_rules import (clean_diagram, cover_cuts, diagram_key, fill_windows, is_echo, named_things,
+                             short_title, uncovered)
 
 LAYOUTS = ["top", "top_left", "top_right", "mid_left", "mid_right", "full"]
 KINDS = ["web", "ai", "screenshot", "terminal", "diagram"]
@@ -267,13 +267,15 @@ def _enforce(items: list[dict], dur: float, cfg: dict, log, words: list[dict] | 
     return out
 
 
-def _fill_gaps(ctx, plan: list[dict], dur: float, cfg: dict, words: list[dict], pace: str = "fast") -> list[dict]:
+def _fill_gaps(ctx, plan: list[dict], dur: float, cfg: dict, words: list[dict], pace: str = "fast",
+               start: float = 0.0) -> list[dict]:
     """Ask again, window by window, wherever nothing is planned for longer than max_gap + 1 s
     (UC1-UC4, FW1-FW3). The plan aims tighter than the hard limit (max_silence, default 10 s)
-    because the image check may still drop a slot or two."""
+    because the image check may still drop a slot or two. start: where the hook ends - no
+    overlay is required in the hook, so the time before it never counts as a gap."""
     target = cfg["max_gap"] + 1.0
     for round_ in range(1, 3):
-        holes = uncovered([(o["start"], o["end"]) for o in plan], dur, target)
+        holes = uncovered([(o["start"], o["end"]) for o in plan], dur, target, start)
         if not holes:
             break
         wins = [w for h in holes for w in fill_windows(h, target, 3.0)]
@@ -305,7 +307,7 @@ def _fill_gaps(ctx, plan: list[dict], dur: float, cfg: dict, words: list[dict], 
                 pass
             extra.append(o)
         plan = _enforce(plan + extra, dur, cfg, ctx.log, words, pace)
-    holes = uncovered([(o["start"], o["end"]) for o in plan], dur, cfg.get("max_silence", 10.0))
+    holes = uncovered([(o["start"], o["end"]) for o in plan], dur, cfg.get("max_silence", 10.0), start)
     for a, b in holes:
         audit.decision(f"gap {a:.1f}-{b:.1f}s", "left empty",
                        "the model gave nothing usable for it after 2 gap-fill rounds - the overlay check "
@@ -314,12 +316,50 @@ def _fill_gaps(ctx, plan: list[dict], dur: float, cfg: dict, words: list[dict], 
     return plan
 
 
+PART_SAY = {"hook": "HOOK", "middle": "MIDDLE", "ending": "ENDING (the payoff)", "cta": "CALL TO ACTION"}
+GOAL_SAY = {"journey": "the viewer should want to follow the creator's journey",
+            "learn": "the viewer learns one thing", "try": "the viewer should want to try this"}
+
+
+def plot_brief(tl: dict) -> tuple[str, float, list[float]]:
+    """What the overlay planner is told about the reel's plot: (text, where the hook ends, the
+    times the picture jumps). A timeline made before plots existed gives ("", 0.0, [])."""
+    parts = [p for p in tl.get("parts") or [] if isinstance(p, dict)]
+    plot = tl.get("plot") if isinstance(tl.get("plot"), dict) else {}
+    hook = tl.get("hook") if isinstance(tl.get("hook"), dict) else {}
+    cuts = [float(c) for c in tl.get("cuts") or []]
+    if not parts:
+        return "", 0.0, cuts
+    hook_end = next((float(p["e"]) for p in parts if p["part"] == "hook"), 0.0)
+    lines = ["THE PLAN OF THIS REEL" + (f" - goal: {GOAL_SAY[plot['goal']]}" if plot.get("goal") in GOAL_SAY else "") + ":"]
+    for p in parts:
+        if p.get("inside"):
+            lines.append(f"  {p['s']:.1f}-{p['e']:.1f}s HOOK (the first words): \"{hook.get('text', '')}\"")
+            continue
+        extra = ""
+        if p["part"] == "hook":
+            extra = f': "{hook.get("text", "")}"' + (" - a teaser: this moment plays again in full later" if hook.get("kind") == "preview" else "")
+        elif p["part"] == "middle":
+            points = [m.get("point") for m in plot.get("middle") or [] if m.get("point")]
+            extra = (": " + "; ".join(points)) if points else ""
+        lines.append(f"  {p['s']:.1f}-{p['e']:.1f}s {PART_SAY.get(p['part'], p['part'])}{extra}")
+    lines.append("No overlay is needed during the hook: let the speaker's face and words land. Overlays serve the "
+                 "points of the middle and make the payoff stick; none during the call to action unless it names something.")
+    if cuts:
+        lines.append("The picture of the speaker JUMPS (a cut) at: " + ", ".join(f"{c:.1f}s" for c in cuts)
+                     + ". An overlay that is on screen across a jump hides it: when one fits the words there, start it "
+                       "just before the jump.")
+    return "\n".join(lines) + "\n\n", hook_end, cuts
+
+
 def run(ctx) -> None:
     tl = read_json(ctx.out("assemble") / "timeline.json")
     cfg = ctx.settings["overlays"]
     dur = tl["duration"]
+    brief, hook_end, cuts = plot_brief(tl)
 
-    past = recent(ctx.project.slug, cfg["history_videos"])
+    from ..history import group_of
+    past = recent(ctx.project.slug, cfg["history_videos"], group_of(ctx.project.state))   # siblings are not "recent"
     avoid = ""
     if past:
         used = [q for v in past for q in v.get("keys", [])][:80]
@@ -337,7 +377,7 @@ def run(ctx) -> None:
                                     pace=PACE_FIXED[fixed] if fixed else PACE_AUTO,
                                     show=f"show {PACES[fixed]['min_show']:g}-4s" if fixed else "see PACE",
                                     pace_schema="" if fixed else '"pace": "focus" | "fast", "pace_reason": str, '),
-                      f"Timed script (output seconds):\n{script}", log=ctx.log)
+                      f"{brief}Timed script (output seconds):\n{script}", log=ctx.log)
     answer = reply.get("pace") if isinstance(reply, dict) else None
     pace = pace_of(setting, answer)                                                       # PC0
     why = (f"settings overlays.pace = {setting}" if fixed else
@@ -346,7 +386,18 @@ def run(ctx) -> None:
     audit.decision("pace of this reel", pace, why, "PC0-PC2", setting=setting, answer=answer)
     ctx.log(f"pace: {pace} ({why})")
     plan = _enforce(reply.get("overlays", []), dur, cfg, ctx.log, tl.get("words", []), pace)
-    plan = _fill_gaps(ctx, plan, dur, cfg, tl.get("words", []), pace)
+    plan = _fill_gaps(ctx, plan, dur, cfg, tl.get("words", []), pace, start=hook_end)
+    if cuts and plan:                                   # prefer overlays over jump cuts (CC1-CC5)
+        spans = cover_cuts([(o["start"], o["end"]) for o in plan], cuts, dur, first=FIRST_START)
+        moved = 0
+        for o, (a, b) in zip(plan, spans):
+            if (a, b) != (o["start"], o["end"]):
+                audit.decision(f"overlay at {o['start']:.1f}s: {o['kind']} {o['label']!r}", f"{a:.2f}-{b:.2f}s",
+                               "moved to be on screen while the picture jumps", "CC1-CC5",
+                               was=[o["start"], o["end"]], cuts=[c for c in cuts if a <= c <= b])
+                o["start"], o["end"], moved = a, b, moved + 1
+        covered = sum(any(o["start"] <= c <= o["end"] for o in plan) for c in cuts)
+        ctx.log(f"{covered} of {len(cuts)} jump cut(s) are under an overlay ({moved} overlay(s) moved to cover one)")
     words = tl.get("words", [])
     for o in plan:
         audit.decision(f"overlay at {o['start']:.1f}s: {o['kind']} {o['label']!r}",

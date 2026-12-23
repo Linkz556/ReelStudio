@@ -264,7 +264,7 @@ class Ctx:
 
 # --------------------------------------------------------------------------- runner
 
-THINK_DEFAULT = {"split": False, "plot": True, "overlay_plan": True, "overlay_check": False,
+THINK_DEFAULT = {"split": False, "plot": False, "overlay_plan": True, "overlay_check": False,
                  "post_caption": False}
 
 
@@ -474,6 +474,8 @@ def _finish_clip(project: Project, ctx: Ctx, i: int) -> None:
         project = _rename_by_topic(project)
     except Exception as e:
         ctx._log(f"could not rename project folder: {e}")
+    if project is not ctx.project:                 # the folder moved: the log moved with it
+        ctx = Ctx(project, i + 1, STEP_NAMES[i])
     for later in STEP_NAMES[i + 1:]:
         project.step_update(later, status="skipped", progress=0)
     made: list[str] = []

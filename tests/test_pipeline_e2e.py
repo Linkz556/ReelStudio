@@ -71,25 +71,40 @@ def reel(tmp_path_factory):
     make_video(ws.inbox / "My Take 1.mp4", seconds=DURATION, size="1280x720")
     p = Project.create(ws.inbox / "My Take 1.mp4")
     first = p.slug
-    pipeline.run_project(p, "ingest")
-    slug = next(d.name for d in ws.projects.iterdir() if d.is_dir())
+    ws.ran = fakes.run_like_the_queue(mp, p)                       # the clip, then the reel of its one plot
+    clip = next(d.name for d in ws.projects.iterdir() if d.is_dir() and "-plot" not in d.name)
+    slug = f"{clip}-plot1"
     ws.slug, ws.first_slug, ws.project, ws.mp = slug, first, Project(slug), mp
+    ws.clip_slug, ws.clip = clip, Project(clip)
     yield ws
     mp.undo()
 
 
 def test_pipeline_reaches_review_with_every_step_done(reel):
-    from app.pipeline import STEP_NAMES
-    assert reel.project.state["status"] == "awaiting_review", _steps(reel.slug)
-    assert {k: v[0] for k, v in _steps(reel.slug).items()} == {n: "done" for n in STEP_NAMES}
-    assert reel.project.state["current_step"] is None
+    from app.pipeline import REEL_STEPS, SHARED
+    assert reel.ran == [reel.slug]
+    assert reel.clip.state["status"] == "plotted" and reel.clip.state["kind"] == "clip", _steps(reel.clip_slug)
+    clip_steps = {k: v[0] for k, v in _steps(reel.clip_slug).items()}
+    assert clip_steps == {**{n: "done" for n in SHARED}, **{n: "skipped" for n in REEL_STEPS}}
+    st = reel.project.state
+    assert st["status"] == "awaiting_review", _steps(reel.slug)
+    assert (st["kind"], st["plot_of"], st["plot_id"]) == ("reel", reel.clip_slug, 0)
+    assert {k: v[0] for k, v in _steps(reel.slug).items() if k in REEL_STEPS} == {n: "done" for n in REEL_STEPS}
+    assert not any(v[0] == "done" for k, v in _steps(reel.slug).items() if k in SHARED)   # shared steps ran once, in the clip
+    assert st["current_step"] is None
 
 
 def test_every_step_wrote_its_documented_outputs(reel):
-    d = reel.project.dir
+    d = reel.clip.dir
     for rel in ("steps/01_ingest/normalized.mp4", "steps/01_ingest/probe.json",
-                "steps/02_transcribe/transcript.json", "steps/04_reframe/crop_track.json",
-                "steps/04_reframe/reframed.mp4", "steps/05_cut/cuts.json", "steps/06_hooks/hooks.json",
+                "steps/02_transcribe/transcript.json", "steps/03_split/split.json", "steps/04_reframe/crop_track.json",
+                "steps/04_reframe/reframed.mp4", "steps/05_plot/plots.json"):
+        assert (d / rel).is_file() and (d / rel).stat().st_size > 0, rel
+    d = reel.project.dir
+    assert sorted(p.name for p in (d / "steps").iterdir())[0] == "06_cut"        # no copy of the shared steps
+    assert sorted(p.name for p in (reel.clip.dir / "steps").iterdir()) == [
+        "01_ingest", "02_transcribe", "03_split", "04_reframe", "05_plot"]
+    for rel in ("steps/06_cut/cuts.json",
                 "steps/07_assemble/timeline.json", "steps/08_overlay_plan/overlay_plan.json",
                 "steps/10_overlay_check/overlays.json", "steps/11_captions/captions.ass",
                 "steps/12_motion/motion.json", f"{reel.slug}.kdenlive", f"render/{reel.slug}.mp4",
@@ -101,22 +116,22 @@ def test_every_step_wrote_its_documented_outputs(reel):
 
 
 def test_project_was_renamed_by_topic_and_paths_followed(reel):
-    st = reel.project.state
-    assert reel.slug != reel.first_slug and "_" in reel.slug and "getting-started" in reel.slug
-    assert st["renamed_from"] == reel.first_slug and st["slug"] == reel.slug
-    assert Path(st["source_path"]).is_file()
+    st = reel.clip.state
+    assert reel.clip_slug != reel.first_slug and "_" in reel.clip_slug and "getting-started" in reel.clip_slug
+    assert st["renamed_from"] == reel.first_slug and st["slug"] == reel.clip_slug
+    assert Path(st["source_path"]).is_file() and Path(reel.project.state["source_path"]).is_file()
     assert not (reel.projects / reel.first_slug).exists()
     assert list(reel.inbox.iterdir()) == []                       # the raw footage moved into the project
 
 
 def test_normalized_video_is_constant_30fps_with_audio(reel):
-    probe = json.loads((reel.project.dir / "steps/01_ingest/probe.json").read_text())
+    probe = json.loads((reel.clip.dir / "steps/01_ingest/probe.json").read_text())
     assert probe["normalized"]["fps"] == 30.0 and probe["normalized"]["has_audio"]
 
 
 def test_reframe_output_is_vertical_1080x1920(reel):
     from app.media import video_info
-    info = video_info(reel.project.dir / "steps/04_reframe/reframed.mp4")
+    info = video_info(reel.clip.dir / "steps/04_reframe/reframed.mp4")
     assert (info["width"], info["height"]) == (1080, 1920)
 
 
@@ -272,13 +287,15 @@ def test_render_whose_gpu_encode_fails_is_done_by_the_cpu_and_says_so(reel, monk
 def test_rerun_from_a_late_step_leaves_earlier_steps_untouched(reel):
     from app import pipeline
     from app.core import Project
-    before = {n: Project(reel.slug).state["steps"][n].get("ended") for n in ("ingest", "cut", "hooks", "assemble")}
-    cuts = (reel.project.dir / "steps/05_cut/cuts.json").read_bytes()
+    before = {n: Project(reel.slug).state["steps"][n].get("ended") for n in ("cut", "assemble")}
+    clip_before = Project(reel.clip_slug).state
+    cuts = (reel.project.dir / "steps/06_cut/cuts.json").read_bytes()
     pipeline.run_project(Project(reel.slug), "captions")
     st = Project(reel.slug).state
     assert st["status"] == "awaiting_review", _steps(reel.slug)
     assert {n: st["steps"][n].get("ended") for n in before} == before
-    assert (reel.project.dir / "steps/05_cut/cuts.json").read_bytes() == cuts
+    assert (reel.project.dir / "steps/06_cut/cuts.json").read_bytes() == cuts
+    assert Project(reel.clip_slug).state == clip_before                 # the clip is not touched by its reel's re-run
 
 
 # ------------------------------------------------------------------ failures at the front door

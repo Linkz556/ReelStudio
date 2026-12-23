@@ -142,11 +142,54 @@ def fake_transcribe_step(duration: float):
     return run
 
 
+def run_like_the_queue(mp, project, start="ingest", keep=()) -> list[str]:
+    """Run a project and everything it queues, one after the other in this thread: the clip up
+    to its plots, then the reel of each plot (and the clips of a long recording first).
+    Returns the slugs that were queued, in order."""
+    from app import pipeline
+    from app.core import Project
+
+    class Recorder:
+        current = None
+
+        def __init__(self):
+            self.todo: list[tuple[str, str]] = []
+
+        def submit(self, slug, start="ingest"):
+            Project(slug).update(status="queued")
+            self.todo.append((slug, start))
+            return True
+
+        def pending(self):
+            return [s for s, _ in self.todo]
+
+        def busy(self, slug):
+            return False
+
+    rec, ran = Recorder(), []
+    mp.setattr(pipeline, "JOBS", rec)
+    mp.setattr(pipeline, "jobs", lambda: rec)
+    pipeline.run_project(project, start, keep)
+    while rec.todo:
+        slug, st = rec.todo.pop(0)
+        ran.append(slug)
+        pipeline.run_project(Project(slug), st)
+    return ran
+
+
 def fake_chat(spec, system, user, **kw):
     """Canned replies for every LLM step, picked by a phrase of that step's system prompt."""
-    if "scroll-stopping hooks" in system:
-        return json.dumps({"options": [{"spoken_id": None, "card_text": "LOCAL AI IS EASY",
-                                        "angle": "bold claim", "why": "short and concrete"}]})
+    if "You plan short vertical videos" in system:
+        return json.dumps({"topic": "Local AI: getting started in three steps", "plots": [
+            {"title": "Local AI is easy", "goal": "learn", "hook": {"id": "H1", "kind": "claim"},
+             "middle": [{"point": "check memory, pick a size", "ids": [0, 1, 2]}], "ending": {"ids": [3]},
+             "why": "short and concrete"}]})
+    if "A stranger scrolling a feed hears ONLY this line" in system:
+        return json.dumps({"ok": True, "why": "a complete claim"})
+    if "You judge the ENDING" in system:
+        return json.dumps({"payoff": "strong", "reason": "it says how to start", "suggested_line": ""})
+    if "a call to action" in system:
+        return json.dumps({"cta": False})
     if "plan on-screen overlays" in system:
         return json.dumps({"overlays": [
             {"start": 0.6, "end": 3.2, "layout": "top", "kind": "terminal", "label": "START THE SERVER",

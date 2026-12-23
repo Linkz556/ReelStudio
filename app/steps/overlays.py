@@ -96,8 +96,8 @@ def ai_size(layout: str) -> tuple[int, int]:
 class Pool:
     """Tracks hashes/urls already used (history + this video) so nothing repeats."""
 
-    def __init__(self, slug: str, n_hist: int) -> None:
-        past = history.recent(slug, n_hist)
+    def __init__(self, slug: str, n_hist: int, group: str | None = None) -> None:
+        past = history.recent(slug, n_hist, group)          # sibling plots are not "recent videos"
         self.hashes = [h for v in past for h in v.get("hashes", [])]
         self.urls = {u for v in past for u in v.get("urls", [])}
 
@@ -185,7 +185,7 @@ def run(ctx) -> None:
     cfg = ctx.settings["overlays"]
     engine = ctx.model or "none"
     n = int(cfg.get("candidates_per_slot", 3))
-    pool = Pool(ctx.project.slug, cfg["history_videos"])
+    pool = Pool(ctx.project.slug, cfg["history_videos"], history.group_of(ctx.project.state))
     use_ai = engine.startswith("comfyui")
 
     tl = read_json(ctx.out("assemble") / "timeline.json")

@@ -78,16 +78,16 @@ def test_report_ties_decisions_to_prompts_and_keeps_history(tmp_path):
     assert "Earlier runs (1)" in md and "done, 1 decision(s)" in md
 
 
-def test_cut_step_records_a_decision_for_every_sentence(tmp_path, monkeypatch):
-    import app.steps.cut as cut
-    from tests.test_sweeps import CUT_SETTINGS, FakeCtx, _segs
-    segs = _segs(10)
-    ctx = FakeCtx(tmp_path, segs, CUT_SETTINGS)
-    monkeypatch.setattr(cut, "chat_json", lambda *a, **k: {"keep": list(range(10)), "topic": "t"})
-    audit.begin(ctx.dir, "cut", "fake", False, {})
+def test_cut_step_records_a_decision_for_every_sentence(workspace):
+    from app.steps import cut
+    from tests.test_plots_api import ctx_for, seed_clip, seed_reel
+    seed_clip(workspace)
+    reel = seed_reel(workspace)
+    ctx = ctx_for(reel, "cut")
+    audit.begin(ctx.dir, "cut", "", False, {})
     cut.run(ctx)
     audit.end("done", 0)
-    whats = [r["what"] for r in _records(ctx.dir) if r["kind"] == "decision"]
-    for s in segs:
-        assert any(w.startswith(f"sentence {s['id']} [") for w in whats)
-    assert "content: which sentences to keep (model)" in whats and "word-level trim" in whats
+    whats = {r["what"]: r for r in _records(ctx.dir) if r["kind"] == "decision"}
+    for i in range(4):
+        assert any(w.startswith(f"sentence {i} [") for w in whats)
+    assert whats["pace"]["rule"].startswith("PC-A") and "pauses up to" in whats["pace"]["why"]

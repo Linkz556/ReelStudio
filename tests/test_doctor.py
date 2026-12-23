@@ -170,7 +170,7 @@ def test_llm_check_covers_down_plain_router_and_missing_model(workspace):
 
 def test_llm_check_passes_with_claude_only_and_no_server(workspace, monkeypatch):
     s = core.load_settings()
-    for step in ("split", "cut", "hooks", "overlay_plan", "post_caption"):
+    for step in ("split", "plot", "overlay_plan", "post_caption"):
         s["steps"][step] = "claude:sonnet"
     s["steps"]["overlay_check"] = "none"
     monkeypatch.setattr(doctor.shutil, "which", lambda n: "/usr/bin/claude" if n == "claude" else None)

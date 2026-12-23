@@ -1,35 +1,42 @@
-"""3. Find Clips: a long recording -> one reel per topic.
+"""3. Find Clips: a recording -> one clip per topic (SP-A).
 
-Videos shorter than settings.split.min_seconds (240 s) pass straight through as one reel.
-Longer ones become a *source* project, found in sweeps:
-  1. ideas: the LLM reads the timed transcript and lists the distinct topic ideas;
+Topic finding runs on EVERY new recording, whatever its length:
+  1. ideas: the LLM reads the timed transcript and lists the separate topics that could each
+     stand alone as a reel;
   2. one sweep per idea: the LLM lists the segments to KEEP for that one topic - which may
      come from different parts of the recording (intro at the start + explanation in the
      middle) - or an empty list if there is not enough material for a standalone reel.
      Footage an earlier sweep's valid clip took is hidden from later sweeps.
-app/split_math.py then enforces the rules (S1-S5): sentence boundaries, 45-120 s raw, no
-segment in two clips, best first. The best `max_clips` (8) with score >= min_score become
-child projects automatically; the rest stay listed in the GUI to make by hand.
-The source project stops here. Output: split.json (every clip, its pieces, reason, score, slug)
+app/split_math.py then enforces the rules (S1-S5): sentence boundaries, min_raw-max_raw seconds
+of raw footage (55-150: enough for a 45-90 s reel once the plot is chosen), no segment in two
+clips, best first.
+TWO OR MORE clips that stand alone -> the recording becomes a *source* project that stops here;
+the best `max_clips` (8) with score >= min_score become child projects (clips) automatically,
+the rest stay listed in the GUI to make by hand. Otherwise - one topic, one valid clip, or a
+recording too short to hold two - the WHOLE recording is one clip and goes on to Reframe and Plot.
+A call to action said anywhere in the recording ("I post every day", PL7) is found here and its
+footage is given to every clip that is made - the one exception to "no shared footage".
+Output: split.json (every clip, its pieces, reason, score, slug; "cta")
 """
 from __future__ import annotations
 
 from .. import audit
 from ..clips import make_child
-from ..core import read_json, write_json
+from ..core import PROJECTS, Project, read_json, write_json
 from ..llm import chat_json
 from ..timing import is_good_opener
 from ..split_math import enforce_clips, match_existing, normalize_ideas, select_auto
 from ..timing import normalize_ids
 
-DEFAULTS = {"min_seconds": 240, "max_clips": 8, "min_raw": 45, "max_raw": 120,
-            "min_score": 6, "max_listed": 16}
+DEFAULTS = {"max_clips": 8, "min_raw": 55, "max_raw": 150, "min_score": 6, "max_listed": 16}
 
-IDEAS = """You plan short vertical Reels cut from a long talking-head recording about local AI
+IDEAS = """You plan short vertical Reels cut from a talking-head recording about local AI
 inference / computer science: ONE TOPIC PER REEL. You get the transcript as numbered segments
 with their times.
-List the distinct topic ideas the speaker covers that could each stand alone as a reel with
+List the SEPARATE topics the speaker covers that could each stand alone as a reel with
 {min_raw:.0f}-{max_raw:.0f} seconds of speech, for people who did not see the rest of the recording.
+Two parts of one explanation, or one story told from start to end, are ONE topic: when the whole
+recording is about one thing, list just that one.
 Best ideas first, at most {n}.
 JSON schema: {{"ideas": [{{"title": str, "topic": str}}]}}"""
 
@@ -63,18 +70,23 @@ def _listing(segs: list[dict]) -> str:
                      f"{' [ok opener]' if is_good_opener(s['text']) else ''} {s['text']}" for s in segs)
 
 
+def _one_clip(ctx, out, dur: float, why: str) -> None:
+    write_json(out, {"split": False, "duration": dur, "why": why})
+    ctx.log(f"one clip ({why}) - nothing to split")
+    audit.decision("clips in this recording", "one: the whole recording", why, "SP-A")
+    ctx.project.update(kind="clip")
+
+
 def run(ctx) -> None:
     cfg = {**DEFAULTS, **ctx.settings.get("split", {})}
     proj = ctx.project
     tr = read_json(ctx.out("transcribe") / "transcript.json")
     dur = tr["duration"]
     out = ctx.dir / "split.json"
-    if proj.state.get("parent") or dur < cfg["min_seconds"]:
-        why = "a clip of a longer video" if proj.state.get("parent") else f"{_mmss(dur)} < {_mmss(cfg['min_seconds'])}"
-        write_json(out, {"split": False, "duration": dur})
-        ctx.log(f"one reel ({why}) - nothing to split")
-        proj.update(kind="reel")
-        return
+    if proj.state.get("parent"):
+        return _one_clip(ctx, out, dur, "a clip of a longer recording")
+    if dur < 2 * cfg["min_raw"]:
+        return _one_clip(ctx, out, dur, f"{_mmss(dur)} is too short to hold two clips of {cfg['min_raw']}s")
 
     segs = tr["segments"]
     ctx.log(f"{_mmss(dur)} long, {len(segs)} segments - finding topic ideas")
@@ -88,11 +100,11 @@ def run(ctx) -> None:
     reply = chat_json(ctx.model, IDEAS.format(n=cfg["max_listed"], **rng),
                       f"Recording length {_mmss(dur)}.\nSegments:\n{listing}", log=ctx.log, think=think)
     ideas = normalize_ideas(reply.get("ideas") if isinstance(reply, dict) else reply, cfg["max_listed"])  # ID1-ID3
-    if not ideas:
-        raise RuntimeError("the model found no topic ideas in this recording")
     ctx.log(f"{len(ideas)} topic idea(s): " + " | ".join(i["title"] for i in ideas))
     audit.decision("topic ideas in this recording", [i["title"] for i in ideas],
                    "the model's list of separate topics (IDEAS prompt)", "ID1-ID3", ideas=ideas)
+    if len(ideas) < 2:
+        return _one_clip(ctx, out, dur, "the model found one topic in it" if ideas else "the model named no separate topics")
     ctx.progress(0.05)
 
     # ---- sweeps 1..n: one keep list per idea; footage a valid clip took is hidden from later sweeps
@@ -141,11 +153,19 @@ def run(ctx) -> None:
     clips = enforce_clips(cands, segs, cfg["min_raw"], cfg["max_raw"], cfg["max_listed"])   # S1-S5
     ctx.log(f"{len(ideas)} idea(s) swept; {len(clips)} clip(s) can be made from this recording "
             f"(sentence edges, {cfg['min_raw']}-{cfg['max_raw']}s, no shared footage)")
+    if len(clips) < 2 and not any(s_ and (PROJECTS / s_ / "project.json").exists()
+                                  for s_ in (proj.state.get("children") or {}).values()):
+        return _one_clip(ctx, out, dur, f"only {len(clips)} of {len(ideas)} topic ideas stands alone as a clip")
+
+    # PL7: a call to action said anywhere in the recording goes into every clip made from it
+    from .plot import recording_cta
+    cta = recording_cta(ctx.model, segs, ctx.log)
+    ctx.log(f'call to action in this recording: "{cta["text"]}" - every clip gets it' if cta
+            else "call to action: none said in this recording")
 
     # re-run: never make the same reel twice - link to children that already exist (ME1-ME3)
     kids = proj.state.get("children") or {}
     existing = {}
-    from ..core import PROJECTS, Project
     for slug in kids.values():
         if slug and (PROJECTS / slug / "project.json").exists():
             existing[slug] = Project(slug).state.get("clip_ids") or []
@@ -165,7 +185,7 @@ def run(ctx) -> None:
         ctx.log(f"#{i + 1} [{c['score']:.0f}] {listed[-1]['title']} - {c['raw']:.0f}s from {where}"
                 + (f" (already made: {slug})" if slug else ""))
     auto = select_auto(clips, cfg["max_clips"], cfg["min_score"])                           # AU1-AU3
-    write_json(out, {"split": True, "duration": dur, "auto": auto, "clips": listed})
+    write_json(out, {"split": True, "duration": dur, "auto": auto, "cta": cta, "clips": listed})
     proj.update(kind="source")
 
     todo = [i for i in auto if not listed[i]["slug"]]

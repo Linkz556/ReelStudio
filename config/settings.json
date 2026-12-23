@@ -11,21 +11,28 @@
     "pexels": ""
   },
   "target_seconds": 60,
+  "plots": {
+    "max": 3,
+    "min_seconds": 45,
+    "max_seconds": 90,
+    "hook_min": 2.0,
+    "hook_max": 5.0,
+    "note": "Plot step: up to max plots per clip, each min_seconds-max_seconds long (target_seconds is the aim inside that range); the hook is hook_min-hook_max seconds. A plot with a weak ending is shown but not rendered until you ask"
+  },
   "fps": 30,
   "steps": {
     "transcribe": "whisperx:large-v3",
-    "cut": "llamacpp:gemma-4",
-    "hooks": "llamacpp:gemma-4",
+    "split": "llamacpp:gemma-4",
+    "plot": "llamacpp:gemma-4",
     "overlay_plan": "llamacpp:gemma-4",
     "overlays": "comfyui:flux-schnell",
     "overlay_check": "llamacpp:gemma-4",
-    "post_caption": "llamacpp:gemma-4",
-    "split": "llamacpp:gemma-4"
+    "post_caption": "llamacpp:gemma-4"
   },
   "cutting": {
-    "max_pause": 0.3,
-    "pad_before": 0.05,
-    "pad_after": 0.08,
+    "max_pause": 0.8,
+    "pause_target": 0.6,
+    "beat": 0.8,
     "fillers": [
       "um",
       "umm",
@@ -39,7 +46,8 @@
       "hmm",
       "mm",
       "mhm"
-    ]
+    ],
+    "note": "pace: a pause up to max_pause seconds is left alone (no cut); a longer one is shortened to pause_target, cut inside the silence; beat = the pause between hook, middle, ending and call to action; every filler is removed"
   },
   "captions": {
     "y": 1400,
@@ -75,12 +83,11 @@
     "mono_font": "JetBrains Mono"
   },
   "think": {
-    "cut": true,
-    "hooks": false,
+    "split": false,
+    "plot": false,
     "overlay_plan": true,
     "overlay_check": false,
-    "post_caption": false,
-    "split": false
+    "post_caption": false
   },
   "llamacpp": {
     "base_url": "http://127.0.0.1:8080",
@@ -97,10 +104,9 @@
     "captions": true
   },
   "split": {
-    "min_seconds": 240,
     "max_clips": 8,
-    "min_raw": 45,
-    "max_raw": 120,
+    "min_raw": 55,
+    "max_raw": 150,
     "min_score": 6,
     "max_listed": 16
   },

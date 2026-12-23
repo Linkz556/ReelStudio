@@ -61,8 +61,11 @@ class Doc:
 
     def filters(self, parent: ET.Element, filters: list[dict]) -> None:
         for f in filters:
-            el = ET.SubElement(parent, "filter", {"id": self._id("filter")})
-            self.props(el, f)
+            attrs = {"id": self._id("filter")}
+            if "_in" in f:                         # an effect over part of its clip (a fade)
+                attrs.update({"in": str(f["_in"]), "out": str(f["_out"])})
+            el = ET.SubElement(parent, "filter", attrs)
+            self.props(el, {k: v for k, v in f.items() if k not in ("_in", "_out")})
 
     def track(self, entries: list[tuple], audio: bool, name: str) -> str:
         """entries: [(start_frame, producer_id, in, out, bin_id[, filters])] sorted - filters are
@@ -95,6 +98,21 @@ class Doc:
         if audio:
             self.filters(tr, TRACK_FILTERS)
         return tid
+
+
+AUDIO_FADE = 1         # frames: 33 ms at 30 fps, inside the padding the cut leaves around the words
+
+
+def audio_fades(cin: int, cout: int, frames: int = AUDIO_FADE) -> list[dict]:
+    """Kdenlive's own "Fade in" / "Fade out" audio effects (MLT volume, gain 0 -> 1 and 1 -> 0)
+    for the clip that plays source frames cin..cout: an audio join never starts or ends on a
+    full-level sample, so it cannot click. A clip too short for both gets none. Editable in
+    Kdenlive like any fade."""
+    if cout - cin + 1 < 2 * frames + 1:
+        return []
+    base = {"window": 75, "max_gain": "20dB", "mlt_service": "volume", "kdenlive:collapsed": 0}
+    return [{**base, "kdenlive_id": "fadein", "gain": 0, "end": 1, "_in": cin, "_out": cin + frames - 1 + 1},
+            {**base, "kdenlive_id": "fadeout", "gain": 1, "end": 0, "_in": cout - frames, "_out": cout}]
 
 
 def move_down(dy: int) -> dict:
@@ -197,7 +215,8 @@ def run(ctx) -> None:
     a_prod = doc.producer({**av, "kdenlive:id": bin_ids["main"], "set.test_image": 1, "set.test_audio": 0}, src_len)
     v_prod = doc.producer({**av, "kdenlive:id": bin_ids["main"], "set.test_audio": 1, "set.test_image": 0}, src_len)
     clips = [(c["out_in"], c["src_in"], c["src_out"] - 1) for c in tl["clips"]]
-    a1 = doc.track([(s, a_prod, i, o, bin_ids["main"]) for s, i, o in clips], True, "A1 voice")
+    # PC-B: no click at a join - every piece of the voice fades in and out over AUDIO_FADE frame(s)
+    a1 = doc.track([(s, a_prod, i, o, bin_ids["main"], audio_fades(i, o)) for s, i, o in clips], True, "A1 voice")
 
     # overlays -> two lanes so overlaps can coexist
     lanes: list[list[tuple]] = [[], []]

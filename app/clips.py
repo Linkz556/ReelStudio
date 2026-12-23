@@ -21,9 +21,27 @@ from fractions import Fraction
 
 from .core import PROJECTS, Project, read_json, slugify, write_json
 from .media import run_ffmpeg
-from .split_math import pad_pieces, remap_segments, to_frames
+from .split_math import pad_pieces, pieces, remap_segments, to_frames
 
 PAD = 0.15        # s added around every piece: WhisperX segment edges clip word onsets
+
+
+def with_cta(clip: dict, segs: list[dict], cta_ids) -> tuple[list[list[float]], list[int], list[int]]:
+    """A clip plus the recording's call to action (PL7: the one footage clips may share).
+    Returns (pieces, positions, cta positions): the clip's own when there is no call to action.
+    Invariants: WC1 every segment of the clip is still in it; WC2 the call to action's segments
+    are in it; WC3 pieces are normal and on segment edges (split_math.pieces PC1-PC3)."""
+    own = [i for i, s in enumerate(segs) if s["id"] in set(clip["ids"])]
+    extra = [i for i, s in enumerate(segs) if s["id"] in set(cta_ids or [])]
+    if not extra:
+        return clip["pieces"], own, []
+    pos = sorted(set(own) | set(extra))
+    return pieces(segs, pos), pos, extra
+
+
+def _cta_ids(split_dir: Path) -> list:
+    cta = (read_json(split_dir / "split.json") or {}).get("cta")
+    return list(cta.get("ids") or []) if isinstance(cta, dict) else []
 
 
 def _child_slug(parent: Project, n: int, title: str) -> str:
@@ -43,7 +61,8 @@ def make_child(parent: Project, split_dir: Path, ingest_dir: Path, transcript: d
         return _make_child_360(parent, split_dir, ingest_dir, transcript, clip, n, log)
     segs = transcript["segments"]
     norm = ingest_dir / "normalized.mp4"
-    frames = to_frames(pad_pieces(clip["pieces"], PAD, transcript["duration"]), fps)   # PD, FR
+    ps, positions, cta_pos = with_cta(clip, segs, _cta_ids(split_dir))                    # WC1-WC3
+    frames = to_frames(pad_pieces(ps, PAD, transcript["duration"]), fps)                  # PD, FR
     if not frames:
         raise ValueError(f"clip {n + 1} has no footage")
     slug = _child_slug(parent, n, clip.get("title", ""))
@@ -72,11 +91,11 @@ def make_child(parent: Project, split_dir: Path, ingest_dir: Path, transcript: d
         gpu.make_room(gpu.vram_mb(decode=[size] * k, encode=[size]), log)
         gpu.first("video", f"clip {n + 1} is cut out and encoded", cut, log)
 
-        positions = [i for i, s in enumerate(segs) if s["id"] in set(clip["ids"])]
         new_segs, dur = remap_segments(segs, positions, frames, fps)                       # RM1-RM4
         write_json(child.dir / "source" / "transcript.json",
                    {"language": transcript.get("language", "en"), "duration": dur, "segments": new_segs,
-                    "from_source": parent.slug, "source_frames": frames})
+                    "from_source": parent.slug, "source_frames": frames,
+                    "cta_ids": _new_ids(new_segs, segs, cta_pos)})
         child.update(slug=slug, source_name=f"{parent.state.get('source_name', parent.slug)} · clip {n + 1}",
                      source_path=str(out), status="queued", created=time.time(), steps={},
                      selected_hook=None, notes=[], parent=parent.slug, clip_index=n,
@@ -88,6 +107,12 @@ def make_child(parent: Project, split_dir: Path, ingest_dir: Path, transcript: d
         shutil.rmtree(child.dir, ignore_errors=True)      # no half-made project is left behind (R6)
         raise
     return slug
+
+
+def _new_ids(new_segs: list[dict], segs: list[dict], cta_pos: list[int]) -> list[int]:
+    """The ids the call to action's segments have in the clip's own transcript."""
+    src = {segs[p]["id"] for p in cta_pos}
+    return [g["id"] for g in new_segs if g.get("src_id") in src]
 
 
 def link_files(folder: Path, names: list[str], dest: Path) -> bool:
@@ -120,7 +145,8 @@ def _make_child_360(parent: Project, split_dir: Path, ingest_dir: Path, transcri
     segs = transcript["segments"]
     # the pieces on the camera's own frame grid (29.97 a second is not 30): what is cut is whole frames
     length = min(float(transcript["duration"]), float(probe["frames"] / rate))
-    frames = to_frames(pad_pieces(clip["pieces"], PAD, length), float(rate))             # PD, FR
+    ps, positions, cta_pos = with_cta(clip, segs, _cta_ids(split_dir))                    # WC1-WC3
+    frames = to_frames(pad_pieces(ps, PAD, length), float(rate))                          # PD, FR
     frames = [[fs, min(fe, probe["frames"])] for fs, fe in frames if fs < probe["frames"]]
     if not frames:
         raise ValueError(f"clip {n + 1} has no footage")
@@ -143,11 +169,11 @@ def _make_child_360(parent: Project, split_dir: Path, ingest_dir: Path, transcri
             log(f"clip {n + 1}: this disk cannot link files - the clip reads them from {where} "
                 "(keep the recording's project while the clip is being made)")
 
-        positions = [i for i, s in enumerate(segs) if s["id"] in set(clip["ids"])]
         new_segs, dur = remap_segments(segs, positions, frames, float(rate))               # RM1-RM4
         write_json(child.dir / "source" / "transcript.json",
                    {"language": transcript.get("language", "en"), "duration": dur, "segments": new_segs,
-                    "from_source": parent.slug, "source_frames": frames})
+                    "from_source": parent.slug, "source_frames": frames,
+                    "cta_ids": _new_ids(new_segs, segs, cta_pos)})
         child.update(slug=slug, source_name=f"{parent.state.get('source_name', parent.slug)} · clip {n + 1}",
                      source_path=str(where / names[0]), status="queued", created=time.time(), steps={},
                      selected_hook=None, notes=[], parent=parent.slug, clip_index=n,

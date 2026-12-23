@@ -607,7 +607,7 @@ def run(ctx) -> None:
     ctx.progress(0.55)
 
     # ---- retries for slots with nothing acceptable
-    pool = Pool(ctx.project.slug, cfg["history_videos"])
+    pool = Pool(ctx.project.slug, cfg["history_videos"], history.group_of(ctx.project.state))
     for s in slots:
         for c in s["candidates"]:
             pool.add(c["hash"], c.get("url"))
@@ -746,6 +746,7 @@ def run(ctx) -> None:
     write_json(ctx.dir / "overlays.json", {"pace": pace, "overlays": kept, "dropped": dropped})
     write_json(ctx.dir / "check.json", report)
     history.record(ctx.project.slug, {
+        **({"group": history.group_of(ctx.project.state)} if history.group_of(ctx.project.state) else {}),
         "keys": [(r.get("query") or r.get("prompt") or r.get("url") or "")[:80] for r in kept] + [r["label"] for r in kept],
         "hashes": [r["hash"] for r in kept],
         "urls": [r["url"] for r in kept if r.get("url")],

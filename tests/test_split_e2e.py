@@ -41,8 +41,10 @@ def reel(tmp_path_factory):
     _install_fakes(mp, ws)
     mp.setattr(oc, "_face_track", lambda ctx, tl: [(k * 0.25, FACE, CORE) for k in range(int(tl["duration"] * 4) + 1)])
     make_video(ws.inbox / "Close Up.mp4", seconds=DURATION, size="1280x720")
-    pipeline.run_project(Project.create(ws.inbox / "Close Up.mp4"), "ingest")
-    ws.slug = next(d.name for d in ws.projects.iterdir() if d.is_dir())
+    from tests import fakes
+    fakes.run_like_the_queue(mp, Project.create(ws.inbox / "Close Up.mp4"))
+    ws.clip = Project(next(d.name for d in ws.projects.iterdir() if d.is_dir() and "-plot" not in d.name))
+    ws.slug = f"{ws.clip.slug}-plot1"
     ws.project, ws.mp = Project(ws.slug), mp
     yield ws
     mp.undo()
@@ -158,7 +160,7 @@ def _check_frames(reel, tmp_path, animated: bool):
     f0, f1 = round(o["start"] * 30), round(o["end"] * 30)
     tl = _json(reel, "steps/07_assemble/timeline.json")
     mp4 = reel.project.dir / "render" / f"{reel.slug}.mp4"
-    src = reel.project.dir / "steps/04_reframe/reframed.mp4"
+    src = reel.clip.dir / "steps/04_reframe/reframed.mp4"
     # below the captions: the test pattern has a colour ramp across rows 1440-1680 of the frame,
     # so a vertical move shows there
     band = (0, 1470, 1080, 1880)

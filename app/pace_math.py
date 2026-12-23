@@ -247,6 +247,20 @@ def old_pace(timeline: dict) -> dict | None:
         return None
 
 
+def stretched(words: Sequence[dict], played: Sequence[int], longest: float = 0.9, per_letter: float = 0.22) -> list[int]:
+    """Played words the transcript gives an impossible length: longer than `longest` seconds AND
+    than `per_letter` per letter ("not" over 1.1 s). The aligner does that when it lost speech
+    there: the reel then says something its captions and its plan do not know about.
+    Invariant SW1: a subsequence of `played`; every word in it is longer than `longest`."""
+    out = []
+    for i in played:
+        w = words[i]
+        d = float(w["e"]) - float(w["s"])
+        if d > longest and d > per_letter * max(len(norm_word(w["w"])), 1):
+            out.append(i)
+    return out
+
+
 def pace_settings(cutting: dict | None) -> dict:
     """settings.cutting -> the keyword arguments of play_pieces: max_pause (a silence up to this
     is left alone), pause_target (what a longer one is shortened to), beat (the same between the

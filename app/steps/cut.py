@@ -15,7 +15,8 @@ To override the plot by hand: put segment ids in `llm_removed` ([{"id", "reason"
 """
 from .. import plots
 from ..core import read_json, write_json
-from ..pace_math import filler_indexes, flat_words, pace_settings, piece_frames, pieces_seconds, play_pieces
+from ..pace_math import (filler_indexes, flat_words, pace_settings, piece_frames, pieces_seconds, play_pieces,
+                         stretched)
 from ..plot_math import add_to_middle, play_order, segment_ranges
 from ..timing import normalize_removals
 
@@ -78,6 +79,13 @@ def run(ctx) -> None:
         w = words[i]
         removed.append({"start": w["s"], "end": w["e"], "kind": "filler", "reason": f"filler '{w['w']}'", "text": w["w"]})
     seq = [(i, b["role"]) for b in order for i in range(b["i0"], b["i1"]) if i not in removed_words]
+    odd = stretched(words, [i for i, _ in seq])                                            # SW1
+    if odd:
+        w = words[odd[0]]
+        ctx.warn(f"the transcript may have missed speech: {len(odd)} word(s) of this reel are impossibly long "
+                 f"(\"{w['w']}\" lasts {w['e'] - w['s']:.1f}s at {w['s']:.1f}s of the recording) - listen there; "
+                 "what is said may not be in the captions or the plan",
+                 words=[{"w": words[i]["w"], "s": words[i]["s"], "e": words[i]["e"]} for i in odd[:8]])
     long_pauses = 0
     for (i, _), (j, _) in zip(seq, seq[1:]):
         gap = words[j]["s"] - words[i]["e"]

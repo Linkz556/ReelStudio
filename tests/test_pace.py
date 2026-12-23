@@ -232,3 +232,12 @@ def test_pace_settings_PT1(cutting):
     p = pace_settings(cutting)
     assert 0 < p["long_pause"] <= p["keep_pause"] and p["long_pause"] <= p["beat"]
     assert pace_settings(None) == {"keep_pause": 0.8, "long_pause": 0.6, "beat": 0.8}
+
+
+def test_stretched_words_SW1_the_real_case():
+    from app.pace_math import stretched
+    words = [{"w": "I'm", "s": 29.369, "e": 30.67}, {"w": "not", "s": 30.77, "e": 31.851},
+             {"w": "gonna", "s": 32.312, "e": 33.553}, {"w": "lie,", "s": 35.455, "e": 35.655},
+             {"w": "Inferencing.", "s": 40.0, "e": 41.0}, {"w": "scary,", "s": 42.0, "e": 42.44}]
+    assert stretched(words, range(6)) == [0, 1, 2]           # a sentence the aligner lost lies under these
+    assert stretched(words, [3, 4, 5]) == [] and stretched(words, []) == []

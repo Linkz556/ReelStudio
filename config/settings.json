@@ -17,7 +17,8 @@
     "max_seconds": 90,
     "hook_min": 2.0,
     "hook_max": 5.0,
-    "note": "Plot step: up to max plots per clip, each min_seconds-max_seconds long (target_seconds is the aim inside that range); the hook is hook_min-hook_max seconds. A plot with a weak ending is shown but not rendered until you ask"
+    "weak_render": 2,
+    "note": "Plot step: up to max plots per clip, each min_seconds-max_seconds long (target_seconds is the aim inside that range); the hook is hook_min-hook_max seconds. A plot with a weak ending is shown but not rendered until you ask - except when every plot of a clip is weak: then the best weak_render are rendered (0: none)"
   },
   "fps": 30,
   "steps": {

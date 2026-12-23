@@ -497,6 +497,8 @@ def replan(slug: str):
     states = {r: Project(r).state for r in reels.values()}
     if any(st.get("status") == "approved" for st in states.values()) or p.state.get("status") == "approved":
         raise HTTPException(409, "a plot of this clip is approved - unapprove it before planning again")
+    if any(_held(st) for st in states.values()):
+        raise HTTPException(409, "a plot of this clip is on the calendar - approve or reject it before planning again")
     if any(st.get("status") in ("running", "queued", "stopping") for st in states.values()):
         raise HTTPException(409, "a plot of this clip is running or queued - wait, or stop it first")
     moved = plots.archive_reels(p)
@@ -575,11 +577,37 @@ def approve(slug: str):
         shutil.copy2(p.dir / "caption.md", dest / "caption.md")
     p.update(status="approved", finished_path=str(dest), approved_at=time.time())
     try:
+        _take_slot(p)                              # HO1: a new version goes out on the old one's day
         planner_state()                            # lands on the calendar right away
     except ScheduleError:
         pass                                       # the reel IS approved; the planner tab says what is wrong
     BUS.publish({"type": "planner"})
     return {"ok": True, "path": str(dest)}
+
+
+def _take_slot(reel: Project) -> None:
+    """An approved plot reel takes over the calendar slot its clip holds from before the clip was
+    made again (planner.hand_over HO1/HO2). The old video stays in Finished/, off the calendar."""
+    from .pipeline import current_slug
+    from .planner import hand_over
+    clip = current_slug(str(reel.state.get("plot_of") or ""))
+    if not clip:
+        return
+    with file_lock(SCHEDULE):
+        old = _entries()
+        entries = hand_over(old, clip, reel.slug)
+        if entries == old:
+            return
+        core.write_json(SCHEDULE, {"entries": entries})
+    Project(clip).update(approved_at=None, finished_path=None)
+
+
+def _held(st: dict) -> bool:
+    """Approved once, never unapproved or rejected, and its video is still in Finished/: the reel is
+    only being made again, so it keeps its calendar slot (planner SY2)."""
+    slug = st["slug"]
+    return bool(st.get("approved_at")) and st.get("status") not in ("approved", "rejected") \
+        and (FINISHED / slug / f"{slug}.mp4").is_file()
 
 
 @app.post("/api/projects/{slug}/unapprove")
@@ -813,13 +841,15 @@ def planner_state() -> dict:
     from . import publish
     from .planner import first_day, sync, window
     cfg = _planner_cfg()
-    approved = [p.state for p in Project.all()
-                if p.state.get("status") == "approved" and (FINISHED / p.slug / f"{p.slug}.mp4").is_file()]
+    states = [p.state for p in Project.all()]
+    held = {st["slug"] for st in states if _held(st)}
+    approved = [st for st in states
+                if st.get("status") == "approved" and (FINISHED / st["slug"] / f"{st['slug']}.mp4").is_file()]
     approved.sort(key=lambda st: _number(st.get("approved_at")) or _number(st.get("updated")))
     with file_lock(SCHEDULE):                                                      # P2
         old = _entries()
         entries = sync(old, [st["slug"] for st in approved], first_day(datetime.now(), cfg["post_time"]),
-                       cfg["per_day"], cfg["post_time"], cfg["platforms"])
+                       cfg["per_day"], cfg["post_time"], cfg["platforms"], held)
         if entries != old:
             core.write_json(SCHEDULE, {"entries": entries})
     info = {st["slug"]: st for st in approved}

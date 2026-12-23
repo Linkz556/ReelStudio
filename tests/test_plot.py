@@ -8,7 +8,7 @@ from app.pace_math import filler_indexes, flat_words, pieces_seconds, play_piece
 from app.plot_math import (GOALS, KINDS, STARTERS, add_to_middle, alike, as_line, clauses, clean_verdict,
                            cta_shortlist, distinct, fit_max, hook_candidates, normalize_plot, opening_hook,
                            place_hook, play_order, segment_ranges, stands_alone, trim_body_start, unused,
-                           weak_by_rule)
+                           to_render, weak_by_rule)
 from app.pace_math import norm_word
 from app.timing import is_good_opener
 
@@ -407,3 +407,11 @@ def test_weak_by_rule_and_clean_verdict_PL6():
     assert v == {"weak": True, "reason": "trails off", "suggested_line": "So that is why."}
     for junk in (None, [], "strong", {"payoff": 1}, {}):
         assert clean_verdict(junk)["weak"] is True                                   # unreadable never passes
+
+
+@given(st.lists(st.booleans(), max_size=6), st.integers(0, 4))
+def test_TR_to_render(weak, n):
+    ps = [{"id": i, "weak": w} for i, w in enumerate(weak)]
+    out = to_render(ps, n)
+    strong = [p["id"] for p in ps if not p["weak"]]
+    assert out == (strong if strong else [p["id"] for p in ps][:n])                 # TR1, TR2

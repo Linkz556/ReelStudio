@@ -498,6 +498,16 @@ def distinct(plots: Sequence[dict], length, limit: int = 3, max_shared: float = 
 
 # --------------------------------------------------------------------------- the ending
 
+def to_render(plots: Sequence[dict], weak_render: int = 2) -> list[int]:
+    """The ids of the plots that are rendered without being asked for, in the order given (best first).
+    Invariants:
+      TR1  every plot with a strong ending is rendered, and then no weak one
+      TR2  when every plot is weak the first `weak_render` are rendered, so a clip always gives
+           something to watch; the others are held (0: all are held)"""
+    strong = [p["id"] for p in plots if not p.get("weak")]
+    return strong or [p["id"] for p in plots][:max(0, int(weak_render))]
+
+
 def weak_by_rule(plot: dict, segments: Sequence[dict], min_len: float = 1.0) -> str | None:
     """The dangling-end rules (timing._dangling) as a reason, or None: a reel that ENDS on a
     question, an interjection or a fragment has a weak ending whatever the judge says (PL6)."""

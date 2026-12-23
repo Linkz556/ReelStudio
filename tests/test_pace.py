@@ -128,6 +128,19 @@ def test_fillers_are_never_heard_PC_B(pl):
             assert not inside or not mine
 
 
+def test_a_word_that_starts_on_a_cut_is_not_shown_a_frame_early_OW3():
+    """The cut is at output frame 13 of 24 fps = 0.541666 s; found by Hypothesis (rounded down before)."""
+    words = [{"w": "the", "s": 17.989, "e": 18.222, "seg": 1}, {"w": "um", "s": 19.422, "e": 19.48, "seg": 1},
+             {"w": "the", "s": 19.5, "e": 20.0, "seg": 1}]
+    for fps in (24, 30, 60):
+        pieces = play_pieces(words, [{"role": "middle", "i0": 0, "i1": 3}], {1}, 20.5)
+        frames = piece_frames(pieces, fps)
+        shots, shot_of = join_frames(frames)
+        clips = build_clips(shots)
+        for k, w in enumerate(out_words(pieces, frames, clips, shot_of, words, {1}, fps)):
+            assert frames[k][0] <= out_to_src(clips, int(w["s"] * fps + 1e-6)) < frames[k][1]
+
+
 @given(plan(), st.sampled_from([24, 30, 60]))
 def test_frames_clips_and_words_PF_JF_OW_TM(pl, fps):
     segs, dur, words, order, removed = pl

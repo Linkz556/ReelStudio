@@ -581,9 +581,9 @@ def test_api_stop_queued_and_everything_that_cannot_be_stopped(live):
     assert live.post(f"/api/projects/{b}/stop").status_code == 409
     assert live.post("/api/projects/nope/stop").status_code == 404
     assert live.post(f"/api/projects/{a}/stop").json()["status"] == "stopped"
+    s.script[a] = s.quick                        # before it is queued: the worker may start it at once
     for slug in (a, b):                          # a stopped project is not "busy": it can be run again
         assert live.post(f"/api/projects/{slug}/rerun", json={"step": "ingest"}).status_code == 200
-    s.script[a] = s.quick
     s.idle()
 
 

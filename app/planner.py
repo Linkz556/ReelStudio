@@ -9,12 +9,18 @@ day; the user can then drag them to any day that has not passed.
 Invariants
   FS1  first_day(now, t) is today while t has not passed yet today, otherwise tomorrow.
   SY1  after sync every approved slug has exactly one entry.
-  SY2  an entry whose reel is no longer approved is dropped - unless it was already posted.
+  SY2  an entry whose reel is no longer approved is dropped - unless it was already posted, or the
+       reel is held: approved once and now being made again (it keeps its day and its video).
+       A held reel without an entry gets none.
   SY3  entries that survive sync are unchanged (a manual move is never undone).
   SY4  a new entry lands on a day >= first.
   SY5  a new entry never makes a day hold more than per_day entries.
   SY6  new entries keep approval order: a later approval never lands on an earlier day.
   SY7  sync is idempotent.
+  HO1  hand_over puts a new reel in the entry of the reel it replaces: same day, time, platforms and
+       place in the list; every other entry is unchanged.
+  HO2  hand_over changes nothing when there is no such entry, when the new reel already has one,
+       or when any platform has posted it.
   MO1  move changes only the moved entry's day (and marks it manual).
   MO2  move refuses a day before today, an unknown slug, and a posted entry.
   MO3  move refuses a day past the planning horizon (today + AHEAD days).
@@ -34,6 +40,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import date, datetime, timedelta
+from typing import Collection
 
 PLATFORMS = ("instagram", "youtube", "x")
 CAL_START = date(2026, 12, 1)       # the calendar opens on December 2026
@@ -93,16 +100,17 @@ def first_day(now: datetime, post_time: str) -> date:
 
 
 def sync(entries: list[dict], approved: list[str], first: date, per_day: int = 1,
-         post_time: str = "18:00", platforms: list[str] | tuple = PLATFORMS) -> list[dict]:
+         post_time: str = "18:00", platforms: list[str] | tuple = PLATFORMS,
+         held: Collection[str] = ()) -> list[dict]:
     """Bring the schedule in line with the approved reels (SY1-SY7).
-    `approved` is in approval order (oldest first)."""
+    `approved` is in approval order (oldest first); `held` reels keep the entry they have."""
     per_day = max(1, int(per_day))
     ok = set(approved)
     kept, seen = [], set()
     for e in entries:
         if e["slug"] in seen:                                   # SY1: one entry per reel
             continue
-        if e["slug"] in ok or e.get("status") == "posted":      # SY2
+        if e["slug"] in ok or e["slug"] in held or e.get("status") == "posted":      # SY2
             kept.append(e)
             seen.add(e["slug"])
     load = Counter(e["day"] for e in kept)
@@ -118,6 +126,15 @@ def sync(entries: list[dict], approved: list[str], first: date, per_day: int = 1
         load[day.isoformat()] += 1
         seen.add(slug)
     return out
+
+
+def hand_over(entries: list[dict], old: str, new: str) -> list[dict]:
+    """HO1/HO2: the reel `new` takes the calendar slot of `old`, the reel it was made to replace."""
+    if any(e["slug"] == new for e in entries):
+        return entries
+    def posted(e):
+        return e.get("status") == "posted" or any(r.get("status") == "posted" for r in (e.get("results") or {}).values())
+    return [{**e, "slug": new} if e["slug"] == old and not posted(e) else e for e in entries]
 
 
 def window(today: date, start: date = CAL_START, ahead: int = AHEAD) -> tuple[date, date]:

@@ -316,6 +316,14 @@ def test_make_reels_skips_weak_plots_and_never_makes_one_twice(workspace):
     assert plots.reels_of(CLIP) == {0: f"{CLIP}-plot1"} and Project(CLIP).state["selected_plot"] == 0
 
 
+def test_when_every_plot_is_weak_the_best_two_are_rendered(workspace):                             # TR2
+    weak = [a_plot(n, 0, [0, 1], [1], weak=True) for n in range(3)]
+    clip = seed_clip(workspace, plan={"topic": "t", "cta": None, "plots": weak})
+    assert plots.make_reels(clip) == [f"{CLIP}-plot1", f"{CLIP}-plot2"]
+    assert plots.make_reels(clip) == []
+    assert [p["status"] for p in plots.clip_plots(CLIP)["plots"]] == ["queued", "queued", "held"]
+
+
 def test_a_reel_finds_its_clip_after_the_clip_was_renamed(workspace):
     clip = seed_clip(workspace)
     reel = seed_reel(workspace)
@@ -463,7 +471,7 @@ def test_plot_step_holds_a_weak_or_unjudged_ending_and_a_rule_can_make_it_weak(w
     junk = plan_with(workspace, monkeypatch, planner(reply, judge="???"), slug="2026-12-22_b")
     assert junk["plots"][0]["weak"] is True                                           # unreadable never passes
     clip = Project(CLIP)
-    assert plots.make_reels(clip, log=lambda m: None) == []                            # held: not rendered
+    assert plots.make_reels(clip, log=lambda m: None) == [f"{CLIP}-plot1"]             # TR2: the only plot, though weak
 
 
 def test_plot_step_falls_back_to_the_opening_sentence_when_no_hook_is_usable(workspace, monkeypatch):

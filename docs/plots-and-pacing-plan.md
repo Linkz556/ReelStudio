@@ -19,6 +19,9 @@ Planned with Opus. Backend: Fable. Front end: Opus.
 4. 45-90 s, as long as the idea needs.
 5. No real payoff: strongest closing thought, marked "weak ending", with a line the user could record.
    A weak-ending plot is NOT rendered automatically; the user gets a button to render it.
+   Changed by the user after the first test: when EVERY plot of a clip is weak, the best two are rendered.
+   A scheduled reel that is made again keeps its calendar slot and its approved video; the new version
+   takes the slot when it is approved.
 6. One goal per video: follow my journey / learn / try something.
    "Posting every day" CTA: only when said on camera - then it is always put in, after the payoff.
 7. Hands-off, but the plan (goal, hook, middle, ending) is visible in the app.

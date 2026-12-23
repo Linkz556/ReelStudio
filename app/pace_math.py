@@ -197,7 +197,9 @@ def out_words(pieces: Sequence[dict], frames: Sequence[Sequence[int]], clips: Se
                 e = min(max(w["e"] + shift, s), hi)
                 if out and s < out[-1]["s"]:
                     s = out[-1]["s"]
-                out.append({"w": w["w"], "s": round(s, 3), "e": round(max(e, min(s + 0.05, hi)), 3),
+                # up to the next ms, never down: a start on a cut would fall in the frame before it (OW3)
+                s = math.ceil(s * 1000 - 1e-6) / 1000
+                out.append({"w": w["w"], "s": s, "e": max(s, round(max(e, min(s + 0.05, hi)), 3)),
                             "seg": w["seg"], "part": role, "i": i})
     return out
 

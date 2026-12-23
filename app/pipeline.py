@@ -283,7 +283,7 @@ def _rename_by_topic(project: Project) -> Project:
     topic = str((read_json(step_path(project, "plot") / "plots.json") or {}).get("topic") or "").strip()
     if not topic:
         return project
-    if st.get("renamed_from") or plots.reels_of(project.slug):                 # RN1
+    if st.get("renamed_from") or st.get("approved_at") or plots.reels_of(project.slug):   # RN1; Finished/ and the calendar use this name
         project.update(title=topic)
         return project
     short = topic.split(":", 1)[1] if ":" in topic and len(topic.split(":", 1)[1].strip()) > 8 else topic

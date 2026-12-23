@@ -14,7 +14,8 @@ The model is asked small questions and every answer is checked (app/plot_math.py
   5. near duplicates are dropped (PL5): one good plot is better than three alike.
   6. the judge: hook, middle and ending text only -> payoff strong | weak, why, and a line the
      speaker could record. The dangling-end rules make an ending weak too.
-A weak-ending plot is kept and shown but NOT rendered (the user has a button for it).
+A weak-ending plot is kept and shown but NOT rendered (the user has a button for it) - unless every
+plot is weak: then the best two are (plot_math.to_render).
 This step ends the clip's own run: each plot that is not weak becomes a reel project
 (app/plots.py) that runs Pace & Cut .. Post Caption.
 Output: plots.json - {"topic", "cta", "plots": [...], "dropped": [...]}; editable.
@@ -27,11 +28,11 @@ from ..llm import chat_json
 from ..pace_math import filler_indexes, flat_words, pace_settings, pieces_seconds, play_pieces
 from ..plot_math import (GOALS, KINDS, add_to_middle, clean_verdict, cta_shortlist, distinct, fit_max,
                          hook_candidates, normalize_plot, opening_hook, place_hook, play_order,
-                         segment_ranges, trim_body_start, unused, weak_by_rule)
+                         segment_ranges, to_render, trim_body_start, unused, weak_by_rule)
 from ..timing import normalize_ids
 
 DEFAULTS = {"max": 3, "min_seconds": 45, "max_seconds": 90, "hook_min": 2.0, "hook_max": 5.0,
-            "preview_gap": 6.0, "max_shared": 0.7, "min_usable": 12.0}
+            "preview_gap": 6.0, "max_shared": 0.7, "min_usable": 12.0, "weak_render": 2}
 
 PLAN = """You plan short vertical videos (Reels) cut from ONE talking-head recording. A stranger decides in
 two seconds whether to keep watching, and a video that keeps them has a shape: HOOK -> MIDDLE -> ENDING.
@@ -374,9 +375,10 @@ def run(ctx) -> None:
     out_plots.sort(key=lambda p: p["weak"])              # the plots that are rendered come first, best first
     for n, p in enumerate(out_plots):
         p["id"] = n
+    render = to_render(out_plots, cfg.get("weak_render", 2))                                 # TR1, TR2
     for p in out_plots:
         ctx.log(f"── plot {p['id'] + 1}: {p['title']}  [{p['goal']}]  ~{p['seconds']:.0f}s  "
-                f"{'WEAK ENDING - held' if p['weak'] else 'strong ending'}")
+                f"{'strong ending' if not p['weak'] else 'WEAK ENDING - ' + ('rendered, no plot is strong' if p['id'] in render else 'held')}")
         ctx.log(f"   hook ({p['hook']['kind']}, {p['hook']['seconds']:.1f}s"
                 f"{', plays again in full later' if p['hook']['kind'] == 'preview' else ''}): {p['hook']['text']}")
         for m in p["middle"]:
@@ -386,7 +388,7 @@ def run(ctx) -> None:
             ctx.log(f"   call to action: {cta['text']}")
         ctx.log(f"   {'weak' if p['weak'] else 'strong'}: {p['weak_reason'] or p['strong_reason']}"
                 + (f" - a line to record: \"{p['suggested_line']}\"" if p["suggested_line"] else ""))
-        ctx.decide(f"plot {p['id'] + 1}: {p['title']}", "held (weak ending)" if p["weak"] else "rendered",
+        ctx.decide(f"plot {p['id'] + 1}: {p['title']}", "rendered" if p["id"] in render else "held (weak ending)",
                    p["why"] or "the model's plan", "PL1-PL7", goal=p["goal"], hook=p["hook"], middle=p["middle"],
                    ending=p["ending"], seconds=p["seconds"], cta=cta_ids)
 
@@ -394,6 +396,6 @@ def run(ctx) -> None:
     write_json(out, {"topic": topic or out_plots[0]["title"], "duration": dur, "cta": cta,
                      "note": "Edit a plot's middle / ending ids, then RE-RUN the plot's reel from Pace & Cut.",
                      "plots": out_plots, "dropped": dropped, "goals": list(GOALS)})
-    ctx.log(f"{len(out_plots)} plot(s): {sum(not p['weak'] for p in out_plots)} to render, "
-            f"{sum(p['weak'] for p in out_plots)} held for a weak ending")
+    ctx.log(f"{len(out_plots)} plot(s): {len(render)} to render, "
+            f"{len(out_plots) - len(render)} held for a weak ending")
     ctx.artifact(out, "plots (the plan of every reel)")

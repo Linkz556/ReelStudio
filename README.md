@@ -212,7 +212,7 @@ the llama.cpp server and models, and prints the fix for each problem.
 | 2 | Transcribe | WhisperX (selectable) | `transcript.json` (word timings), `transcript.txt` |
 | 3 | Find Clips | LLM | `split.json` — every recording long enough for two clips (2 x `split.min_raw`) is searched for separate topics: one clip per topic (55-150 s raw, up to 8 made, the rest listed in the GUI); a recording about one thing is one clip. Also finds the speaker's call to action ("I post every day") |
 | 4 | Reframe 9:16 | YuNet faces + voice-matched speaker tracking | `crop_track.json` (editable), `reframed.mp4` |
-| 5 | Plot | LLM | `plots.json` — up to 3 plans for the clip: goal, hook, middle, ending, call to action; strong or weak ending |
+| 5 | Plot | LLM | `plots.json` — up to 3 plans for the clip: goal, hook, middle, ending, call to action; strong or weak ending. Strong ones are rendered; when all are weak, the best two (`plots.weak_render`) |
 | 6 | Pace & Cut | – | `cuts.json` — the stretches one plot plays, every cut with its reason |
 | 7 | Assemble | – | `timeline.json` (frame-accurate) |
 | 8 | Overlay plan | LLM | `overlay_plan.json` (editable) — images, or **terminal** inserts that type real commands |

@@ -119,15 +119,18 @@ def make_reel(clip: Project, plot: dict) -> str:
 
 
 def make_reels(clip: Project, log=print) -> list[str]:
-    """One reel per plot that is not weak and has none yet (plan decision 8). A weak-ending plot
-    is not rendered automatically (decision 5). Returns the new slugs, best plot first."""
+    """One reel per plot that is to be rendered and has none yet (plot_math.to_render TR1, TR2: the
+    strong ones, or the best two when all are weak). The other weak-ending plots are held.
+    Returns the new slugs, best plot first."""
+    from .plot_math import to_render
     plan = load(clip)
+    render = to_render(plan.get("plots", []), (core.load_settings().get("plots") or {}).get("weak_render", 2))
     have = reels_of(clip.slug)
     made = []
     for p in plan.get("plots", []):
         if p.get("id") in have:
             continue
-        if p.get("weak"):
+        if p.get("id") not in render:
             log(f"plot {p['id'] + 1} '{p.get('title', '')}' has a weak ending - held, not rendered "
                 "(RENDER ANYWAY in the app makes it)")
             continue

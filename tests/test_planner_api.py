@@ -112,6 +112,34 @@ def test_unapprove_takes_it_off_the_calendar(client):
     assert e.value.status_code == 409
 
 
+def test_a_scheduled_reel_made_again_keeps_its_day_and_the_new_version_takes_it(client):
+    from app import pipeline, plots
+    client.approve("reel-a"); client.approve("reel-b")
+    day = (date.today() + timedelta(days=9)).isoformat()
+    client.planner_move(slug="reel-a", day=day)
+    before = client.planner()["entries"]
+    clip = core.Project("reel-a")
+    clip.update(kind="reel")
+    seen = lambda: client.planner()["entries"]                                # every look at the calendar syncs it
+    for status in ("queued", "running", "error", "stopped"):
+        clip.update(status=status)
+        assert seen() == before, status
+    pipeline.upgrade_legacy(clip)                                             # planned again: now a clip
+    clip.update(status="plotted")
+    assert seen() == before
+    new = [plots.make_reel(clip, {"id": n, "title": f"Plot {n + 1}"}) for n in (0, 1)]
+    for slug in new:
+        (core.PROJECTS / slug / "render").mkdir()
+        shutil.copy2(clip.dir / "render" / "reel-a.mp4", core.PROJECTS / slug / "render" / f"{slug}.mp4")
+        core.Project(slug).update(status="awaiting_review")
+    assert seen() == before                                                   # nothing changes before you approve
+    client.approve(new[1])
+    days = {e["slug"]: e["day"] for e in seen()}
+    assert days == {new[1]: day, "reel-b": before[1]["day"]}                  # HO1: same day, new video
+    assert (client.FINISHED / "reel-a" / "reel-a.mp4").exists()               # the old video is not deleted
+    assert client.finished_file(new[1], "video").path
+
+
 # ------------------------------------------------------------------ over HTTP, on the real app
 
 ME = "http://127.0.0.1:8765"

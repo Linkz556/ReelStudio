@@ -51,7 +51,8 @@ def _kept(order: Sequence[dict], removed: set[int], n: int) -> list[tuple[int, s
 
 
 def play_pieces(words: Sequence[dict], order: Sequence[dict], removed: set[int], duration: float,
-                keep_pause: float = 0.8, long_pause: float = 0.6, beat: float = 0.8) -> list[dict]:
+                keep_pause: float = 0.8, long_pause: float = 0.6, beat: float = 0.8,
+                guard: float = 0.04) -> list[dict]:
     """The stretches of source time a reel plays, in play order.
 
     removed: indexes of words that never play (fillers). keep_pause: a silence up to this long
@@ -66,9 +67,10 @@ def play_pieces(words: Sequence[dict], order: Sequence[dict], removed: set[int],
            i, i+1), play in that order and are at most keep_pause apart are in the same piece
       PA3  a silence longer than keep_pause between such neighbours is shortened: the two pieces
            leave long_pause of it (beat when the role changes), half on each side
-      PA4  a piece never reaches into a word it does not play: its padding ends where the
-           neighbouring word of the recording begins (a filler, or speech that was left out) -
-           unless that word overlaps a played word in the transcript itself
+      PA4  a piece never reaches into a word it does not play: its padding ends `guard` before
+           the neighbouring word of the recording (a filler, or speech that was left out), so
+           that rounding to whole frames does not let that word's first sound in - unless that
+           word overlaps a played word in the transcript itself
       PA5  every piece is inside [0, duration] and s < e
       PA6  what is added around a cut is at most beat / 2 per side
     """
@@ -79,11 +81,12 @@ def play_pieces(words: Sequence[dict], order: Sequence[dict], removed: set[int],
 
     def free_after(i: int, want: float) -> float:
         nxt = words[i + 1]["s"] if i + 1 < n else duration
-        return max(0.0, min(want, nxt - words[i]["e"], duration - words[i]["e"]))
+        room = nxt - words[i]["e"] - (guard if i + 1 < n else 0.0)
+        return max(0.0, min(want, room, duration - words[i]["e"]))
 
     def free_before(i: int, want: float) -> float:
         prv = words[i - 1]["e"] if i > 0 else 0.0
-        return max(0.0, min(want, words[i]["s"] - prv, words[i]["s"]))
+        return max(0.0, min(want, words[i]["s"] - prv - (guard if i > 0 else 0.0), words[i]["s"]))
 
     islands: list[dict] = []                       # {"words": [(i, role)], "lead", "tail"}
     for k, (i, role) in enumerate(seq):
@@ -102,8 +105,8 @@ def play_pieces(words: Sequence[dict], order: Sequence[dict], removed: set[int],
         if follows and not between:                                              # PA3: inside the silence
             tail = lead = min(target, gap) / 2
         elif follows:                                                            # fillers in between
-            tail = max(0.0, min(target / 2, words[pi + 1]["s"] - a["e"]))
-            lead = max(0.0, min(target / 2, b["s"] - words[i - 1]["e"]))
+            tail = max(0.0, min(target / 2, words[pi + 1]["s"] - a["e"] - guard))
+            lead = max(0.0, min(target / 2, b["s"] - words[i - 1]["e"] - guard))
         else:                                                                    # the play order jumps
             tail, lead = free_after(pi, target / 2), free_before(i, target / 2)
         islands[-1]["tail"] = tail

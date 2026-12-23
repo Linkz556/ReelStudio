@@ -98,6 +98,13 @@ def test_play_pieces_PA1_to_PA6(pl, keep_pause, long_pause, beat):
             assert p["s"] >= words[first - 1]["e"] - 1e-3
         if last + 1 < len(words) and words[last + 1]["s"] >= words[last]["e"]:
             assert p["e"] <= words[last + 1]["s"] + 1e-3
+        # ... and `guard` before it when that word is not the one this reel plays next / played last
+        nxt = [i for i, _, kk in occ if kk == k + 1][:1]
+        prv = [i for i, _, kk in occ if kk == k - 1][-1:]
+        if last + 1 < len(words) and nxt != [last + 1]:
+            assert p["e"] <= max(words[last]["e"], words[last + 1]["s"] - 0.04) + 1e-3
+        if first > 0 and prv != [first - 1]:
+            assert p["s"] >= min(words[first]["s"], words[first - 1]["e"] + 0.04) - 1e-3
         # inside a piece: only words that follow each other, no filler between
         for a, b in zip(mine, mine[1:]):
             assert b == a + 1

@@ -726,6 +726,7 @@ def test_GP6_keyboard_from_the_recording_to_another_plot_and_back(open_page, api
 
 @pytest.mark.parametrize("width", [390, 320])
 def test_GP6_on_a_phone_a_choice_is_on_the_screen_and_nothing_sticks_out(open_page, api, width):
+    api.plans[READY][0]["hook"]["kind"] = "preview"                                       # the longest note a hook has
     page = open_page(REC, width=width, height=780)
     seen = lambda s: page.evaluate("s => { const r = document.querySelector(s).getBoundingClientRect(); return r.top >= 60 && r.top < innerHeight; }", s)
     page.locator(".clip.made").first.wait_for()
@@ -739,8 +740,10 @@ def test_GP6_on_a_phone_a_choice_is_on_the_screen_and_nothing_sticks_out(open_pa
     order = page.evaluate("['#projHead', '#rvPlayer', '#rvPlots', '#pipeline'].map(s => document.querySelector(s).getBoundingClientRect().top)")
     assert order == sorted(order)                                                         # the review comes before 10 step cards
     size = page.evaluate("""() => ({scroll: document.documentElement.scrollWidth, view: innerWidth,
+        out: [...document.querySelectorAll('.plot *')].filter(e => e.getClientRects().length
+            && e.getBoundingClientRect().right > e.closest('.plot').getBoundingClientRect().right).map(e => e.textContent.slice(0, 40)),
         cut: [...document.querySelectorAll('.right *')].filter(e => e.getClientRects().length && e.getBoundingClientRect().right > innerWidth).map(e => e.className || e.tagName)})""")
-    assert size["scroll"] <= size["view"] and size["cut"] == [], size
+    assert size["scroll"] <= size["view"] and size["cut"] == [] and size["out"] == [], size
     page.get_by_role("button", name="RECORDINGS").tap()
     page.wait_for_timeout(300)
     assert seen("#recordings")

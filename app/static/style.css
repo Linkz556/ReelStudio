@@ -238,7 +238,7 @@ textarea { width: 100%; min-height: 170px; resize: vertical; font-size: 13px; li
 .plot dl { display: grid; grid-template-columns: 62px minmax(0, 1fr); gap: 6px 8px; margin: 10px 0 0; font-size: 13px; line-height: 1.4; }
 .plot dt { font-weight: 700; font-size: 11px; letter-spacing: 1px; color: var(--red-ink); padding-top: 2px; }
 .plot dd { margin: 0; }
-.plot dd small { color: var(--muted); white-space: nowrap; }
+.plot dd small { color: var(--muted); }
 .plot .same { color: var(--muted); }             /* the same in every plot: nothing to compare */
 .plot .goal.same { background: none; border: 2px solid var(--muted); padding: 0 4px; }
 .plot .note { margin: 8px 0 0; font-size: 12px; font-weight: 700; color: var(--red-ink); }

@@ -278,6 +278,7 @@ def test_place_hook_PL2_and_play_order_PO(pl, data):
     inside = max(0.0, words[c["i0"]]["s"] - words[first]["s"])
     if hook["kind"] == "preview":
         assert before(c["seg"]) + inside >= 6.0                                      # PL2b
+        assert c["seg"] not in plot["ending"]["ids"]                                 # PL2d
     if hook["mode"] == "opening":
         assert c["seg"] == plot["body"][0] and inside <= 3.0                         # PL2c
     full = {**plot, "hook": hook}
@@ -363,6 +364,7 @@ def test_alike_PL5_examples():
     assert not alike(a, _plot("learn", (7, 0, 5), [1, 2, 3, 6], [6]), length)        # other hook AND other ending
     assert alike(a, _plot("learn", (7, 0, 5), [1, 2, 3, 4], [4]), length)            # only the hook differs
     assert not alike(a, _plot("learn", (1, 0, 5), [1, 7, 8, 9, 4], [4]), length)     # under 70 % shared body
+    assert alike(a, _plot("try", (1, 0, 5), [1, 2, 3, 4, 5], [4, 5]), length)        # the endings share a sentence
 
 
 plot_st = st.builds(lambda goal, hs, body, n_end: _plot(goal, (hs, 0, 4), body, body[-n_end:]),

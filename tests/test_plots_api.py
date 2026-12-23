@@ -430,7 +430,7 @@ TALK = ["Running models locally is easier than you think.", "First you check how
 
 def plan_with(workspace, monkeypatch, chat, slug=CLIP):
     from app.steps import plot
-    clip = seed_clip(workspace, slug, plan={}, transcript=fake_transcript(30.0, TALK), status="running")
+    clip = seed_clip(workspace, slug, plan={}, transcript=fake_transcript(24.0, TALK), status="running")
     monkeypatch.setattr(plot, "chat_json", chat)
     plot.run(ctx_for(clip, "plot"))
     return json.loads((clip.dir / "steps" / "05_plot" / "plots.json").read_text())
@@ -485,3 +485,25 @@ def test_no_call_to_action_is_ever_invented(workspace, monkeypatch):
                                      "middle": [{"point": "m", "ids": [0, 1, 2]}], "ending": {"ids": [4]}}]}
     out = plan_with(workspace, monkeypatch, planner(reply, cta=False))                 # the model says: not one
     assert out["cta"] is None and out["plots"][0]["cta_ids"] == []
+
+
+def test_plot_step_uses_the_first_rule_found_line_that_fits_when_the_models_pick_does_not(workspace, monkeypatch):
+    reply = {"topic": "t", "plots": [{"title": "Easy", "goal": "learn", "hook": {"id": "H42", "kind": "claim"},
+                                     "middle": [{"point": "m", "ids": [1, 2]}], "ending": {"ids": [4]}}]}
+    chat = planner(reply)
+    monkeypatch.setattr(chat, "__defaults__", None, raising=False)
+    out = plan_with(workspace, monkeypatch, lambda m, s, u, **k: {"id": "H43"} if s.startswith("You planned a short video and picked") else chat(m, s, u, **k))
+    p = out["plots"][0]
+    assert p["hook"]["id"] == "H1" and p["hook"]["mode"] == "front" and p["hook"]["seg"] == 0 and 0 not in p["body"]
+
+
+def test_a_plot_too_short_to_be_a_video_is_dropped(workspace, monkeypatch):
+    from app.steps import plot
+    monkeypatch.setitem(plot.DEFAULTS, "min_usable", 14.0)
+    reply = {"topic": "t", "plots": [
+        {"title": "Whole", "goal": "learn", "hook": {"id": "H1", "kind": "claim"},
+         "middle": [{"point": "m", "ids": [0, 1, 2, 3]}], "ending": {"ids": [4]}},
+        {"title": "Stub", "goal": "try", "hook": {"id": "H1", "kind": "claim"}, "middle": [], "ending": {"ids": [3]}}]}
+    out = plan_with(workspace, monkeypatch, planner(reply))
+    assert [p["title"] for p in out["plots"]] == ["Whole"]
+    assert any(d["title"] == "Stub" and "usable" in d["reason"] for d in out["dropped"])

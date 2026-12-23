@@ -308,6 +308,8 @@ def place_hook(plot: dict, cand: dict | None, ranges: dict, words: Sequence[dict
            teaser is never repeated right after itself
       PL2c a line from the opening sentence is mode "opening" when at most max_skip seconds of
            that sentence come before it; later in that sentence it is a preview (PL2b) or refused
+      PL2d a preview is never taken from the ending: the payoff would be heard first and the
+           ending would only repeat the hook
       PH1  the hook keeps the candidate's words exactly (seg, i0, i1, text, seconds)
     """
     if cand is None:
@@ -324,6 +326,8 @@ def place_hook(plot: dict, cand: dict | None, ranges: dict, words: Sequence[dict
     inside = max(0.0, words[cand["i0"]]["s"] - words[first]["s"])
     if cand["seg"] == body[0] and inside <= max_skip:
         return {**base, "mode": "opening", "kind": question if kind == "preview" else kind}, ""
+    if cand["seg"] in plot["ending"]["ids"]:
+        return None, "it is the ending of this video: the ending would only repeat the hook"
     if seconds_before(cand["seg"]) + inside < min_repeat_gap:
         return None, f"its words would be heard again less than {min_repeat_gap:g}s into the reel"
     return {**base, "mode": "front", "kind": "preview"}, ""
@@ -458,10 +462,10 @@ def shared_body(a: dict, b: dict, length) -> float:
 def alike(a: dict, b: dict, length, max_shared: float = 0.7) -> bool:
     """PL5: two plots that would give (nearly) the same video.
     They are NOT alike when hook AND ending differ, or under max_shared of the body is shared,
-    or the goal differs AND the ending does. A goal is only a word on the plan: two plots that
+    or the goal differs AND the ending does. Two endings differ when they share no sentence. A goal is only a word on the plan: two plots that
     end the same way and share most of their body are the same video whatever goal is written
     on them, and whichever three seconds open them ("changing the hook barely changes the reel")."""
-    other_end = a["ending"]["ids"] != b["ending"]["ids"]
+    other_end = not set(a["ending"]["ids"]) & set(b["ending"]["ids"])
     if other_end and (not _same_hook(a, b) or a["goal"] != b["goal"]):
         return False
     return shared_body(a, b, length) >= max_shared

@@ -31,7 +31,7 @@ from ..plot_math import (GOALS, KINDS, add_to_middle, clean_verdict, cta_shortli
 from ..timing import normalize_ids
 
 DEFAULTS = {"max": 3, "min_seconds": 45, "max_seconds": 90, "hook_min": 2.0, "hook_max": 5.0,
-            "preview_gap": 6.0, "max_shared": 0.7}
+            "preview_gap": 6.0, "max_shared": 0.7, "min_usable": 12.0}
 
 PLAN = """You plan short vertical videos (Reels) cut from ONE talking-head recording. A stranger decides in
 two seconds whether to keep watching, and a video that keeps them has a shape: HOOK -> MIDDLE -> ENDING.
@@ -221,6 +221,7 @@ def run(ctx) -> None:
         return (hook, "") if ok else (None, f"a stranger would not understand it alone ({why or 'the model said no'})")
 
     plans: list[dict] = []
+    too_short: list[dict] = []
     for n, r in enumerate(raw[: cfg["max"] + 2]):
         label = f"plot {n + 1}"
         plot = normalize_plot(r, seg_ids, ban)                                               # PL3, PL7a, NP1
@@ -247,6 +248,12 @@ def run(ctx) -> None:
                     ctx.log(f"{label}: hook {second} cannot open it either ({problem2})")
             except Exception as e:
                 ctx.log(f"{label}: no second hook ({e})")
+        if hook is None:                                  # any other line the rules found, in recorded order
+            for c in cands:
+                hook, _ = try_hook(plot, c["id"])
+                if hook is not None:
+                    ctx.log(f"{label}: opens on hook {c['id']} instead, the first line that fits: \"{hook['text']}\"")
+                    break
         if hook is None:                                  # the reel opens on its first sentence
             plot = trim_body_start(plot, segs)                                               # TB1-TB3
             hook = opening_hook(plot, cands, ranges, words, removed, cfg["hook_min"], cfg["hook_max"])
@@ -300,7 +307,8 @@ def run(ctx) -> None:
                     add = normalize_ids(a.get("add", []) if isinstance(a, dict) else a, spare)
                     grown = fit_max(add_to_middle(plot, add, seg_ids), seconds, hi)          # AM1, FM1
                     if plot["hook"]["mode"] == "opening" and grown["body"][0] != plot["hook"]["seg"]:
-                        grown = plot                         # the opening sentence stays the opening
+                        grown = trim_body_start(grown, segs)  # a new first sentence: the reel opens on it
+                        grown["hook"] = opening_hook(grown, cands, ranges, words, removed, cfg["hook_min"], cfg["hook_max"])
                     if grown["hook"]["mode"] == "front" and grown["hook"]["seg"] in grown["body"] \
                             and grown["hook"]["kind"] != "preview":
                         grown = plot                         # PL2a: never add the hook's own sentence behind it
@@ -316,6 +324,12 @@ def run(ctx) -> None:
                 ctx.log(f"{label}: {note}")
         plot["seconds"] = round(seconds(plot), 1)
         plot["note"] = note
+        if plot["seconds"] < cfg["min_usable"]:
+            ctx.log(f"{label}: {plot['seconds']:.0f}s is no video - dropped")
+            audit.decision(label, "dropped", f"under {cfg['min_usable']:g}s after every correction", "PL4",
+                           seconds=plot["seconds"], body=plot["body"])
+            too_short.append({"title": plot["title"], "reason": f"only {plot['seconds']:.0f}s of it is usable"})
+            continue
         plans.append(plot)
         ctx.progress(0.4 + 0.3 * (n + 1) / max(len(raw), 1))
 
@@ -324,7 +338,7 @@ def run(ctx) -> None:
                            f"(topic: {topic or 'none'})")
 
     kept, twins = distinct(plans, length, cfg["max"], cfg["max_shared"])                     # PL5 (DI1-DI4)
-    dropped = []
+    dropped = list(too_short)
     for k, j in twins:
         ctx.log(f"plot '{plans[k]['title']}' is nearly the same video as '{plans[j]['title']}' - dropped")
         audit.decision(f"plot '{plans[k]['title']}'", "dropped", f"nearly the same video as '{plans[j]['title']}': "

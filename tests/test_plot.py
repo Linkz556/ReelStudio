@@ -365,6 +365,8 @@ def test_alike_PL5_examples():
     assert alike(a, _plot("learn", (7, 0, 5), [1, 2, 3, 4], [4]), length)            # only the hook differs
     assert not alike(a, _plot("learn", (1, 0, 5), [1, 7, 8, 9, 4], [4]), length)     # under 70 % shared body
     assert alike(a, _plot("try", (1, 0, 5), [1, 2, 3, 4, 5], [4, 5]), length)        # the endings share a sentence
+    assert alike(a, _plot("try", (1, 0, 5), [1, 2, 8, 9, 4], [4]), length)           # same hook, same ending, half the body
+    assert not alike(a, _plot("try", (7, 0, 5), [1, 2, 8, 9, 4], [4]), length)       # ... but not with another hook
 
 
 plot_st = st.builds(lambda goal, hs, body, n_end: _plot(goal, (hs, 0, 4), body, body[-n_end:]),

@@ -459,16 +459,22 @@ def shared_body(a: dict, b: dict, length) -> float:
     return sum(length(i) for i in sa & sb) / either if either > 0 else 1.0
 
 
+SAME_ENDS = 0.5            # PL5: body share that makes two plots with the same hook and ending one video
+
+
 def alike(a: dict, b: dict, length, max_shared: float = 0.7) -> bool:
     """PL5: two plots that would give (nearly) the same video.
     They are NOT alike when hook AND ending differ, or under max_shared of the body is shared,
-    or the goal differs AND the ending does. Two endings differ when they share no sentence. A goal is only a word on the plan: two plots that
-    end the same way and share most of their body are the same video whatever goal is written
-    on them, and whichever three seconds open them ("changing the hook barely changes the reel")."""
+    or the goal differs AND the ending does. Two endings differ when they share no sentence.
+    A goal is only a word on the plan: two plots that end the same way and share most of their
+    body are the same video whatever goal is written on them, and whichever three seconds open
+    them ("changing the hook barely changes the reel"). With the same hook AND the same ending,
+    half the body shared is enough (SAME_ENDS)."""
     other_end = not set(a["ending"]["ids"]) & set(b["ending"]["ids"])
     if other_end and (not _same_hook(a, b) or a["goal"] != b["goal"]):
         return False
-    return shared_body(a, b, length) >= max_shared
+    both = _same_hook(a, b) and not other_end
+    return shared_body(a, b, length) >= (min(max_shared, SAME_ENDS) if both else max_shared)
 
 
 def distinct(plots: Sequence[dict], length, limit: int = 3, max_shared: float = 0.7) -> tuple[list[dict], list[tuple[int, int]]]:

@@ -289,7 +289,7 @@ def run(ctx) -> None:
         elif secs < lo:
             spare = unused(plot, segs, ban)
             if spare and sum(length(i) for i in spare) >= 3:
-                ctx.log(f"{label}: {secs:.0f}s is under {lo:.0f}s and {sum(length(i) for i in spare):.0f}s of speech "
+                ctx.log(f"{label}: {secs:.1f}s is under {lo:.0f}s and {sum(length(i) for i in spare):.0f}s of speech "
                         "is not in it - asking whether any belongs")
                 try:
                     a = chat_json(ctx.model, TOO_SHORT,
@@ -345,7 +345,7 @@ def run(ctx) -> None:
             verdict = {"weak": True, "reason": f"the ending could not be judged ({e})", "suggested_line": None}
         weak = verdict["weak"] or rule is not None
         reason = rule if rule and not verdict["weak"] else verdict["reason"] if not rule else f"{rule}; {verdict['reason']}".strip("; ")
-        audit.decision(f"plot {n + 1} '{plot['title']}': payoff", "weak" if weak else "strong", reason,
+        audit.decision(f"plot '{plot['title']}': payoff", "weak" if weak else "strong", reason,
                        "PL6", by_rule=rule, judge=verdict, hook=plot["hook"]["text"], ending=ending_text)
         out_plots.append({
             "id": n, "title": plot["title"] or topic or f"Plot {n + 1}", "goal": plot["goal"], "why": plot["why"],
@@ -357,6 +357,9 @@ def run(ctx) -> None:
             "strong_reason": None if weak else reason})
         ctx.progress(0.7 + 0.3 * (n + 1) / len(kept))
 
+    out_plots.sort(key=lambda p: p["weak"])              # the plots that are rendered come first, best first
+    for n, p in enumerate(out_plots):
+        p["id"] = n
     for p in out_plots:
         ctx.log(f"── plot {p['id'] + 1}: {p['title']}  [{p['goal']}]  ~{p['seconds']:.0f}s  "
                 f"{'WEAK ENDING - held' if p['weak'] else 'strong ending'}")

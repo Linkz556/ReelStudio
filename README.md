@@ -5,8 +5,9 @@ everything in between runs locally and can be inspected and fixed.
 
 ```
 Inbox/      drop raw footage here (any aspect ratio, one topic per video)
-Projects/   one folder per video, renamed to <date>_<topic> after Clip & Cut:
-            <slug>.kdenlive (editable) + steps/ (every decision)
+Projects/   one folder per clip, renamed to <date>_<topic> once it is planned (steps/: every
+            decision), and one per rendered plot beside it: <clip>-plot1/ with its
+            <slug>.kdenlive (editable), render/ and steps/
 Finished/   approved reels: <slug>.mp4 + caption.md, ready to post manually
 ```
 
@@ -103,7 +104,7 @@ images and the vision check are only ever tested on a real GPU machine.
 ## Without an NVIDIA GPU (or with less than 16 GB)
 `./setup.sh` notices the missing GPU, installs CPU builds and skips ComfyUI + FLUX. Then, in the
 GUI (each step card has a model picker):
-- **Find Clips, Clip & Cut, Hooks, Overlay Plan, Post Caption:** pick a Claude model (needs
+- **Find Clips, Plot, Overlay Plan, Post Caption:** pick a Claude model (needs
   [Claude Code](https://claude.com/claude-code) installed and logged in: `claude` on your PATH) -
   or any llama.cpp model that fits your machine, including one on another computer
   (`{"llamacpp": {"base_url": "http://other-pc:8080"}}` in `config/settings.local.json`).
@@ -209,10 +210,10 @@ the llama.cpp server and models, and prints the fix for each problem.
 |---|------|-------|------|
 | 1 | Ingest | – | `normalized.mp4` (constant 30 fps), `probe.json` |
 | 2 | Transcribe | WhisperX (selectable) | `transcript.json` (word timings), `transcript.txt` |
-| 3 | Find Clips | LLM | only for inputs > 4 min: `split.json` — one child reel per topic (45-120 s raw, up to 8 auto-made, rest listed in the GUI) |
+| 3 | Find Clips | LLM | `split.json` — every recording long enough for two clips (2 x `split.min_raw`) is searched for separate topics: one clip per topic (55-150 s raw, up to 8 made, the rest listed in the GUI); a recording about one thing is one clip. Also finds the speaker's call to action ("I post every day") |
 | 4 | Reframe 9:16 | YuNet faces + voice-matched speaker tracking | `crop_track.json` (editable), `reframed.mp4` |
-| 5 | Clip & Cut | LLM | `cuts.json` — every cut with its reason |
-| 6 | Hooks | LLM | `hooks.json` — 3-5 options for the spoken opening line, pick in GUI (no on-screen hook card) |
+| 5 | Plot | LLM | `plots.json` — up to 3 plans for the clip: goal, hook, middle, ending, call to action; strong or weak ending |
+| 6 | Pace & Cut | – | `cuts.json` — the stretches one plot plays, every cut with its reason |
 | 7 | Assemble | – | `timeline.json` (frame-accurate) |
 | 8 | Overlay plan | LLM | `overlay_plan.json` (editable) — images, or **terminal** inserts that type real commands |
 | 9 | Overlays | FLUX.1-schnell / web | `cand/` + `candidates.json` (2-3 candidates per window) |
@@ -222,6 +223,30 @@ the llama.cpp server and models, and prints the fix for each problem.
 | 13 | Kdenlive | – | `<slug>.kdenlive` (animated overlays on V2/V3, captions on V4; still PNG / `.ass` fallback; a split = V1 cut + Transform) |
 | 14 | Render | melt | `render/<slug>.mp4` (rendered *from* the .kdenlive) |
 | 15 | Post caption | LLM | `caption.md` |
+
+**Recordings, clips and plots.** Steps 1-5 run once per *clip* (a recording about one topic is
+its own clip; a long one is split into several). Step 5 plans the clip as up to three **plots**
+- complete videos that differ noticeably - and steps 6-15 then run once per plot, each in its
+own project `<clip>-plotN` that reads the clip's footage, transcript and framing instead of
+copying them.
+- A plot is **hook → middle → ending → call to action**. The hook is 2-5 seconds taken word for
+  word from the recording; when it is a teaser of a later moment, that moment plays again in
+  full in its place. The middle keeps the recorded order. The ending is the payoff; the call to
+  action comes after it and only when you said one in the recording (it is never invented).
+- A judge reads hook, middle and ending. A plot whose ending does not deliver what the hook
+  raises is **held**: shown with the reason and a line you could record, but not rendered until
+  you press **RENDER ANYWAY**. **PLAN NEW PLOTS** plans the clip again; the reels of the old
+  plots move to `Projects/_old/` (nothing is deleted; refused while a plot is approved).
+- **Pace:** a pause of up to `cutting.max_pause` (0.8 s) is left alone - no cut. A longer one is
+  shortened to `cutting.pause_target` (0.6 s), `cutting.beat` (0.8 s) between hook, middle,
+  ending and call to action. Fillers are removed; a cut never lands inside a word. Overlays
+  are placed over cuts where they can be, and every join has a one-frame audio fade.
+- In the GUI the left column lists the **recordings**; a recording opens its clips, a clip its
+  plots with the player and the step cards of the plot you pick.
+- **Reels made before plots existed** stay exactly as they are: opening one changes nothing on
+  disk. Re-running one from *Overlay Plan* or later works in place. Re-running it from
+  *Assemble* or earlier plans it again as a clip: its old cut, hooks and edit move to
+  `steps/_old/`, the old render stays in `render/`.
 
 **Overlay check:** first rewrites any window title that doesn't match the words spoken at
 that moment, then the vision model looks at every candidate image and scores *title match*,
@@ -445,7 +470,8 @@ a separate program and keeps its own priority.)
 - **In Kdenlive:** "Open in Kdenlive" in the GUI → edit → render from Kdenlive, or save and
   re-run *Render* in ReelStudio (it renders the saved .kdenlive). Re-running any step
   **before** Render rebuilds the project and overwrites hand edits in Kdenlive.
-- **Override the AI:** edit `cuts.json` (`force_keep`, `llm_removed`, set `"locked": true`),
+- **Override the AI:** edit a plot's `middle` / `ending` ids in the clip's `plots.json` and
+  re-run its reel from *Pace & Cut*, or edit the reel's `cuts.json` (`force_keep`, `llm_removed`, set `"locked": true`),
   `crop_track.json` (`"locked": true`) or `overlay_plan.json`, then "Re-run from here" on
   the next step.
 
@@ -456,7 +482,8 @@ a separate program and keeps its own priority.)
 the keys you change, e.g. `{"target_seconds": 45, "captions": {"y": 1300}}`. Delete it to go
 back to the defaults.
 
-`target_seconds` (60), `cutting.max_pause`, filler list, overlay spacing (2-5 s), max
+`target_seconds` (60), `plots` (`max` 3 per clip, `min_seconds`-`max_seconds` 45-90, hook
+`hook_min`-`hook_max` 2-5 s), `cutting.max_pause` / `pause_target` / `beat`, filler list, overlay spacing (2-5 s), max
 full-screen cutaways, `keys.pexels` (optional free key for more photos), `llamacpp.base_url`
 (http://127.0.0.1:8080). To add a model: add a `[name]` section to models.ini (model + mmproj for vision)
 and restart `llama-server`.
@@ -471,8 +498,8 @@ and restart `llama-server`.
 - `motion`: `enabled` (animated clips on/off — off = still PNGs + `.ass` subtitles as before),
   `overlays`, `captions` (animate each part separately).
 - `insta360`: see *Insta360 footage* above. `gpu` and `llamacpp.home_model`: see *GPU first*.
-- `fps` (30), `server.port`, `comfyui.base_url` / `comfyui.autostart`, `split` (long videos:
-  `min_seconds` before a video is split, `max_clips`, clip length `min_raw`-`max_raw`).
+- `fps` (30), `server.port`, `comfyui.base_url` / `comfyui.autostart`, `split`
+  (`max_clips`, clip length `min_raw`-`max_raw`; a recording under 2 x `min_raw` is one clip).
 - `server.host` (127.0.0.1 = this computer only) and `server.allowed_hosts`. ReelStudio has no
   login, so it only answers its own page: requests from other websites, and requests that reach
   it under a host name it does not know, are refused. To use it from another device, set
@@ -503,6 +530,7 @@ folders. Parts that need a tool this machine lacks (melt, Chromium, bash) are sk
 | File | What it proves |
 |---|---|
 | `test_invariants.py`, `test_motion.py`, `test_speaker.py`, `test_split.py`, `test_overlay_*.py`, `test_layout_rules.py`, `test_diagram_fit.py`, `test_sweeps.py`, `test_audit.py`, `test_llm.py` | The timing / geometry / text **math**: every invariant in the docstrings, against hundreds of random inputs (Hypothesis). |
+| `test_plot.py`, `test_pace.py`, `test_plots_api.py` | **Plots and pacing**: every rule of a plot (hook lines, order, length, near duplicates, weak endings, the call to action) and of the cut (pauses kept, no cut inside a word, the teaser's words mapped twice) against random recordings; the Plot and Pace & Cut steps with a fake model; pick / render anyway / plan again through the API; and that looking at a reel made before plots existed changes no file. |
 | `test_server_api.py` | Every HTTP call the browser makes, on the real server: missing folders, bad input, path traversal, no desktop, no GPU, a broken settings file. |
 | `test_state_and_queue.py`, `test_settings.py` | Project files under concurrent writes; the job queue (one job at a time, no duplicates, renames); defaults + your local settings. |
 | `test_stop.py`, `test_gui_stop.py` (`-m browser`) | The **STOP** button (`app/cancel.py`, invariants C1-C5 and ST1-ST6): a stopped job's programs are gone within seconds even when they ignore SIGTERM, the next job starts, nothing stopped ever runs, half-made outputs are dropped and raw footage is not; any mix of submit and stop against a model of the queue; and in the browser, a real hour-long ingest stopped by clicking. |

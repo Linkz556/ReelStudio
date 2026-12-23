@@ -510,7 +510,9 @@ def run(ctx) -> None:
         fixes = {r.get("index"): r for r in reply.get("slots", []) if isinstance(r, dict)}
         for s in slots:
             f = fixes.get(s["index"])
-            if not f:
+            if not f:                                  # the model skipped this slot: its retries use what was planned
+                s["retry_query"] = (named_things(s["spoken"]) or [None])[0] or s.get("query") or s["title"].lower()
+                s["retry_prompt"] = s.get("prompt") or s["title"].lower()
                 continue
             new_title = short_title(f.get("title") or s["title"])               # ST1-ST4: whole words
             if is_echo(new_title, s["spoken"]):           # EC1-EC3: never swap in an echo

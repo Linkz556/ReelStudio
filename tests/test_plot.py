@@ -415,3 +415,23 @@ def test_TR_to_render(weak, n):
     out = to_render(ps, n)
     strong = [p["id"] for p in ps if not p["weak"]]
     assert out == (strong if strong else [p["id"] for p in ps][:n])                 # TR1, TR2
+
+
+def test_an_ending_said_before_the_story_does_not_throw_the_story_away_NP3():
+    raw = {"title": "Dirty data", "goal": "learn", "hook": {"id": "H1", "kind": "claim"},
+           "middle": [{"point": "dirty", "ids": [3, 4]}, {"point": "sandbox", "ids": [6, 7]}, {"point": "context", "ids": [9]}],
+           "ending": {"ids": [0, 1]}}
+    out = normalize_plot(raw, list(range(10)))
+    assert out["body"] == [0, 1, 3, 4, 6, 7, 9] and out["ending"]["ids"] == [9]
+    assert normalize_plot(out, list(range(10))) == out                               # NP2
+    raw["ending"] = {"ids": [7]}                                                     # one stray sentence after it: as before
+    raw["middle"] = [{"point": "dirty", "ids": [3, 4, 6]}, {"point": "context", "ids": [9]}]
+    assert normalize_plot(raw, list(range(10)))["body"] == [3, 4, 6, 7]
+
+
+@given(st.lists(st.integers(0, 14), max_size=10), st.lists(st.integers(0, 14), min_size=1, max_size=3))
+def test_NP3_never_keeps_less_than_half(mid, end):
+    out = normalize_plot({"middle": [{"point": "", "ids": mid}], "ending": {"ids": end}}, list(range(15)))
+    asked = set(mid) | set(end)
+    assert set(out["body"]) <= asked and 2 * len(out["body"]) >= len(asked)
+    assert out["body"] == sorted(out["body"]) and normalize_plot(out, list(range(15))) == out

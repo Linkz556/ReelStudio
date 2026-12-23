@@ -241,6 +241,8 @@ def normalize_plot(raw, seg_ids: Sequence[int], banned: Sequence[int] = ()) -> d
       PL7a no banned id is in the body
       NP1  goal is one of GOALS, hook kind one of KINDS, only ids of seg_ids, ending not empty
       NP2  idempotent: normalizing the result again changes nothing
+      NP3  an ending said before most of the middle is no ending (cutting there would throw the
+           story away): the last sentence of the middle ends the plot, and nothing is lost
     """
     if not isinstance(raw, dict):
         return None
@@ -260,6 +262,13 @@ def normalize_plot(raw, seg_ids: Sequence[int], banned: Sequence[int] = ()) -> d
         middle = [p for p in middle if p["ids"]]
     if not ending:
         return None
+    if not reason:
+        ids = [i for p in middle for i in p["ids"]]
+        late = sum(pos[i] > pos[ending[0]] for i in ids)
+        if late > len(ids) - late:                    # NP3: the "ending" was said first
+            last = max(ids, key=pos.get)
+            middle = _points([{"point": "", "ids": ending}] + middle, seg_ids, ban | {last})
+            ending = [last]
     if not reason:                                    # recorded order: nothing plays after the payoff began
         first = pos[ending[0]]
         middle = [{**p, "ids": [i for i in p["ids"] if pos[i] < first]} for p in middle]

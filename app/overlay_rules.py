@@ -221,8 +221,9 @@ def cover_cuts(spans, cuts, dur: float, lead: float = 0.15, reach: float = 0.6, 
     after it - the window is on screen while the picture jumps.
     spans: [(start, end)] of the planned overlays; cuts: output seconds where the picture jumps.
     Invariants:
-      CC1  same number of spans, same order; a start only moves earlier, an end only later,
-           each by less than reach + lead
+      CC1  same number of spans, same order; a start only moves earlier, by less than
+           reach + lead; an end moves later by less than reach + lead - or, for a span already
+           as long as it may be, earlier by no more than its start moved (it is shifted whole)
       CC2  no span gets shorter, and none longer than max(max_show, its old length)
       CC3  two spans that did not overlap still do not overlap (a start never crosses the
            previous end, an end never crosses the next start)
@@ -238,12 +239,13 @@ def cover_cuts(spans, cuts, dur: float, lead: float = 0.15, reach: float = 0.6, 
         prev_end = max([out[j][1] for j in order[:n] if out[j][1] <= s + 1e-9], default=None)
         c = next((c for c in cuts if c - lead < s <= c + reach), None)       # starts on / just after a cut
         if c is not None:
-            new = max(c - lead, min(first, s), s - room)
+            new = max(c - lead, min(first, s))
             if prev_end is not None:
                 new = max(new, prev_end)
             if new < s and c - new >= lead - 1e-9:
-                room -= s - new
-                s = new
+                shift = max(0.0, (s - new) - room)          # no room to grow: the whole span moves
+                room = max(0.0, room - (s - new))
+                s, e = new, e - shift
         nxt = min([out[j][0] for j in order[n + 1:] if out[j][0] >= e - 1e-9], default=None)
         c = next((c for c in cuts if c - reach <= e < c + lead), None)       # ends on / just before a cut
         if c is not None:

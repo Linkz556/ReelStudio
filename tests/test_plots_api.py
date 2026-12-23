@@ -162,7 +162,7 @@ def test_cover_cuts_CC1_to_CC5(spans, cuts, dur):
     out = cover_cuts(spans, cuts, dur, lead, reach, first, max_show)
     assert len(out) == len(spans)                                                     # CC1
     for (a, b), (x, y) in zip(spans, out):
-        assert x <= a + 0.006 and y >= b - 0.006 and a - x < reach + lead + 0.01 and y - b < reach + lead + 0.01
+        assert x <= a + 0.006 and y >= b - (a - x) - 0.011 and a - x < reach + lead + 0.01 and y - b < reach + lead + 0.01
         assert y - x >= (b - a) - 0.011 and y - x <= max(max_show, b - a) + 0.011     # CC2
         assert x >= min(first, a) - 0.006 and y <= max(dur - 0.2, b) + 0.006          # CC4
         near_start = [c for c in cuts if c - lead < a <= c + reach]
@@ -179,6 +179,7 @@ def test_cover_cuts_puts_the_window_over_the_jump():
     assert cover_cuts([(10.2, 13.0)], [10.0], 60) == [(9.85, 13.0)]       # starts just after a cut -> before it
     assert cover_cuts([(10.0, 12.8)], [13.0], 60) == [(10.0, 13.15)]      # ends just before a cut -> after it
     assert cover_cuts([(10.0, 13.0)], [11.5, 20.0], 60) == [(10.0, 13.0)]  # the cut is under it already
+    assert cover_cuts([(21.0, 25.0)], [20.67], 60) == [(20.52, 24.52)]    # as long as it may be: shifted whole
 
 
 @given(st.integers(3, 12), st.data())

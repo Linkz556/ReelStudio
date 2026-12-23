@@ -10,7 +10,7 @@ overlap in SOURCE time, never in output time, and every word and sentence is lis
 time it is heard (pace_math.out_words OW1-OW4, sentences SN1-SN3).
 """
 from ..core import read_json, write_json
-from ..pace_math import filler_indexes, flat_words, join_frames, out_words, pace_settings, pace_stats, sentences
+from ..pace_math import filler_indexes, flat_words, hand_cuts, join_frames, out_words, pace_settings, pace_stats, sentences
 from ..timing import build_clips
 
 PART_NAMES = {"hook": "hook", "middle": "middle", "ending": "ending", "cta": "call to action"}
@@ -21,7 +21,7 @@ def run(ctx) -> None:
     tr = read_json(ctx.out("transcribe") / "transcript.json")
     cuts = read_json(ctx.out("cut") / "cuts.json")
     words = flat_words(tr["segments"])
-    removed = filler_indexes(words, ctx.settings["cutting"]["fillers"])
+    removed = filler_indexes(words, ctx.settings["cutting"]["fillers"]) | {c["i"] for c in hand_cuts(cuts.get("cut_words"), words)}
     pieces, frames = cuts["pieces"], cuts["frames"]
     plot = cuts.get("plot") or {}
     hook = plot.get("hook") or {}

@@ -12,10 +12,12 @@ Output: cuts.json - order (word ranges), pieces (source seconds, play order), fr
 removed[] with a human-readable reason for the cut list in the app.
 To override the plot by hand: put segment ids in `llm_removed` ([{"id", "reason"}]) or
 `force_keep` ([ids]), set "locked": true and re-run from this step.
+To take single words out (a repeat, a false start): put them in `cut_words` ([{"i", "w"}], i = the
+word's number in the recording) and re-run from this step; no lock is needed.
 """
 from .. import plots
 from ..core import read_json, write_json
-from ..pace_math import (filler_indexes, flat_words, pace_settings, piece_frames, pieces_seconds, play_pieces,
+from ..pace_math import (filler_indexes, flat_words, hand_cuts, pace_settings, piece_frames, pieces_seconds, play_pieces,
                          stretched)
 from ..plot_math import add_to_middle, play_order, segment_ranges
 from ..timing import normalize_removals
@@ -37,6 +39,11 @@ def run(ctx) -> None:
 
     path = ctx.dir / "cuts.json"
     prev = read_json(path) or {}
+    cut_words = hand_cuts(prev.get("cut_words"), words)                                    # HC1, HC2
+    by_hand = {c["i"] for c in cut_words} - removed_words
+    removed_words = removed_words | by_hand
+    if by_hand:
+        ctx.log("words you cut by hand: " + " ".join(c["w"] for c in cut_words))
     llm_removed, force_keep = [], []
     if prev.get("locked"):
         llm_removed = normalize_removals(prev.get("llm_removed", []), seg_ids)
@@ -77,7 +84,8 @@ def run(ctx) -> None:
                         "reason": part or "not in this plot", "text": g["text"]})
     for i in sorted(played & removed_words):
         w = words[i]
-        removed.append({"start": w["s"], "end": w["e"], "kind": "filler", "reason": f"filler '{w['w']}'", "text": w["w"]})
+        removed.append({"start": w["s"], "end": w["e"], "kind": "filler",
+                        "reason": f"cut by hand '{w['w']}'" if i in by_hand else f"filler '{w['w']}'", "text": w["w"]})
     seq = [(i, b["role"]) for b in order for i in range(b["i0"], b["i1"]) if i not in removed_words]
     odd = stretched(words, [i for i, _ in seq])                                            # SW1
     if odd:
@@ -117,6 +125,7 @@ def run(ctx) -> None:
         "source_duration": round(dur, 3),
         "kept_duration": round(kept_len, 3),
         "llm_removed": llm_removed,
+        "cut_words": cut_words,
         "kept_ids": plot["body"] + cta_ids,
         "force_keep": sorted(force_keep),
         "order": order,

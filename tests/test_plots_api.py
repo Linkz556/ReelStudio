@@ -516,3 +516,26 @@ def test_a_plot_too_short_to_be_a_video_is_dropped(workspace, monkeypatch):
     out = plan_with(workspace, monkeypatch, planner(reply))
     assert [p["title"] for p in out["plots"]] == ["Whole"]
     assert any(d["title"] == "Stub" and "usable" in d["reason"] for d in out["dropped"])
+
+
+def test_words_cut_by_hand_are_gone_from_the_cut_and_the_captions_and_stay_gone(workspace):        # HC1
+    from app.steps import assemble, cut
+    seed_clip(workspace)
+    reel = seed_reel(workspace)
+    path = reel.dir / "steps" / "06_cut" / "cuts.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cut.run(ctx_for(reel, "cut"))
+    before = json.loads(path.read_text())
+    words = [w for g in fake_transcript(10.0)["segments"] for w in g["words"]]
+    i = before["order"][0]["i0"] + 1
+    path.write_text(json.dumps({**before, "cut_words": [{"i": i, "w": words[i]["w"]}, {"i": i + 1, "w": "not-that-word"},
+                                                        {"i": 9999, "w": "x"}, "junk"]}))
+    for _ in range(2):                                                    # a second run keeps the edit
+        cut.run(ctx_for(reel, "cut"))
+        out = json.loads(path.read_text())
+        assert out["cut_words"] == [{"i": i, "w": words[i]["w"]}]
+        assert out["kept_duration"] < before["kept_duration"]
+    (reel.dir / "steps" / "07_assemble").mkdir(exist_ok=True)
+    assemble.run(ctx_for(reel, "assemble"))
+    tl = json.loads((reel.dir / "steps" / "07_assemble" / "timeline.json").read_text())
+    assert i not in [w["i"] for w in tl["words"]] and i + 1 in [w["i"] for w in tl["words"]]

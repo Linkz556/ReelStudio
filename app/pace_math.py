@@ -45,6 +45,20 @@ def filler_indexes(words: Sequence[dict], fillers) -> set[int]:
     return {i for i, w in enumerate(words) if norm_word(w["w"]) in fill}
 
 
+def hand_cuts(raw, words: Sequence[dict]) -> list[dict]:
+    """cuts.json cut_words - single words the user wants out of this reel - brought into shape:
+    [{"i": index in the recording's words, "w": the word}].
+    Invariants: HC1 every entry names an existing word whose text is still `w` (after a new
+    transcript an old index is another word: it is ignored); HC2 sorted, no index twice."""
+    out = {}
+    for r in raw if isinstance(raw, list) else []:
+        i = r.get("i") if isinstance(r, dict) else None
+        if isinstance(i, int) and not isinstance(i, bool) and 0 <= i < len(words) \
+                and norm_word(str(r.get("w") or "")) == norm_word(words[i]["w"]):
+            out[i] = {"i": i, "w": words[i]["w"]}
+    return [out[i] for i in sorted(out)]
+
+
 def _kept(order: Sequence[dict], removed: set[int], n: int) -> list[tuple[int, str]]:
     return [(i, str(b.get("role") or "middle")) for b in order
             for i in range(max(0, int(b["i0"])), min(n, int(b["i1"]))) if i not in removed]

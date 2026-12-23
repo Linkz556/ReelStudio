@@ -77,15 +77,43 @@ def test_envelope_EN1_to_EN3(d, enter, exit_):
     assert a <= enter + EPS and b <= exit_ + EPS                                    # EN3
 
 
-@given(st.lists(st.sampled_from(["top", "top_left", "top_right", "mid_left", "mid_right", "full"]),
+@given(st.lists(st.sampled_from(["top", "top_left", "top_right", "mid_left", "mid_right", "full", "split"]),
                 max_size=30), st.integers(0, 1000))
 def test_pick_enters_PE1_to_PE3(layouts, seed):
     out = pick_enters(layouts, seed)
-    assert len(out) == len(layouts) and all(o in ENTER_STYLES + ["zoom"] for o in out)  # PE1
+    assert len(out) == len(layouts) and all(o in ENTER_STYLES + ["zoom", "panel"] for o in out)  # PE1
     for lay, o in zip(layouts, out):
         assert (o == "zoom") == (lay == "full")                                     # PE2
-    windows = [o for o in out if o != "zoom"]
+        assert (o == "panel") == (lay == "split")                                   # PE2: a split panel never flies in
+    windows = [o for o in out if o not in ("zoom", "panel")]
     assert all(a != b for a, b in zip(windows, windows[1:]))                        # PE3
+
+
+@given(st.floats(-100, 2000, allow_nan=False), st.floats(0, 400, allow_nan=False))
+def test_term_font_TF1(w, extra):
+    from app.motion_math import TERM_FONT, term_font
+    a, b = term_font(w, 26), term_font(w + extra, 26)
+    assert TERM_FONT[0] <= a <= b <= TERM_FONT[1]                                   # TF1: never under 32 px (TX1)
+    assert TERM_FONT[0] >= 32
+
+
+def test_split_item_is_opaque_from_first_to_last_frame():
+    """SP2: a split's panel neither enters nor leaves - no exit fade, the whole panel is captured,
+    and its title and body are those of the full-width panel."""
+    from app import graphics
+    from app.motion import body_box, overlay_item, window_box
+    o = {"index": 3, "start": 4.0, "end": 7.0, "layout": "split", "mode": "split", "rect": list(graphics.split_rect()),
+         "dy": 200, "kind": "web", "label": "CONTEXT ENGINE"}
+    it = overlay_item(o, "panel", "file:///x.png", 30, frames=90)
+    assert it["split"] and it["exit_d"] == 0.0 and it["type"] == "window"
+    assert it["rect"] == list(graphics.split_rect())
+    assert window_box(it) == (0, 0, graphics.W, graphics.SPLIT_H)
+    x, y, w, h = body_box(it["rect"])
+    assert y >= graphics.SPLIT_TOP + graphics.TITLE_H and y + h <= graphics.SPLIT_H and w == graphics.W - 2 * graphics.BORDER
+    term = overlay_item({**o, "kind": "terminal", "lines": [{"kind": "cmd", "text": "nvidia-smi"}]}, "panel", None, 30, 90)
+    assert term["type"] == "terminal" and term["split"] and term["font_px"] >= 32
+    full = overlay_item({**o, "layout": "full", "spec": {"type": "flow", "steps": ["A", "B"]}}, "zoom", "file:///x.png", 30, 90)
+    assert full["type"] == "full" and full["plain"] and not full["split"]
 
 
 # --------------------------------------------------------------------------- captions

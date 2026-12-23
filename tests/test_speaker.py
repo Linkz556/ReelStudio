@@ -474,3 +474,485 @@ def test_silence_baseline_finds_the_only_talker():
     from app.speaker import sentence_scores
     sc = sentence_scores(times, act, segs, speech)
     assert match_voices([0] * len(segs), sc) == {0: 0}
+
+
+# --------------------------------------------------------------------------- more than two people (2026-12-20)
+# match_voices tried every assignment (5+ faces: millions); it now solves the same problem with
+# the Hungarian method. MV-H: the old search, kept here word for word, is the oracle.
+
+import pytest  # noqa: E402
+
+def _match_voices_by_trying_everything(voice, seg_scores, min_share=0.5):
+    sc = voice_face_scores(voice, seg_scores, min_share)
+    voices = sorted({v for v, _ in sc})
+    people = sorted({p for _, p in sc})
+    if not voices:
+        return {}
+    best_total, best = 0.0, {}
+    for perm in set(_perms(people + [None] * len(voices), len(voices))):
+        total, pairs = 0.0, {}
+        for v, p in zip(voices, perm):
+            if p is None:
+                continue
+            x = sc.get((v, p))
+            if x is None or x <= 0:
+                break
+            total += x
+            pairs[v] = p
+        else:
+            if total > best_total + 1e-12 or (abs(total - best_total) <= 1e-12 and best and
+                                              sorted(pairs.items()) < sorted(best.items())):
+                best_total, best = total, pairs
+    return best
+
+
+# quarter steps: equal totals (ties) are common, so the tie-break is tested as well
+_tie_scores = st.dictionaries(st.integers(0, 4), st.integers(-8, 8).map(lambda k: k / 4), max_size=5)
+_any_scores = st.dictionaries(st.integers(0, 4), st.floats(-3, 3, allow_nan=False), max_size=5)
+
+
+@settings(max_examples=500, deadline=None)
+@given(st.lists(st.tuples(st.one_of(st.none(), st.integers(0, 3)), st.one_of(_tie_scores, _any_scores)), max_size=20),
+       st.sampled_from([0.0, 0.5]))
+def test_MV_H_the_hungarian_match_is_the_brute_force_match(rows, share):
+    voice, scores = [r[0] for r in rows], [r[1] for r in rows]
+    assert match_voices(voice, scores, share) == _match_voices_by_trying_everything(voice, scores, share)
+
+
+def test_MV6_equal_totals_give_the_first_assignment():
+    voice = [0, 0, 1, 1]
+    same = [{0: 1.0, 1: 1.0, 2: -2.0}] * 4                 # both voices fit persons 0 and 1 equally well
+    assert match_voices(voice, same) == _match_voices_by_trying_everything(voice, same)
+
+
+def test_ten_people_round_a_table_are_matched_at_once():
+    """Four voices among ten faces: trying everything would be 14 * 13 * 12 * 11 assignments per
+    call and far worse with more voices; each voice still gets the face that moves with it."""
+    import time as _time
+    people, owners = range(10), {0: 7, 1: 2, 2: 9, 3: 4}
+    voice = [v for v in owners for _ in range(5)]
+    scores = [{p: (1.0 if p == owners[v] else -0.1) for p in people} for v in voice]
+    t0 = _time.perf_counter()
+    assert match_voices(voice, scores) == owners
+    assert _time.perf_counter() - t0 < 1.0
+    voice12 = [v for v in range(8) for _ in range(3)]       # 8 voices, 12 faces: brute force is ~10^10 assignments
+    scores12 = [{p: (1.0 if p == v + 2 else 0.0) for p in range(12)} for v in voice12]
+    assert match_voices(voice12, scores12) == {v: v + 2 for v in range(8)}
+
+
+# 360 footage: x is the yaw as a fraction of the full turn and wraps (LT5, CP5, HC4)
+
+@given(frames_st, st.floats(0.01, 0.3))
+def test_link_tracks_LT1_to_LT3_on_a_circle(frames, max_jump):
+    ids = link_tracks(frames, max_jump, wrap=True)
+    assert [len(r) for r in ids] == [len(f) for f in frames]                        # LT1
+    seen = []
+    for row in ids:
+        assert len(set(row)) == len(row)                                            # LT2
+        for i in row:
+            if i not in seen:
+                seen.append(i)
+    assert seen == list(range(len(seen)))                                           # LT3
+
+
+@given(st.integers(1, 5), st.integers(2, 25), st.floats(0, 1, exclude_max=True), st.randoms(use_true_random=False))
+def test_link_tracks_LT5_a_face_crossing_the_seam_keeps_its_id(k, n, start, rnd):
+    """k people evenly round the camera, each jittering by less than the jump - wherever the seam is."""
+    frames = [[{"x": (start + p / k + rnd.uniform(-0.01, 0.01)) % 1.0, "y": 0.5 + rnd.uniform(-0.01, 0.01), "w": 0.03}
+               for p in range(k)] for _ in range(n)]
+    ids = link_tracks(frames, 0.03, wrap=True)
+    assert all(row == list(range(k)) for row in ids)                                # LT5 (LT4 on a circle)
+    if k == 1 and min(f[0]["x"] for f in frames) < 0.02 and max(f[0]["x"] for f in frames) > 0.98:
+        assert len({i for row in link_tracks(frames, 0.03) for i in row}) > 1       # a line would split them
+
+
+def _short(a: float, b: float) -> float:
+    return (b - a + 0.5) % 1.0 - 0.5
+
+
+@settings(max_examples=200)
+@given(st.lists(st.tuples(st.floats(0, 1, exclude_max=True), st.floats(0.2, 0.8), st.booleans(), st.integers(0, 1)),
+                min_size=1, max_size=40), st.floats(0, 0.05), st.floats(0.05, 1.0))
+def test_camera_path_CP5_takes_the_short_way_round(rows, deadzone, smooth):
+    """Two tracks; per sample the speaker's face position, whether it is visible, and who speaks."""
+    samples = [{"t": k / 6, "faces": [{"x": x, "y": y, "w": 0.05}] if vis else []} for k, (x, y, vis, _) in enumerate(rows)]
+    ids = [[spk] if vis else [] for (_, _, vis, spk) in rows]
+    speaker = [r[3] for r in rows]
+    out = camera_path(samples, ids, speaker, deadzone, smooth, wrap=True)
+    assert len(out) == len(samples) and all(0 <= p["x"] < 1 and 0 <= p["y"] <= 1 for p in out)   # CP1
+    prev = None
+    for k, (p, (x, y, vis, spk)) in enumerate(zip(out, rows)):
+        if prev is not None and not vis:
+            assert p["x"] == prev["x"] and p["y"] == prev["y"]                      # CP4
+        elif prev is not None and prev["speaker"] == spk and p["speaker"] == spk:
+            step, gap = _short(prev["x"], p["x"]), _short(prev["x"], x)
+            assert abs(step) <= abs(gap) * smooth + 1.01e-4                         # CP2 / SP6: along the short way
+            assert abs(step) <= 0.5 * smooth + 1.01e-4                              # never more than half a turn
+            if abs(step) > 1.01e-4:
+                assert step * gap > 0                                               # and towards the face
+        elif vis and p["speaker"] == spk:
+            assert abs(_short(p["x"], x)) <= 0.5e-4 + 1e-12 and abs(p["y"] - y) <= 0.5e-4 + 1e-12   # CP3: a cut
+        prev = p
+
+
+def test_camera_path_CP5_example_across_the_seam():
+    frames = [[{"x": 0.98, "y": 0.5, "w": 0.05}]] + [[{"x": 0.03, "y": 0.5, "w": 0.05}]] * 40
+    samples = [{"t": k / 6, "faces": f} for k, f in enumerate(frames)]
+    xs = [p["x"] for p in camera_path(samples, link_tracks(frames, wrap=True), [0] * 41, wrap=True)]
+    assert all(x >= 0.98 or x <= 0.03 for x in xs)                      # through 0, not through 0.5
+    assert xs[1] > 0.98 and abs(_short(xs[-1], 0.03)) <= 0.04 + 1e-4    # and it settles within the dead-zone of the face
+    flat = [p["x"] for p in camera_path(samples, [[0]] * 41, [0] * 41)]
+    assert any(0.1 < x < 0.9 for x in flat)                 # what a line does: pans back across the whole picture
+
+
+@given(st.lists(st.tuples(st.floats(0.01, 1), st.floats(0, 1, exclude_max=True), st.floats(0, 1), st.integers(0, 1)),
+                min_size=1, max_size=12), st.floats(-1, 14))
+def test_crop_at_HC4_on_a_circle(rows, t):
+    ts, acc = [], 0.0
+    for dt, *_ in rows:
+        acc += dt
+        ts.append(acc)
+    xs, ys, sp = [r[1] for r in rows], [r[2] for r in rows], [r[3] for r in rows]
+    x, y = crop_at(ts, xs, ys, sp, t, wrap=True)
+    assert 0 <= x < 1 or x == pytest.approx(1.0)
+    if t < ts[0] or t >= ts[-1]:
+        assert (x, y) == ((xs[0], ys[0]) if t < ts[0] else (xs[-1], ys[-1]))        # HC3
+        return
+    i = max(k for k in range(len(ts)) if ts[k] <= t)
+    if sp[i] != sp[i + 1]:
+        assert (x, y) == (xs[i], ys[i])                                             # HC1
+    else:
+        f = (t - ts[i]) / (ts[i + 1] - ts[i])
+        gap = _short(xs[i], xs[i + 1])
+        assert abs(_short(xs[i], x) - gap * f) < 1e-9                               # HC4: on the short arc
+        assert y == pytest.approx(ys[i] + (ys[i + 1] - ys[i]) * f)
+    assert crop_at(ts, xs, ys, sp, t) == crop_at(ts, xs, ys, sp, t, wrap=False)     # the default is the flat rule
+
+
+def test_crop_at_HC4_example():
+    assert crop_at([0, 1], [0.98, 0.02], [0.5, 0.5], [0, 0], 0.5, wrap=True)[0] == pytest.approx(0.0, abs=1e-9) \
+        or crop_at([0, 1], [0.98, 0.02], [0.5, 0.5], [0, 0], 0.5, wrap=True)[0] == pytest.approx(1.0, abs=1e-9)
+    assert crop_at([0, 1], [0.98, 0.02], [0.5, 0.5], [0, 0], 0.5)[0] == pytest.approx(0.5)
+
+
+@given(st.integers(2, 5), st.integers(5, 60), st.floats(-3, 3), st.integers(0, 2 ** 31))
+def test_link_tracks_LT5_a_handheld_camera_turning_keeps_every_identity(k, n, turn, seed):
+    """No stabilisation: when the hand turns the camera, EVERY face drifts round the circle together
+    (here up to 3 degrees a sample = 18 degrees a second), on top of each person's own small moves."""
+    import random
+    rnd = random.Random(seed)
+    frames, at = [], rnd.uniform(0, 360)
+    for _ in range(n):
+        at += turn + rnd.uniform(-0.5, 0.5)
+        frames.append([{"x": ((at + 360 * p / k + rnd.uniform(-1.5, 1.5)) % 360) / 360, "y": 0.45 + rnd.uniform(-0.005, 0.005),
+                        "w": 0.03} for p in range(k)])
+    assert link_tracks(frames, 12 / 360, wrap=True) == [list(range(k))] * n
+
+
+# --------------------------------------------------------------------------- 360: two placings, tracks that end, self-contrast, wide
+
+from app.speaker import SILENT, Linker, contrast_scores, own_voices, sentence_links, wide_people, zoom_at  # noqa: E402
+
+
+@given(st.lists(st.lists(st.tuples(face, face), max_size=4), max_size=40), st.floats(0.01, 0.3), st.booleans())
+def test_link_tracks_LT6_shape_and_numbering_with_two_placings(both, max_jump, wrap):
+    frames, also = [[a for a, _ in row] for row in both], [[b for _, b in row] for row in both]
+    ids = link_tracks(frames, max_jump, wrap, also=also)
+    assert [len(r) for r in ids] == [len(f) for f in frames]                       # LT1
+    assert all(len(r) == len(set(r)) for r in ids)                                  # LT2
+    order = []
+    for r in ids:
+        for i in r:
+            if i not in order:
+                order.append(i)
+    assert order == sorted(order) == list(range(len(order)))                        # LT3
+
+
+@given(st.integers(1, 4), st.integers(3, 50), st.integers(0, 2 ** 31), st.floats(-25, 25))
+def test_link_tracks_LT6_the_holder_keeps_their_place_in_the_picture_the_others_in_the_room(k, n, seed, swing):
+    """A hand that swings the camera up to 25 degrees between two samples: the person holding it
+    stays where they are in the PICTURE, everybody else where they are in the ROOM - each keeps
+    their id, which neither placing alone could do."""
+    import random
+    rnd = random.Random(seed)
+    picture, room = [], []
+    spots = [60.0 + 240.0 * p / k for p in range(k)]                # in the room, 60+ degrees apart, away from the holder
+    for j in range(n):
+        turned = swing * (j % 2) + rnd.uniform(-1, 1)               # the hand swings there and back
+        holder = rnd.uniform(-1, 1) % 360                           # in the picture: yaw ~0, always
+        yaws = [holder] + [(s + turned + rnd.uniform(-1, 1)) % 360 for s in spots]
+        picture.append([{"x": y / 360, "y": 0.22, "w": 0.03} for y in yaws])
+        room.append([{"x": ((y - turned) % 360) / 360, "y": 0.22, "w": 0.03} for y in yaws])
+    assert link_tracks(picture, 12 / 360, True, also=room) == [list(range(k + 1))] * n
+    if abs(swing) > 14 and n > 3:                                   # ... and one placing alone loses somebody
+        assert link_tracks(picture, 12 / 360, True) != [list(range(k + 1))] * n or \
+            link_tracks(room, 12 / 360, True) != [list(range(k + 1))] * n
+
+
+def test_link_tracks_LT6_a_face_seen_once_long_ago_does_not_take_over_a_person():
+    """Seen on a real shoot: a pattern "detected" as a face for one sample, 4 degrees from a man who
+    later stepped there. The fresh track (the man) is served before the stale one."""
+    man = lambda yaw: {"x": yaw / 360, "y": 0.25, "w": 0.03}
+    frames = [[man(100)], [man(100), man(108)]] + [[man(100)]] * 10 + [[man(102)], [man(105)], [man(108)], [man(111)]]
+    ids = link_tracks(frames, 12 / 360, True, also=frames)
+    assert ids[1] == [0, 1] and all(row == [0] for row in ids[2:])
+
+
+@given(frames_st, st.floats(0.01, 0.3), st.booleans())
+def test_link_tracks_without_a_second_placing_is_the_old_rule(frames, max_jump, wrap):
+    assert link_tracks(frames, max_jump, wrap) == link_tracks(frames, max_jump, wrap, also=None)
+
+
+_both = st.lists(st.lists(st.tuples(face, face), max_size=4), max_size=40)
+
+
+@given(_both, st.floats(0.01, 0.3), st.one_of(st.none(), st.integers(0, 8)), st.lists(st.integers(0, 40), max_size=4))
+def test_link_tracks_LT7_LT8_tracks_end_when_unseen_too_long_and_where_the_footage_jumps(both, max_jump, expire, fresh):
+    frames, also = [[a for a, _ in row] for row in both], [[b for _, b in row] for row in both]
+    ids = link_tracks(frames, max_jump, True, also=also, expire=expire, fresh=fresh)
+    assert [len(r) for r in ids] == [len(f) for f in frames]                       # LT1
+    assert all(len(r) == len(set(r)) for r in ids)                                  # LT2
+    order = [i for r in ids for i in r]
+    first = list(dict.fromkeys(order))
+    assert first == list(range(len(first)))                                         # LT3
+    seen_at: dict[int, list[int]] = {}
+    for k, r in enumerate(ids):
+        for i in r:
+            seen_at.setdefault(i, []).append(k)
+    for i, ks in seen_at.items():
+        if expire is not None:
+            assert all(b - a <= expire for a, b in zip(ks, ks[1:]))                 # LT7: never back after a long gap
+        for cut in fresh:
+            assert not (ks[0] < cut <= ks[-1])                                      # LT8: no id on both sides of a jump
+
+
+@given(_both, st.floats(0.01, 0.3))
+def test_link_tracks_LT7_LT8_off_is_the_rule_as_it_was(both, max_jump):
+    frames, also = [[a for a, _ in row] for row in both], [[b for _, b in row] for row in both]
+    assert link_tracks(frames, max_jump, True, also=also, expire=None, fresh=()) == link_tracks(frames, max_jump, True, also=also)
+    assert link_tracks(frames, max_jump, True, also=also, expire=10 ** 6) == link_tracks(frames, max_jump, True, also=also)
+
+
+@given(_both, st.floats(0.01, 0.3), st.one_of(st.none(), st.integers(0, 8)), st.lists(st.integers(0, 40), max_size=4))
+def test_linker_one_sample_at_a_time_is_link_tracks(both, max_jump, expire, fresh):
+    """The stream and the list give the same ids - and a piece that starts afresh is tracked as
+    if the footage before it had never been (only the numbering goes on)."""
+    frames, also = [[a for a, _ in row] for row in both], [[b for _, b in row] for row in both]
+    linker, out = Linker(max_jump, True, expire), []
+    for k, (a, b) in enumerate(zip(frames, also)):
+        if k in fresh:
+            linker.fresh()
+        out.append(linker.step(a, b))
+    assert out == link_tracks(frames, max_jump, True, also=also, expire=expire, fresh=fresh)
+    cuts = sorted(c for c in set(fresh) if 0 < c < len(frames))
+    if cuts:
+        c = cuts[-1]
+        alone = link_tracks(frames[c:], max_jump, True, also=also[c:], expire=expire)
+        base = min((i for r in out[c:] for i in r), default=0)
+        assert [[i - base for i in r] for r in out[c:]] == alone                    # LT8: nothing carries over
+
+
+def test_link_tracks_LT7_whoever_stands_where_somebody_stood_a_minute_ago_is_somebody_else():
+    man = lambda yaw: {"x": yaw / 360, "y": 0.25, "w": 0.03}
+    frames = [[man(100)]] * 5 + [[]] * 20 + [[man(101)]] * 5
+    assert link_tracks(frames, 12 / 360, True, also=frames)[-1] == [0]              # never-ending tracks: "the same"
+    assert link_tracks(frames, 12 / 360, True, also=frames, expire=6)[-1] == [1]
+    blink = [[man(100)]] * 5 + [[]] * 5 + [[man(101)]] * 5                          # gone for a second: still them
+    assert link_tracks(blink, 12 / 360, True, also=blink, expire=6)[-1] == [0]
+
+
+# speaker.contrast_scores: each person against themselves
+
+_state = st.one_of(st.none(), st.just(SILENT), st.integers(0, 2))
+_obs = st.dictionaries(st.integers(0, 4), st.lists(st.tuples(_state, st.integers(0, 6), st.floats(0, 50, allow_nan=False)),
+                                                    max_size=60), max_size=4)
+
+
+@given(_obs, st.integers(1, 12), st.integers(1, 3))
+def test_contrast_scores_CS1_only_with_enough_on_both_sides_and_enough_sentences(obs, min_n, min_sentences):
+    scores = contrast_scores(obs, min_n, min_sentences)
+    for (v, p), x in scores.items():
+        rows = [r for r in obs[p] if r[0] is not None]
+        mine = [r for r in rows if r[0] == v]
+        assert len(mine) >= min_n and len(rows) - len(mine) >= min_n
+        per: dict = {}
+        for r in mine:
+            per[r[1]] = per.get(r[1], 0) + 1
+        assert sum(1 for n in per.values() if n >= 3) >= min_sentences
+        assert v != SILENT and x == x
+
+
+@given(_obs, st.floats(0.1, 10), st.floats(-20, 20), st.integers(0, 4), st.data())
+def test_contrast_scores_CS2_own_scale_and_other_people_do_not_matter(obs, a, b, p, data):
+    before = contrast_scores(obs, 4, 1)
+    scaled = {**obs, p: [(s, n, a * x + b) for s, n, x in obs.get(p, [])]}
+    after = contrast_scores(scaled, 4, 1)
+    for key, x in before.items():
+        if key[1] != p:
+            assert after[key] == x                                                  # somebody else changed: nothing
+        elif key in after:                                                          # (a spread of ~0 gives no score)
+            assert after[key] == pytest.approx(x, abs=1e-6)
+    other = {**obs, p: data.draw(_obs.filter(lambda o: True)).get(0, [])}
+    assert {k: x for k, x in contrast_scores(other, 4, 1).items() if k[1] != p} == {k: x for k, x in before.items() if k[1] != p}
+
+
+@given(st.lists(st.floats(10, 20), min_size=6, max_size=30), st.lists(st.floats(0, 5), min_size=6, max_size=30),
+       st.lists(st.floats(0, 50), max_size=10))
+def test_contrast_scores_CS3_CS4_sign_and_the_unknown_voice(talking, quiet, unknown):
+    rows = [(0, k % 2, x) for k, x in enumerate(talking)] + [(SILENT, None, x) for x in quiet]
+    up = contrast_scores({7: rows}, 6, 2)
+    assert up[(0, 7)] > 0                                                           # CS3
+    down = contrast_scores({7: [(0, n, -x) if s == 0 else (s, n, -x) for s, n, x in rows]}, 6, 2)
+    assert down[(0, 7)] < 0
+    assert contrast_scores({7: rows + [(None, 9, x) for x in unknown]}, 6, 2) == up  # CS4
+
+
+def test_contrast_scores_one_laugh_names_nobody():
+    """A listener who laughs through ONE long sentence moves like a talker - in one sentence."""
+    laugh = [(1, 0, 9.0)] * 30 + [(SILENT, None, 1.0)] * 30
+    assert contrast_scores({0: laugh}, 18, 3) == {}
+    talks = [(1, k // 10, 9.0) for k in range(30)] + [(SILENT, None, 1.0)] * 30
+    assert contrast_scores({0: talks}, 18, 3)[(1, 0)] > 1.5
+
+
+# speaker.sentence_links: a face only when it is clear, and nobody else could be the one
+
+_vf = st.dictionaries(st.tuples(st.integers(0, 3), st.integers(0, 5)), st.floats(-3, 3, allow_nan=False), max_size=14)
+_sentences = st.lists(st.tuples(st.one_of(st.none(), st.integers(0, 3)), st.lists(st.integers(0, 6), max_size=5)), max_size=12)
+
+
+@given(_vf, _sentences, st.floats(0, 1.5), st.floats(0, 1.5))
+def test_sentence_links_SL1_SL2_SL5(scores, sentences, min_score, margin):
+    voices, present = [v for v, _ in sentences], [p for _, p in sentences]
+    out = sentence_links(voices, present, scores, min_score, margin)
+    own = own_voices(scores, min_score)
+    assert len(out) == len(sentences)
+    for who, v, people in zip(out, voices, present):
+        if who is None:
+            continue
+        assert v is not None and who in people                                      # SL5, SL1
+        assert scores[(v, who)] >= min_score and own[who] == v
+        for q in set(people) - {who}:                                               # SL2
+            if (v, q) in scores:
+                assert scores[(v, who)] - scores[(v, q)] >= margin
+            else:
+                assert q in own and own[q] != v
+    faces: dict[int, set] = {}
+    for who, v in zip(out, voices):
+        if who is not None:
+            faces.setdefault(who, set()).add(v)
+    assert all(len(vs) == 1 for vs in faces.values())                               # SL1: one voice per person
+
+
+@given(_vf, _sentences, st.floats(0, 1.5), st.floats(0, 1.5), st.data())
+def test_sentence_links_SL3_an_unknown_person_unlinks_and_taking_someone_else_away_never_does(scores, sentences, min_score, margin, data):
+    voices, present = [v for v, _ in sentences], [p for _, p in sentences]
+    out = sentence_links(voices, present, scores, min_score, margin)
+    stranger = 99                                                                   # nothing is known about them
+    assert sentence_links(voices, [p + [stranger] for p in present], scores, min_score, margin) == [None] * len(out)
+    for i, who in enumerate(out):
+        if who is not None and len(set(present[i])) > 1:
+            gone = data.draw(st.sampled_from(sorted(set(present[i]) - {who})))
+            fewer = [q for q in present[i] if q != gone]
+            assert sentence_links([voices[i]], [fewer], scores, min_score, margin) == [who]
+
+
+@given(_vf, _sentences, st.floats(0, 1.5), st.floats(0, 1.5), st.data())
+def test_sentence_links_SL4_a_part_of_the_sentences_gets_a_part_of_the_answers(scores, sentences, min_score, margin, data):
+    """What a clip is handed: the recording's answers for its sentences - not a new decision."""
+    voices, present = [v for v, _ in sentences], [p for _, p in sentences]
+    out = sentence_links(voices, present, scores, min_score, margin)
+    keep = data.draw(st.lists(st.integers(0, max(len(sentences) - 1, 0)), max_size=8)) if sentences else []
+    assert sentence_links([voices[i] for i in keep], [present[i] for i in keep], scores, min_score, margin) == [out[i] for i in keep]
+
+
+def test_sentence_links_examples_from_the_real_shoot():
+    # voice 1 = the presenter (track 0, mouth +0.62), voice 0 = the man holding the camera (track 2)
+    scores = {(1, 0): 0.62, (0, 0): -0.4, (0, 2): 0.71, (1, 2): -0.55}
+    assert sentence_links([1, 0], [[0, 2], [0, 2]], scores) == [0, 2]
+    # a bystander in the picture who was never measured (always in profile): he could be the one
+    assert sentence_links([1], [[0, 2, 5]], scores) == [None]
+    # ... but one who clearly answers to another voice is known not to be
+    assert sentence_links([1], [[0, 2, 5]], {**scores, (2, 5): 0.5}) == [0]
+    # the holder grins through two of the bystander's sentences: his score for that voice is his best
+    # one for no voice, so it is not "his" - and he is not shown for it
+    grin = {(2, 2): 0.45, (0, 2): 0.71}
+    assert sentence_links([2], [[2]], grin) == [None] and sentence_links([0], [[2]], grin) == [2]
+    assert sentence_links([None], [[0]], scores) == [None] and sentence_links([1], [[]], scores) == [None]
+    assert sentence_links([1], [[0, 3]], {(1, 0): 0.62, (1, 3): 0.4}) == [None]     # within the margin
+
+
+@given(_vf, st.one_of(st.none(), st.integers(0, 3)), st.lists(st.integers(0, 6), max_size=6), st.integers(1, 3),
+       st.lists(st.integers(0, 6), max_size=3))
+def test_wide_people_WP1_to_WP3(scores, voice, people, k, not_them):
+    wide = wide_people(voice, people, scores, k, not_them)
+    assert len(set(wide)) == len(wide) <= k and set(wide) <= set(people)            # WP1
+    assert not set(wide) & set(not_them)                                            # WP2
+    left = set(people) - set(wide) - set(not_them)
+    if voice is None:
+        assert wide == sorted(set(people) - set(not_them))[:k]                      # anybody's voice: whoever is there
+    else:
+        assert all(scores.get((voice, q), 0.0) <= min(scores.get((voice, p), 0.0) for p in wide) for q in left)   # WP3
+    assert not left or len(wide) == k
+
+
+_zoom = st.lists(st.tuples(st.floats(0.05, 2), st.floats(30, 150), st.one_of(st.none(), st.integers(-2, 2))), min_size=1, max_size=20)
+
+
+@given(_zoom, st.floats(-1, 45))
+def test_zoom_at_ZA1_to_ZA3(rows, t):
+    ts, acc = [], 0.0
+    for dt, _, _ in rows:
+        acc += dt
+        ts.append(acc)
+    vs, shots = [r[1] for r in rows], [r[2] for r in rows]
+    v = zoom_at(ts, vs, shots, t)
+    if t < ts[0]:
+        assert v == vs[0]                                                           # ZA3
+    elif t >= ts[-1]:
+        assert v == vs[-1]                                                          # ZA3
+    else:
+        i = max(k for k in range(len(ts)) if ts[k] <= t)
+        if shots[i] != shots[i + 1]:
+            assert v == vs[i]                                                       # ZA1: a cut, the old value until it
+        else:
+            assert v == pytest.approx(vs[i] + (vs[i + 1] - vs[i]) * (t - ts[i]) / (ts[i + 1] - ts[i]))   # ZA2
+    assert min(vs) - 1e-9 <= v <= max(vs) + 1e-9
+    assert zoom_at([], [], [], t) == 0.0
+
+
+@given(_zoom, st.floats(-1, 45))
+def test_zoom_at_cuts_exactly_where_crop_at_cuts(rows, t):
+    """The field of view and the position of a shot change at the same instant: with the value
+    as x, crop_at and zoom_at agree."""
+    ts, acc = [], 0.0
+    for dt, _, _ in rows:
+        acc += dt
+        ts.append(acc)
+    vs, shots = [r[1] for r in rows], [r[2] for r in rows]
+    assert zoom_at(ts, vs, shots, t) == pytest.approx(crop_at(ts, vs, vs, shots, t)[0])
+
+
+@given(_act_s, st.floats(0.05, 3), st.integers(1, 6))
+def test_normalize_by_silence_NS5_a_floor_under_the_spread(rows, floor, min_n):
+    """With a floor, nobody's score is larger than their distance from their own middle divided by
+    the floor: people who hardly move stay near 0 however quiet the video is."""
+    activity, speech = [r[0] for r in rows], [r[1] for r in rows]
+    z = normalize_by_silence(activity, speech, min_n, floor)
+    assert [set(a) for a in z] == [set(a) for a in activity]                        # NS1
+    for a, zz in zip(activity, z):
+        for p in a:
+            vs = [x[p] for x in activity if p in x]
+            assert abs(zz[p]) <= (max(vs) - min(vs)) / floor + 1e-9                 # NS5
+    assert normalize_by_silence(activity, speech, min_n, 0.0) == normalize_by_silence(activity, speech, min_n)   # floor 0: as before
+
+
+def test_normalize_by_silence_NS5_two_frozen_people_are_both_nobody():
+    """Compression noise of 0.01-0.02 on two people who do not move: without a floor one of them
+    "wins" by several standard deviations; with it both stay near 0."""
+    import random
+    rnd = random.Random(3)
+    activity = [{0: 0.02 + rnd.uniform(-0.01, 0.01), 1: 0.02 + rnd.uniform(-0.01, 0.01)} for _ in range(60)]
+    speech = [k % 12 >= 3 for k in range(60)]
+    assert max(abs(x) for a in normalize_by_silence(activity, speech) for x in a.values()) > 1.5
+    assert max(abs(x) for a in normalize_by_silence(activity, speech, floor=0.2) for x in a.values()) < 0.11

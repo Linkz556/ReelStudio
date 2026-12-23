@@ -124,6 +124,14 @@ def test_process_inbox_queues_the_videos(install):
     assert r.returncode == 0 and "queued 1 video(s)" in r.stdout
 
 
+def test_process_inbox_queues_an_insta360_recording_once(install):
+    (install.home / "Inbox").mkdir()
+    for name in ("a.mp4", "VID_20261220_143000_00_001.insv", "LRV_20261220_143000_01_001.lrv"):
+        (install.home / "Inbox" / name).write_bytes(b"not really a video")
+    r = install.run("start", "--no-browser", "--process-inbox")
+    assert r.returncode == 0 and "queued 2 video(s)" in r.stdout        # the .insv and its .lrv are one video
+
+
 def test_terminate_stops_a_stubborn_process():
     code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)" \
         if os.name != "nt" else "import time; time.sleep(60)"

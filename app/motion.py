@@ -19,27 +19,40 @@ from typing import Callable, Sequence
 from PIL import Image
 
 from .core import ASSETS
-from .motion_math import (H, W, active_frames, capture_box, caption_groups, check_times, envelope, fit_title,
-                          frame_count, pick_enters, term_cols, type_schedule, wrap_line)
+from .motion_math import (H, TITLE_H, W, active_frames, capture_box, caption_groups, check_times, envelope,
+                          fit_title, frame_count, pick_enters, term_cols, term_font, type_schedule, wrap_line)
 
 STAGE = ASSETS / "motion" / "stage.html"
 MARGIN = 90          # px around a window: drop shadow, pop-in overshoot, glitch ghosts
 TERM_PAD = 26        # must match .rs-win.term .body padding in motion.css
-TITLE_H = 48
 
 
 # --------------------------------------------------------------------------- specs (pure)
 
+def overlay_rect(o: dict) -> list[int]:
+    """The window an overlay is drawn in: the split panel's for a split, else its own rect."""
+    if o.get("layout") == "split":
+        from .graphics import split_rect
+        return list(split_rect())
+    return list(o.get("rect") or [0, 0, W, H])
+
+
 def overlay_item(o: dict, enter_style: str, image_url: str | None, fps: int,
                  frames: int | None = None) -> dict:
-    """Spec for one overlay clip (window | full | terminal), times in clip seconds.
-    `frames` = the clip's exact length on the Kdenlive timeline (default: its duration rounded)."""
+    """Spec for one overlay clip (window | full | terminal | checklist), times in clip seconds.
+    `frames` = the clip's exact length on the Kdenlive timeline (default: its duration rounded).
+    A split (layout "split") is the same window drawn as the full-width panel: item["split"] is
+    set, the panel itself neither enters nor leaves (it is opaque on its first and its last
+    frame - only its content animates in), so nothing black shows behind it (SP2)."""
     dur = (frames if frames is not None else frame_count(o["end"] - o["start"], fps)) / fps
     e_in, e_out = envelope(dur, enter=0.45 if enter_style == "glitch" else 0.35)
-    rect = list(o.get("rect") or [0, 0, W, H])
-    title_px, title_lines = fit_title(o.get("label", ""), rect[2])      # FT1-FT5: never cut off
+    split = o.get("layout") == "split"
+    if split:
+        e_out = 0.0
+    rect = overlay_rect(o)
+    title_px, title_lines = fit_title(o.get("label", ""), rect[2])      # FT1-FT6: never cut off
     item = {"duration": dur, "enter": enter_style, "enter_d": e_in, "exit_d": e_out,
-            "label": "\n".join(title_lines), "title_px": title_px, "rect": rect}
+            "label": "\n".join(title_lines), "title_px": title_px, "rect": rect, "split": split}
     spec = o.get("spec") if isinstance(o.get("spec"), dict) else {}
     if o.get("kind") == "terminal":
         item.update(terminal_lines(o.get("lines") or [], item["rect"], e_in, dur - e_out))
@@ -53,16 +66,20 @@ def overlay_item(o: dict, enter_style: str, image_url: str | None, fps: int,
         item.update(type="checklist", checklist=lay, checks=[list(t) for t in times],
                     check_pts=[list(p) for p in CHECK_PTS], image=image_url)
     elif o.get("layout") == "full":    # opaque cutaway: ends on a hard cut (rendered as JPEG frames)
-        item.update(type="full", image=image_url, rect=[0, 0, W, H], exit_d=0.0)
+        # a full-screen diagram (FS2) is a finished 1080x1920 picture with its own title bar:
+        # shown plain - no tag over it, and only a slight push so its text is never cropped
+        item.update(type="full", image=image_url, rect=[0, 0, W, H], exit_d=0.0, plain=bool(spec))
     else:
         item.update(type="window", image=image_url)
     return item
 
 
 def terminal_lines(lines: Sequence[dict], rect: Sequence[int], start: float, end: float) -> dict:
-    """Font size, pre-wrapped text and typing schedule for a terminal window."""
-    w = rect[2]
-    font_px = max(18, min(34, int((w - 2 * TERM_PAD) / (0.6 * 24))))      # ~24+ columns
+    """Font size, pre-wrapped text and typing schedule for a terminal window (the font and the
+    columns come from the body's width, exactly as graphics.terminal_body draws the still)."""
+    from .graphics import BORDER
+    w = rect[2] - 2 * BORDER
+    font_px = term_font(w, TERM_PAD)                                      # >= 32 px (TX1)
     cols = term_cols(w, font_px, TERM_PAD)
     clean = []
     for ln in lines:
@@ -170,9 +187,9 @@ class Stage:
 def body_box(rect: Sequence[int]) -> tuple[int, int, int, int]:
     """Where graphics.window pastes the picture inside a window at `rect` (canvas pixels).
     Invariant BB1: the box lies inside rect and below the title bar."""
-    from .graphics import BORDER, TITLE_H
+    from .graphics import BORDER, body_size
     x, y, w, h = (int(v) for v in rect)
-    return (x + BORDER, y + TITLE_H + BORDER // 2, w - 2 * BORDER, h - TITLE_H - BORDER - BORDER // 2)
+    return (x + BORDER, y + TITLE_H + BORDER // 2, *body_size(rect))
 
 
 def looks_blank(img: Image.Image, min_std: float = 3.0) -> bool:
@@ -207,7 +224,7 @@ def window_picture(proj_dir: Path, o: dict, cache: Path) -> Path | None:
     if o.get("layout") == "full":
         crop = layer.convert("RGB")
     else:
-        x, y, w, h = body_box(o.get("rect") or [0, 0, W, H])
+        x, y, w, h = body_box(overlay_rect(o))
         crop = layer.crop((x, y, x + w, y + h)).convert("RGB")
     if looks_blank(crop):
         return None
@@ -221,8 +238,11 @@ def window_picture(proj_dir: Path, o: dict, cache: Path) -> Path | None:
 def window_box(item: dict) -> tuple[int, int, int, int]:
     if item["type"] == "full":
         return (0, 0, W, H)
+    if item.get("split"):              # the panel: nothing moves outside it, and it has no shadow
+        from .graphics import SPLIT_H
+        return capture_box((0, 0, W, SPLIT_H), 0)
     return capture_box(item["rect"], MARGIN)
 
 
-__all__ = ["Stage", "overlay_item", "terminal_lines", "captions_spec", "window_box", "pick_enters",
-           "body_box", "looks_blank", "window_picture"]
+__all__ = ["Stage", "overlay_item", "overlay_rect", "terminal_lines", "captions_spec", "window_box",
+           "pick_enters", "body_box", "looks_blank", "window_picture"]

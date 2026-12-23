@@ -19,6 +19,10 @@ class FakeLlama:
         self.loads: list[str] = []
         self.unloads: list[str] = []
         self.fail_load: set[str] = set()
+        self.busy = 0                    # slots answering SOMEBODY ELSE right now (GET /slots)
+        self.in_flight = 0               # chat requests being answered at this moment (counted here)
+        self.hold = None                 # a threading.Event: a chat answer waits for it before it ends
+        self.slot_asks: list[str] = []   # the model every GET /slots asked about
 
     def chunks(self):
         r = self.reply
@@ -48,6 +52,13 @@ def fake_llama(**kw):
                 if fake.router:
                     return self._json({"data": [{"id": k, "status": {"value": v}} for k, v in fake.state.items()]})
                 return self._json({"data": [{"id": k} for k in fake.state]})
+            if self.path.split("?")[0] == "/slots":
+                model = self.path.partition("model=")[2]
+                fake.slot_asks.append(model)
+                if fake.router and fake.state.get(model) != "loaded":      # a real router would LOAD it
+                    return self._json({"error": "model is not loaded"}, 400)
+                n = fake.busy + fake.in_flight
+                return self._json([{"id": i, "is_processing": i < n} for i in range(max(4, n))])
             self._json({"error": "not found"}, 404)
 
         def do_POST(self):
@@ -73,12 +84,19 @@ def fake_llama(**kw):
                 def send(delta, finish=None):
                     self.wfile.write(b"data: " + json.dumps(
                         {"choices": [{"delta": delta, "finish_reason": finish}]}).encode() + b"\n\n")
-                if fake.reasoning:
-                    send({"reasoning_content": fake.reasoning})
-                for piece in fake.chunks():
-                    send({"content": piece})
-                send({}, fake.finish)
-                self.wfile.write(b"data: [DONE]\n\n")
+                fake.in_flight += 1
+                try:
+                    if fake.reasoning:
+                        send({"reasoning_content": fake.reasoning})
+                    for piece in fake.chunks():
+                        send({"content": piece})
+                    if fake.hold is not None:
+                        self.wfile.flush()
+                        fake.hold.wait(10)
+                    send({}, fake.finish)
+                    self.wfile.write(b"data: [DONE]\n\n")
+                finally:
+                    fake.in_flight -= 1
                 return
             self._json({"error": "not found"}, 404)
 
@@ -124,11 +142,54 @@ def fake_transcribe_step(duration: float):
     return run
 
 
+def run_like_the_queue(mp, project, start="ingest", keep=()) -> list[str]:
+    """Run a project and everything it queues, one after the other in this thread: the clip up
+    to its plots, then the reel of each plot (and the clips of a long recording first).
+    Returns the slugs that were queued, in order."""
+    from app import pipeline
+    from app.core import Project
+
+    class Recorder:
+        current = None
+
+        def __init__(self):
+            self.todo: list[tuple[str, str]] = []
+
+        def submit(self, slug, start="ingest"):
+            Project(slug).update(status="queued")
+            self.todo.append((slug, start))
+            return True
+
+        def pending(self):
+            return [s for s, _ in self.todo]
+
+        def busy(self, slug):
+            return False
+
+    rec, ran = Recorder(), []
+    mp.setattr(pipeline, "JOBS", rec)
+    mp.setattr(pipeline, "jobs", lambda: rec)
+    pipeline.run_project(project, start, keep)
+    while rec.todo:
+        slug, st = rec.todo.pop(0)
+        ran.append(slug)
+        pipeline.run_project(Project(slug), st)
+    return ran
+
+
 def fake_chat(spec, system, user, **kw):
     """Canned replies for every LLM step, picked by a phrase of that step's system prompt."""
-    if "scroll-stopping hooks" in system:
-        return json.dumps({"options": [{"spoken_id": None, "card_text": "LOCAL AI IS EASY",
-                                        "angle": "bold claim", "why": "short and concrete"}]})
+    if "You plan short vertical videos" in system:
+        return json.dumps({"topic": "Local AI: getting started in three steps", "plots": [
+            {"title": "Local AI is easy", "goal": "learn", "hook": {"id": "H1", "kind": "claim"},
+             "middle": [{"point": "check memory, pick a size", "ids": [0, 1, 2]}], "ending": {"ids": [3]},
+             "why": "short and concrete"}]})
+    if "A stranger scrolling a feed hears ONLY this line" in system:
+        return json.dumps({"ok": True, "why": "a complete claim"})
+    if "You judge the ENDING" in system:
+        return json.dumps({"payoff": "strong", "reason": "it says how to start", "suggested_line": ""})
+    if "a call to action" in system:
+        return json.dumps({"cta": False})
     if "plan on-screen overlays" in system:
         return json.dumps({"overlays": [
             {"start": 0.6, "end": 3.2, "layout": "top", "kind": "terminal", "label": "START THE SERVER",

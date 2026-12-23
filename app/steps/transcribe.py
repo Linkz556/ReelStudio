@@ -50,33 +50,46 @@ def run(ctx) -> None:
     import torch
     import whisperx
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    compute = "float16" if device == "cuda" else "int8"
-    audio_path = ctx.out("ingest") / "normalized.mp4"
-
-    ctx.log(f"loading WhisperX {size} on {device} ({compute})")
-    audit.tool("whisperx", [f"model={size}", f"device={device}", f"compute_type={compute}", "language=en",
-                            "batch_size=16", "word alignment=on"], audio=str(audio_path))
-    model = whisperx.load_model(size, device, compute_type=compute, language="en",
-                                asr_options={"initial_prompt": FILLER_PROMPT,
-                                             "suppress_tokens": []})
+    from .. import gpu
+    from ..media import sound_file
+    audio_path = sound_file(ctx.out("ingest"))          # normalized.mp4, or sound.m4a for 360 footage
     audio = whisperx.load_audio(str(audio_path))
     duration = len(audio) / 16000
-    ctx.progress(0.15)
-    ctx.log("transcribing…")
-    result = model.transcribe(audio, batch_size=16, language="en")
-    del model
-    gc.collect()
-    ctx.progress(0.6)
 
-    ctx.log("aligning words…")
-    align_model, meta = whisperx.load_align_model(language_code=result["language"], device=device)
-    result = whisperx.align(result["segments"], align_model, meta, audio, device,
-                            return_char_alignments=False)
-    del align_model
-    gc.collect()
-    if device == "cuda":
-        torch.cuda.empty_cache()
+    def transcribe(on_gpu: bool) -> dict:
+        """WhisperX + word alignment on one device, from the start (the graphics card first:
+        app/gpu.py - on the CPU the same models run in int8, many times slower)."""
+        if on_gpu and not torch.cuda.is_available():
+            raise RuntimeError("PyTorch finds no CUDA device")
+        device = "cuda" if on_gpu else "cpu"
+        compute = "float16" if on_gpu else "int8"
+        ctx.log(f"loading WhisperX {size} on {device} ({compute})")
+        audit.tool("whisperx", [f"model={size}", f"device={device}", f"compute_type={compute}", "language=en",
+                                "batch_size=16", "word alignment=on"], audio=str(audio_path))
+        model = align_model = None
+        try:
+            model = whisperx.load_model(size, device, compute_type=compute, language="en",
+                                        asr_options={"initial_prompt": FILLER_PROMPT,
+                                                     "suppress_tokens": []})
+            ctx.progress(0.15)
+            ctx.log("transcribing…")
+            result = model.transcribe(audio, batch_size=16, language="en")
+            del model
+            model = None
+            gc.collect()
+            ctx.progress(0.6)
+
+            ctx.log("aligning words…")
+            align_model, meta = whisperx.load_align_model(language_code=result["language"], device=device)
+            return whisperx.align(result["segments"], align_model, meta, audio, device,
+                                  return_char_alignments=False)
+        finally:
+            del model, align_model
+            gc.collect()
+            if on_gpu and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    result = gpu.first("models", "the speech is transcribed", transcribe, ctx.log)
     ctx.progress(0.95)
 
     segments = []

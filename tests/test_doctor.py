@@ -49,7 +49,7 @@ def test_a_crashing_check_becomes_a_warning(workspace, monkeypatch):
     monkeypatch.setattr(doctor, "check_ffmpeg", boom)
     checks = doctor.run_checks(quick=True)
     crashed = [c for c in checks if "could not be checked" in c.detail]
-    assert len(crashed) == 1 and crashed[0].level == WARN and len(checks) == 15
+    assert len(crashed) == 1 and crashed[0].level == WARN and len(checks) == 16
 
 
 @pytest.mark.parametrize("tool,check", [("ffmpeg", doctor.check_ffmpeg), ("ffprobe", doctor.check_ffmpeg),
@@ -119,7 +119,7 @@ def test_broken_settings_fail_and_name_the_file(workspace):
     workspace.local.write_text("{ broken")
     c = doctor.check_settings()
     assert c.level == FAIL and str(workspace.local) in c.detail
-    assert len(doctor.run_checks(quick=True)) == 15          # the other checks still run
+    assert len(doctor.run_checks(quick=True)) == 16          # the other checks still run
 
 
 def test_port_taken_by_another_program_fails(workspace):
@@ -170,7 +170,7 @@ def test_llm_check_covers_down_plain_router_and_missing_model(workspace):
 
 def test_llm_check_passes_with_claude_only_and_no_server(workspace, monkeypatch):
     s = core.load_settings()
-    for step in ("split", "cut", "hooks", "overlay_plan", "post_caption"):
+    for step in ("split", "plot", "overlay_plan", "post_caption"):
         s["steps"][step] = "claude:sonnet"
     s["steps"]["overlay_check"] = "none"
     monkeypatch.setattr(doctor.shutil, "which", lambda n: "/usr/bin/claude" if n == "claude" else None)
@@ -211,3 +211,32 @@ def test_explain_only_translates_known_tools():
     assert "ffmpeg is not installed" in tools.explain(FileNotFoundError(2, "No such file", "C:\\x\\ffmpeg.exe".replace("\\", "/")))
     assert tools.explain(FileNotFoundError(2, "No such file", "/data/video.mp4")) is None
     assert tools.explain(ValueError("x")) is None
+
+
+def test_gpu_video_check_reads_what_ffmpeg_was_built_with(monkeypatch):
+    monkeypatch.setattr(tools, "find", lambda name: "/usr/bin/" + name)
+    monkeypatch.setenv("REELSTUDIO_GPU", "on")
+    built = {"-encoders": " V....D h264_nvenc   NVIDIA NVENC H.264 encoder\n V....D hevc_nvenc   NVIDIA NVENC hevc encoder\n",
+             "-hwaccels": "Hardware acceleration methods:\nvdpau\ncuda\nvaapi\n", "-L": "GPU 0: NVIDIA GeForce RTX 5080\n"}
+    monkeypatch.setattr(doctor, "_run", lambda cmd, timeout=20: (0, built[cmd[-1]]))
+    assert doctor.check_gpu_video().level == doctor.OK
+    monkeypatch.setattr(doctor, "_run", lambda cmd, timeout=20: (127, "") if cmd[0] == "nvidia-smi" else (0, built[cmd[-1]]))
+    c = doctor.check_gpu_video()
+    assert c.level == doctor.WARN and "none was found" in c.detail and c.fix
+    built["-encoders"] = " V....D libx264 \n"
+    built["-hwaccels"] = "Hardware acceleration methods:\nvaapi\n"
+    c = doctor.check_gpu_video()
+    assert c.level == doctor.WARN and "h264_nvenc, hevc_nvenc, cuda (NVDEC)" in c.detail and "on the CPU" in c.detail
+    monkeypatch.setenv("REELSTUDIO_GPU", "off")
+    c = doctor.check_gpu_video()
+    assert c.level == doctor.OK and "switched off" in c.detail
+
+
+def test_ffmpeg_without_v360_is_a_warning_about_insta360_footage(monkeypatch):
+    monkeypatch.setattr(tools, "find", lambda name: "/usr/bin/" + name)
+    enc = " V..... libx264 \n A..... aac \n V..... qtrle \n"
+    monkeypatch.setattr(doctor, "_run", lambda cmd, timeout=20: (0, enc if "-encoders" in cmd else " .. scale  V->V \n"))
+    c = doctor.check_ffmpeg()
+    assert c.level == doctor.WARN and "v360" in c.detail and "Insta360" in c.detail
+    monkeypatch.setattr(doctor, "_run", lambda cmd, timeout=20: (0, enc if "-encoders" in cmd else " .S v360   V->V  Convert\n"))
+    assert doctor.check_ffmpeg().level == doctor.OK

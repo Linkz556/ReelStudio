@@ -149,6 +149,7 @@ function openPlayer(slug) {
   PL.open = slug; fillPlayer(true);
   $("#ppVideo").poster = finishedUrl(slug, "thumb");
   $("#ppVideo").src = finishedUrl(slug, "video");
+  $("#ppDownload").href = `${finishedUrl(slug, "video")}?download=true`;
   if (!player.open) player.showModal();
 }
 player.addEventListener("close", () => {

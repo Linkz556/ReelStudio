@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta
 import pytest
 from hypothesis import given, strategies as st
 
-from app.planner import (AHEAD, PLATFORMS, clean_settings, due, first_day, months, move, parse_hhmm, set_entry,
+from app.planner import (AHEAD, PLATFORMS, clean_settings, due, first_day, hand_over, months, move, parse_hhmm, set_entry,
                          sync, valid_entry, window)
 
 D0 = date(2026, 12, 17)
@@ -181,3 +181,27 @@ def test_CF1_good_values_are_kept_and_bad_ones_become_defaults():
     assert clean_settings({"per_day": "many", "post_time": "teatime", "platforms": []}) == \
         {"per_day": 1, "post_time": "18:00", "platforms": list(PLATFORMS)}
     assert clean_settings({"per_day": True})["per_day"] == 1
+
+
+@given(schedules(), slugs, st.integers(1, 3))
+def test_SY2_a_held_reel_keeps_its_entry_and_never_gains_one(sched, held, per_day):
+    entries, approved = sched
+    out = {e["slug"]: e for e in sync(entries, approved, D0, per_day, held=held)}
+    old = {e["slug"]: e for e in entries}
+    for s in held:
+        assert out.get(s) == old.get(s) or s in approved
+    for s in out:
+        assert s in approved or s in held or old[s]["status"] == "posted"
+
+
+@given(schedules(), st.sampled_from([f"r{i}" for i in range(12)]), st.sampled_from(["new", "r3"]), st.booleans())
+def test_HO_hand_over(sched, old, new, partly_posted):
+    entries, _ = sched
+    if partly_posted:
+        entries = [{**e, "results": {"x": {"status": "posted"}}} for e in entries]
+    out = hand_over(entries, old, new)
+    e = next((e for e in entries if e["slug"] == old), None)
+    if e is None or partly_posted or e["status"] == "posted" or any(x["slug"] == new for x in entries):
+        assert out == entries                                                       # HO2
+    else:
+        assert out == [{**x, "slug": new} if x is e else x for x in entries]        # HO1

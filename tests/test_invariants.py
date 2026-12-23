@@ -294,6 +294,11 @@ def test_caption_regression_overlapping_whisper_words():
 
 
 # --------------------------------------------------------------------------- window placement
+# Rewritten 2026-12-22 (docs/overlay-readability-plan.md). The old rules kept a window off the
+# WHOLE face by shrinking it to as little as 40 % (G2, G3, G5): on a close-up that gave windows of
+# 200 x 188 px nobody could read. Now a window keeps a readable size (RD1, RD2) and only the core
+# zone - eyes to mouth - is off limits (RD4); when no such window exists place() says so (None)
+# and app/layout_rules.py splits the screen instead.
 
 LAYOUTS = [k for k in graphics.LAYOUTS if k != "full"]
 face_st = st.tuples(st.integers(0, 1000), st.integers(0, 1800), st.integers(40, 600), st.integers(40, 800))
@@ -304,16 +309,39 @@ def _inside_safe(r):
     return 20 <= x and x + w <= graphics.W - graphics.SHADOW and graphics.SAFE_TOP <= y and y + h <= graphics.SAFE_BOTTOM
 
 
+def _readable(r):
+    return 594 <= r[2] <= 918 and 360 <= r[3] <= 640
+
+
 @given(st.sampled_from(LAYOUTS), st.one_of(st.none(), face_st), st.lists(face_st, max_size=2))
 def test_place_G1_to_G3(layout, face, avoid):
     r = graphics.place(layout, face, avoid)
     opts = graphics.place_options(layout, face)
-    assert r in opts and _inside_safe(r)                                             # G1
-    if face is not None:
-        zone = graphics.face_zone(face)
-        if any(graphics._overlap(o, zone) == 0 for o in opts):
-            assert graphics._overlap(r, zone) == 0                                   # G2
-        assert graphics._overlap(r, zone) <= graphics._overlap(graphics.LAYOUTS[layout], zone)  # G3
+    assert all(_readable(o) and _inside_safe(o) for o in opts)                       # RD1-RD3: no option is smaller
+    if face is None:
+        assert r in opts                                                             # G1
+        return
+    core = graphics.core_zone(face)
+    clear = [o for o in opts if graphics._overlap(o, core) == 0]
+    assert (r is None) == (not clear)                                                # G2: None only when nothing clears it
+    if r is not None:
+        assert r in opts and _readable(r) and _inside_safe(r)                        # G1
+        assert graphics._overlap(r, core) == 0                                       # G2 / RD4: never eyes or mouth
+        free = [o for o in clear if not any(graphics._overlap(o, a) for a in avoid)] or clear
+        assert r in free                                                             # G3: off the other window first
+        assert graphics.cover_class(r, face) == min(graphics.cover_class(o, face) for o in free)    # G3
+        if any(graphics._overlap(o, face) == 0 for o in free):
+            assert graphics._overlap(r, face) == 0                                   # G3: off the whole face when it can be
+
+
+@given(st.sampled_from(LAYOUTS), face_st, st.tuples(st.integers(0, 1000), st.integers(0, 1800), st.integers(1, 900),
+                                                    st.integers(1, 1200)))
+def test_place_G2_with_a_core_zone_from_landmarks(layout, face, core):
+    """The core zone may come from YuNet's landmarks instead of the box: the same promise."""
+    r = graphics.place(layout, face, (), core)
+    clear = [o for o in graphics.place_options(layout, face, core) if graphics._overlap(o, core) == 0]
+    assert (r is None) == (not clear)
+    assert r is None or (graphics._overlap(r, core) == 0 and _readable(r) and _inside_safe(r))
 
 
 @given(st.one_of(st.none(), face_st))
@@ -326,12 +354,28 @@ realistic_face = st.tuples(st.integers(300, 800), st.integers(400, 1000), st.int
 
 
 @given(realistic_face, st.sampled_from(LAYOUTS))
-def test_place_G5_realistic_face_is_never_covered(face, layout):
-    """A reframed talking head (face centre x 300-800, y 400-1000, width 180-420 px) always
-    leaves room: no window may touch the face zone (smallest fallback: 40% of the layout)."""
+def test_place_G5_a_reframed_face_always_leaves_room_for_a_readable_window(face, layout):
+    """A reframed talking head (face centre x 300-800, y 400-1000, width 180-420 px): there is
+    always a window of a readable size that keeps clear of the eyes and mouth - never a smaller one."""
     r = graphics.place(layout, face)
-    assert graphics._overlap(r, graphics.face_zone(face)) == 0
-    assert r[2] >= graphics.LAYOUTS[layout][2] * 0.4 - 1
+    assert r is not None and _readable(r) and _inside_safe(r)
+    assert graphics._overlap(r, graphics.core_zone(face)) == 0
+
+
+@given(st.sampled_from(LAYOUTS))
+def test_place_G6_no_face_keeps_the_planned_spot(layout):
+    assert graphics.place(layout) == graphics.LAYOUTS[layout]
+    assert graphics.place("nonsense") == graphics.LAYOUTS["top"]
+
+
+def test_place_on_the_real_close_up_never_goes_small():
+    """2026-12-22 intro reel: the old placement gave 250x235, 225x210, 200x188 and 202x189 px for
+    these four face boxes. Now: a readable window clear of the core zone, or None (then a split)."""
+    for layout, face in (("top_left", (142, 432, 820, 880)), ("mid_left", (102, 400, 783, 916)),
+                         ("top_left", (235, 281, 706, 964)), ("mid_right", (268, 350, 709, 912))):
+        r = graphics.place(layout, face)
+        assert r is None or (_readable(r) and graphics._overlap(r, graphics.core_zone(face)) == 0)
+        assert r is None or r[2] * r[3] >= 594 * 360 > 4 * 250 * 235 * 0.9
 
 
 # --------------------------------------------------------------------------- diagram text

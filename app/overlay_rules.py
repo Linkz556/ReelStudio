@@ -214,6 +214,50 @@ def fill_windows(gap: tuple[float, float], max_gap: float, show: float = 3.0) ->
     return [(a + space * (i + 1) + show * i, a + space * (i + 1) + show * (i + 1)) for i in range(k)]
 
 
+def cover_cuts(spans, cuts, dur: float, lead: float = 0.15, reach: float = 0.6, first: float = 0.5,
+               max_show: float = 4.0) -> list[tuple[float, float]]:
+    """Prefer overlays over jump cuts: an overlay that starts just after a cut of the talking head
+    starts `lead` before it instead, and one that ends just before a cut stays up until `lead`
+    after it - the window is on screen while the picture jumps.
+    spans: [(start, end)] of the planned overlays; cuts: output seconds where the picture jumps.
+    Invariants:
+      CC1  same number of spans, same order; a start only moves earlier, by less than
+           reach + lead; an end moves later by less than reach + lead - or, for a span already
+           as long as it may be, earlier by no more than its start moved (it is shifted whole)
+      CC2  no span gets shorter, and none longer than max(max_show, its old length)
+      CC3  two spans that did not overlap still do not overlap (a start never crosses the
+           previous end, an end never crosses the next start)
+      CC4  starts stay >= min(first, old start); ends stay <= max(dur - 0.2, old end)
+      CC5  a span that already covers every cut near it is unchanged
+    """
+    out = [[float(a), float(b)] for a, b in spans]
+    order = sorted(range(len(out)), key=lambda k: out[k][0])
+    cuts = sorted(float(c) for c in cuts)
+    for n, k in enumerate(order):
+        s, e = out[k]
+        room = max(max_show, e - s) - (e - s)
+        prev_end = max([out[j][1] for j in order[:n] if out[j][1] <= s + 1e-9], default=None)
+        c = next((c for c in cuts if c - lead < s <= c + reach), None)       # starts on / just after a cut
+        if c is not None:
+            new = max(c - lead, min(first, s))
+            if prev_end is not None:
+                new = max(new, prev_end)
+            if new < s and c - new >= lead - 1e-9:
+                shift = max(0.0, (s - new) - room)          # no room to grow: the whole span moves
+                room = max(0.0, room - (s - new))
+                s, e = new, e - shift
+        nxt = min([out[j][0] for j in order[n + 1:] if out[j][0] >= e - 1e-9], default=None)
+        c = next((c for c in cuts if c - reach <= e < c + lead), None)       # ends on / just before a cut
+        if c is not None:
+            new = min(c + lead, max(dur - 0.2, e), e + room)
+            if nxt is not None:
+                new = min(new, nxt)
+            if new > e and new - c >= lead - 1e-9:
+                e = new
+        out[k] = [s, e]
+    return [(round(a, 2), round(b, 2)) for a, b in out]
+
+
 # --------------------------------------------------------------------------- named things
 # "Sam Altman said..." should show Sam Altman, not a generic stock photo or an AI face. WhisperX
 # writes names capitalised, so specific things (people, companies, products, models, hardware)

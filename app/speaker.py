@@ -13,6 +13,10 @@ Pipeline (reframe.py does the video reading and feeds these):
 
 samples: [{"t": seconds, "faces": [{"x", "y", "w"}]}], x/y = face centre, w = face width,
 all as fractions of the frame (0-1), sorted by t.
+
+360 footage (app/sphere.py): x is the yaw as a fraction of the full turn, so it WRAPS - 0.99 and
+0.01 are neighbours. link_tracks, camera_path and crop_at take wrap=True for that; with the
+default wrap=False they do exactly what they did for flat footage.
 """
 from __future__ import annotations
 
@@ -21,7 +25,9 @@ from typing import Sequence
 
 # --------------------------------------------------------------------------- 1. who is who
 
-def link_tracks(frames: Sequence[Sequence[dict]], max_jump: float = 0.08) -> list[list[int]]:
+def link_tracks(frames: Sequence[Sequence[dict]], max_jump: float = 0.08, wrap: bool = False,
+                also: Sequence[Sequence[dict]] | None = None, expire: int | None = None,
+                fresh: Sequence[int] = ()) -> list[list[int]]:
     """Give every face a person id, stable over time.
     A face continues the track whose last known centre is nearest (within max_jump of the
     frame width); otherwise it starts a new track. Greedy, closest pairs first.
@@ -30,12 +36,39 @@ def link_tracks(frames: Sequence[Sequence[dict]], max_jump: float = 0.08) -> lis
       LT2  within one sample, no two faces share an id
       LT3  ids are 0..n-1, numbered in order of first appearance
       LT4  a face that stays put (moves <= max_jump between samples) keeps its id
+      LT5  wrap=True: x is a circle (360 footage) - a face that crosses the seam between
+           x = 1 and x = 0 keeps its id, and LT1-LT4 hold with distances taken the short way round
+      LT6  also=frames2 (the same faces, placed a second way - 360 footage from a hand: in the
+           picture AND in the room): a face that stays put in EITHER placing keeps its id; the
+           distance between a face and a track is the smaller of the two. Tracks seen within
+           the last `FRESH` samples are served first: a face found once, long ago, cannot take
+           over the person who now stands where it was. LT1-LT3 hold.
+           Without `also` nothing changes.
+      LT7  (with also) expire=E: a face never continues a track that was last seen more than E
+           samples ago - over a long recording people change places, and whoever stands where
+           somebody stood a minute ago is not that somebody. expire=None: tracks never end.
+      LT8  (with also) fresh=[k, ...]: sample k starts a new piece of footage (a clip cut out of a
+           recording jumps in time there): no id is on both sides of it.
     """
+    if also is not None:
+        linker = Linker(max_jump, wrap, expire)
+        starts = set(fresh)
+        out: list[list[int]] = []
+        for k, (faces, faces2) in enumerate(zip(frames, also)):
+            if k in starts:
+                linker.fresh()
+            out.append(linker.step(faces, faces2))
+        return out
     last: list[tuple[float, float]] = []          # track id -> last centre
-    out: list[list[int]] = []
+    out = []
+
+    def dx(a: float, b: float) -> float:
+        d = a - b
+        return min(abs(d) % 1.0, 1.0 - abs(d) % 1.0) if wrap else d
+
     for faces in frames:
         pairs = sorted(
-            (((f["x"] - lx) ** 2 + (f["y"] - ly) ** 2) ** 0.5, fi, ti)
+            ((dx(f["x"], lx) ** 2 + (f["y"] - ly) ** 2) ** 0.5, fi, ti)
             for fi, f in enumerate(faces) for ti, (lx, ly) in enumerate(last))
         ids: list[int | None] = [None] * len(faces)
         used: set[int] = set()
@@ -51,6 +84,58 @@ def link_tracks(frames: Sequence[Sequence[dict]], max_jump: float = 0.08) -> lis
                 last[ids[fi]] = (f["x"], f["y"])
         out.append([int(i) for i in ids])
     return out
+
+
+FRESH = 6        # samples (~1 s): a track seen this recently is "fresh" (LT6)
+
+
+class Linker:
+    """link_tracks with two placings per face (LT6-LT8), one sample at a time: a whole recording
+    is read as a stream, and what is measured on a face (how much it changed since the sample
+    before) needs to know who it is while the pictures are still at hand.
+    The same greedy closest-pairs-first rule, the distance being the smaller of the two placings'
+    distances; fresh tracks first. step() after step() gives exactly link_tracks(also=...)."""
+
+    def __init__(self, max_jump: float, wrap: bool = True, expire: int | None = None) -> None:
+        self.max_jump, self.wrap, self.expire = max_jump, wrap, expire
+        self.last: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        self.seen_at: list[int] = []              # track id -> the sample it was last seen in
+        self.k = 0                                # samples seen so far
+        self.closed = 0                           # tracks below this id are over (LT8)
+
+    def fresh(self) -> None:
+        """A new piece of footage starts with the next sample: every track so far is over."""
+        self.closed = len(self.last)
+
+    def _dist(self, f: dict, at: tuple[float, float]) -> float:
+        d = f["x"] - at[0]
+        if self.wrap:
+            d = min(abs(d) % 1.0, 1.0 - abs(d) % 1.0)
+        return (d ** 2 + (f["y"] - at[1]) ** 2) ** 0.5
+
+    def step(self, faces: Sequence[dict], faces2: Sequence[dict]) -> list[int]:
+        """The person id of every face of the next sample (faces / faces2: its two placings)."""
+        k = self.k
+        open_ = [ti for ti in range(self.closed, len(self.last))
+                 if self.expire is None or k - self.seen_at[ti] <= self.expire]          # LT7, LT8
+        pairs = sorted((k - self.seen_at[ti] > FRESH, min(self._dist(f, self.last[ti][0]), self._dist(g, self.last[ti][1])), fi, ti)
+                       for fi, (f, g) in enumerate(zip(faces, faces2)) for ti in open_)
+        ids: list[int | None] = [None] * len(faces)
+        used: set[int] = set()
+        for _, d, fi, ti in pairs:
+            if d <= self.max_jump and ids[fi] is None and ti not in used:
+                ids[fi] = ti
+                used.add(ti)
+        for fi, (f, g) in enumerate(zip(faces, faces2)):
+            if ids[fi] is None:
+                ids[fi] = len(self.last)
+                self.last.append(((f["x"], f["y"]), (g["x"], g["y"])))
+                self.seen_at.append(k)
+            else:
+                self.last[ids[fi]] = ((f["x"], f["y"]), (g["x"], g["y"]))
+                self.seen_at[ids[fi]] = k
+        self.k += 1
+        return ids               # type: ignore[return-value]
 
 
 # --------------------------------------------------------------------------- 2. who is talking
@@ -170,11 +255,12 @@ def pauses_from_words(words: Sequence[dict], min_gap: float = 0.15) -> list[tupl
     return out
 
 
-def normalize_activity(activity: Sequence[dict[int, float]]) -> list[dict[int, float]]:
+def normalize_activity(activity: Sequence[dict[int, float]], floor: float = 0.0) -> list[dict[int, float]]:
     """Per-person z-scores: each person's activity relative to their OWN mean and spread, so a
     listener whose face shows more motion (beard, cap, nodding) is not mistaken for the talker.
     Invariants: NA1 same shape as the input; NA2 for every person seen twice or more, their
-    scores have mean 0 (within float error); NA3 order-preserving within a person."""
+    scores have mean 0 (within float error); NA3 order-preserving within a person.
+    floor > 0: a spread smaller than `floor` counts as `floor` (see normalize_by_silence, NS5)."""
     sums: dict[int, list[float]] = {}
     for a in activity:
         for p, v in a.items():
@@ -183,7 +269,7 @@ def normalize_activity(activity: Sequence[dict[int, float]]) -> list[dict[int, f
     for p, vs in sums.items():
         m = sum(vs) / len(vs)
         sd = (sum((v - m) ** 2 for v in vs) / len(vs)) ** 0.5
-        stats[p] = (m, sd if sd > 1e-9 else 1.0)
+        stats[p] = (m, max(sd, floor) if floor > 0 else sd if sd > 1e-9 else 1.0)
     return [{p: (v - stats[p][0]) / stats[p][1] for p, v in a.items()} for a in activity]
 
 
@@ -373,33 +459,216 @@ def match_voices(voice: Sequence[int | None], seg_scores: Sequence[dict[int, flo
       MV3  optimal: no other one-to-one assignment of positive pairs has a higher total
       MV4  a person whose mouth is the busiest in every sentence of voice v, and not in the
            others, is matched to v - however much of the clip v talks
-      MV5  only people that voice_face_scores scores (VS1) can be matched"""
-    from itertools import permutations
+      MV5  only people that voice_face_scores scores (VS1) can be matched
+      MV6  deterministic: of several assignments with the same total (within 1e-12) the one
+           whose sorted (voice, person) pairs come first is returned
+    Solved as an assignment problem (Hungarian method, scipy), so ten people round a table
+    cost no more than two; tests/test_speaker.py checks it against trying every assignment (MV-H)."""
+    import numpy as np
+    from scipy.optimize import linear_sum_assignment
     sc = voice_face_scores(voice, seg_scores, min_share)
     voices = sorted({v for v, _ in sc})
     people = sorted({p for _, p in sc})
     if not voices:
         return {}
-    best_total, best = 0.0, {}
-    for perm in set(permutations(people + [None] * len(voices), len(voices))):
-        total, pairs = 0.0, {}
-        for v, p in zip(voices, perm):
-            if p is None:
-                continue
-            x = sc.get((v, p))
-            if x is None or x <= 0:
+    nv, npl = len(voices), len(people)
+    # one row per voice; one column per person, then one "no face" column per voice (cost 0).
+    # A pair costs minus its score; pairs that are not allowed (score <= 0, or none) cost infinity.
+    cost = np.zeros((nv, npl + nv))
+    cost[:, :npl] = np.inf
+    for (v, p), x in sc.items():
+        if x > 0:
+            cost[voices.index(v), people.index(p)] = -x
+
+    def best(rows: list[int], free: list[int]) -> float:
+        """Highest total the voices `rows` can still reach with the people `free`."""
+        if not rows or not free:
+            return 0.0
+        sub = cost[np.ix_(rows, free + list(range(npl, npl + len(rows))))]
+        r, c = linear_sum_assignment(sub)
+        return float(-sub[r, c].sum())
+
+    tol = 1e-12
+    target = best(list(range(nv)), list(range(npl)))
+    out: dict[int, int] = {}
+    total, free = 0.0, list(range(npl))
+    for vi in range(nv):                                   # MV6: voice by voice, the first choice that
+        if total >= target - tol:                          # still reaches the best total
+            break                                          # ... nothing more to gain: the shortest list
+        rest = list(range(vi + 1, nv))
+        for pi in free:
+            x = -cost[vi, pi]
+            if np.isfinite(x) and total + x + best(rest, [q for q in free if q != pi]) >= target - tol:
+                out[voices[vi]] = people[pi]
+                total += x
+                free = [q for q in free if q != pi]
                 break
-            total += x
-            pairs[v] = p
-        else:
-            if total > best_total + 1e-12 or (abs(total - best_total) <= 1e-12 and best and
-                                              sorted(pairs.items()) < sorted(best.items())):
-                best_total, best = total, pairs
-    return best
+    return out
+
+
+# --------------------------------------------------------------------------- 2c. not sure? go wide
+# 360 footage (three people standing round a handheld camera) showed what the couch rules cannot
+# do. Someone who talks to a whiteboard has no mouth to measure; a listener who laughs moves
+# theirs; and a reel cut out of a long recording (a few of one person's sentences, from here and
+# there) holds neither silence to measure anybody against nor a second voice to contrast with.
+# So there the question "whose voice is this?" is asked ONCE, of the whole RECORDING:
+#   - every person is measured against THEMSELVES: how much more does their mouth (or, when it
+#     cannot be seen, their body) move while this voice is heard than while it is not?
+#     (contrast_scores - no comparing of one person with another: with three people that leaks)
+#   - a sentence gets a face only when the answer is clear, and when nobody else in the picture
+#     could be the one (sentence_links). Otherwise it is shown WIDE: the people who may be
+#     talking in one picture, nobody singled out (wide_people).
+# A clip is then handed the answers for its own sentences - a restriction, never a new guess.
+
+SILENT = -1      # the state of a sample in which nobody speaks (contrast_scores)
+
+
+def contrast_scores(obs: dict[int, Sequence[tuple]], min_n: int = 18,
+                    min_sentences: int = 3) -> dict[tuple[int, int], float]:
+    """(voice, person) -> how much more that person moves while that voice is heard than while
+    it is not, in units of the person's own spread.
+    obs: person -> [(state, sentence, value)], one entry per sample in which something of the
+    person could be measured. state: a voice id (>= 0) when the sample lies in a sentence of that
+    voice, SILENT when nobody speaks, None when someone speaks in a voice that could not be told
+    (says nothing either way). sentence: which sentence the sample lies in (anything hashable).
+      score(v, p) = (mean of p's values in v's sentences - mean of p's other values) / spread of both
+    "Other values" are the silent samples and the other voices' sentences. Each person against
+    their own baseline, so a person who fidgets all the time, or a face that is always a bit
+    blurred, is not mistaken for the talker.
+    A score needs at least min_n values on either side and v's values spread over at least
+    min_sentences sentences (3 values or more each): one sentence at which a listener happened to
+    laugh never names them the talker.
+    min_n = 18 (3 s at 6 samples a second) and min_sentences = 3 were measured on a real 12 minute
+    shoot with hand-made truth (docs/insta360-plan.md, "Recording-level links").
+    Invariants:
+      CS1  only pairs with enough values on both sides and enough sentences get a score
+      CS2  a person's scores do not change when all their values are scaled and shifted
+           (a * x + b, a > 0), nor when another person's values change in any way
+      CS3  values of v's sentences all above the person's other values -> score > 0; all below -> < 0
+      CS4  samples in an unknown voice (state None) change nothing"""
+    out: dict[tuple[int, int], float] = {}
+    for p, rows in obs.items():
+        rows = [r for r in rows if r[0] is not None]                                     # CS4
+        for v in sorted({r[0] for r in rows if r[0] != SILENT}):
+            mine = [r[2] for r in rows if r[0] == v]
+            rest = [r[2] for r in rows if r[0] != v]
+            if len(mine) < min_n or len(rest) < min_n:                                   # CS1
+                continue
+            per: dict = {}
+            for r in rows:
+                if r[0] == v:
+                    per[r[1]] = per.get(r[1], 0) + 1
+            if sum(1 for n in per.values() if n >= 3) < min_sentences:
+                continue
+            both = mine + rest
+            m = sum(both) / len(both)
+            sd = (sum((x - m) ** 2 for x in both) / len(both)) ** 0.5
+            if sd <= 1e-12 * max(1.0, abs(m)):
+                continue                           # nothing ever changed: nothing to tell
+            out[(v, p)] = (sum(mine) / len(mine) - sum(rest) / len(rest)) / sd
+    return out
+
+
+def own_voices(scores: dict[tuple[int, int], float], min_score: float = 0.35) -> dict[int, int]:
+    """person -> the voice they answer to most, when that answer is at least min_score (ties: the
+    lower voice id). A person has one voice: whoever clearly answers to voice u is not the owner
+    of voice v."""
+    best: dict[int, tuple[float, int]] = {}
+    for (v, p), x in scores.items():
+        if p not in best or (x, -v) > (best[p][0], -best[p][1]):
+            best[p] = (x, v)
+    return {p: v for p, (x, v) in best.items() if x >= min_score}
+
+
+def sentence_links(voices: Sequence[int | None], present: Sequence[Sequence[int]],
+                   scores: dict[tuple[int, int], float], min_score: float = 0.35,
+                   margin: float = 0.3) -> list[int | None]:
+    """Who is shown for each sentence: a person, or None (nobody for sure - show it wide).
+    voices[i]: the voice of sentence i (None: not known); present[i]: the people in the picture
+    while it is said; scores: contrast_scores of the whole recording.
+    Sentence i of voice v is linked to person p only when ALL of this holds:
+      - p is in the picture and has the highest score for v there, at least min_score
+      - v is the voice p answers to most (own_voices)
+      - everybody else in the picture is known not to be the one: their score for v is lower by
+        at least `margin`, or - when they have no score for v - they clearly answer to another
+        voice. A person nothing is known about could be the talker: no link.
+    min_score = 0.35, margin = 0.3: on the real shoot (whole, and every 40 / 80 / 160 s stretch of
+    it taken as a recording of its own) no sentence was given a wrong face with these; with
+    0.25 / 0.25 two short stretches were.
+    Invariants:
+      SL1  a linked person is present, has a score >= min_score for the sentence's voice, and
+           that voice is their own (so nobody is ever linked to two voices)
+      SL2  every other present person scores at least `margin` lower for that voice, or has no
+           score for it and owns another voice
+      SL3  one more person in the picture about whom nothing is known unlinks the sentence;
+           taking away a person who was not the linked one never does
+      SL4  each sentence is decided from its own voice and its own people alone: the answers for
+           some of the sentences (a clip) are those sentences' answers for all of them
+      SL5  a sentence in an unknown voice, or with nobody in the picture, is never linked"""
+    own = own_voices(scores, min_score)
+    out: list[int | None] = []
+    for v, people in zip(voices, present):
+        people = sorted(set(people))
+        known = sorted(((-scores[(v, p)], p) for p in people if (v, p) in scores)) if v is not None else []
+        who: int | None = None
+        if known and -known[0][0] >= min_score and own.get(known[0][1]) == v:           # SL1
+            top, who = -known[0][0], known[0][1]
+            for q in people:
+                if q == who:
+                    continue
+                if (v, q) in scores:
+                    if top - scores[(v, q)] < margin:                                    # SL2
+                        who = None
+                        break
+                elif own.get(q, v) == v:                                                 # SL2, SL3: could be the one
+                    who = None
+                    break
+        out.append(who)
+    return out
+
+
+def wide_people(voice: int | None, people: Sequence[int], scores: dict[tuple[int, int], float],
+                k: int = 2, not_them: Sequence[int] = ()) -> list[int]:
+    """The people of a wide shot for a sentence nobody could be linked to: those in the picture
+    who may be the one talking, the most likely first.
+    not_them: people known NOT to be talking in this voice (the caller says how it knows) - they
+    are left out. Of the rest the k most likely remain: by score for that voice (no score counts
+    as 0; ties: the lower id); an unknown voice may be anybody's - the first k of them.
+    Invariants: WP1 a sublist of `people` without repeats, at most k long (k >= 1); WP2 nobody
+    of not_them is in it; WP3 nobody left out for being the (k+1)th scores higher than somebody
+    kept."""
+    maybe = [p for p in sorted(set(people)) if p not in set(not_them)]                   # WP2
+    if voice is None:
+        return maybe[:max(1, k)]
+    return sorted(maybe, key=lambda p: (-scores.get((voice, p), 0.0), p))[:max(1, k)]     # WP3
+
+
+def zoom_at(ts: Sequence[float], vs: Sequence[float], shots: Sequence, t: float) -> float:
+    """A per-sample value that belongs to the shot - the field of view of 360 footage - at time
+    t, the way crop_at gives the position: inside one shot it changes smoothly, between two
+    shots it jumps at the first sample of the new one. shots: anything that is equal within a
+    shot and differs between shots.
+    Invariants: ZA1 between two samples of different shots the result is exactly the earlier
+    sample's value; ZA2 between two samples of the same shot it is the linear interpolation;
+    ZA3 outside the sampled range it is the nearest sample's value (no samples: 0)."""
+    import bisect
+    n = len(ts)
+    if n == 0:
+        return 0.0
+    j = bisect.bisect_right(ts, t)
+    if j == 0:
+        return vs[0]
+    if j >= n:
+        return vs[-1]
+    i = j - 1
+    if shots[i] != shots[j]:
+        return vs[i]
+    span = ts[j] - ts[i]
+    return vs[i] + (vs[j] - vs[i]) * ((t - ts[i]) / span if span > 0 else 0.0)
 
 
 def normalize_by_silence(activity: Sequence[dict[int, float]], speech: Sequence[bool],
-                         min_n: int = 5) -> list[dict[int, float]]:
+                         min_n: int = 5, floor: float = 0.0) -> list[dict[int, float]]:
     """Each person's activity measured against their OWN motion while nobody speaks: idle
     motion (a beard, nodding, fidgeting, laughing silently) becomes the zero line, so only a
     mouth that moves MORE when there is speech scores high. People seen in fewer than min_n
@@ -408,7 +677,11 @@ def normalize_by_silence(activity: Sequence[dict[int, float]], speech: Sequence[
     (whole-clip z-scores fail when one person talks the entire clip - that IS their average).
     Invariants: NS1 same shape as the input; NS2 a person with >= min_n silent samples has mean
     0 over those samples (float error); NS3 order-preserving within a person; NS4 adding a
-    constant to one person's activity everywhere changes nothing."""
+    constant to one person's activity everywhere changes nothing.
+    floor > 0 (360 footage): the spread a person's motion is measured in is never taken smaller
+    than `floor`. NS5: someone whose activity stays within d of their silent mean then scores
+    within d / floor - two people who do not move at all are both near 0, instead of the noise
+    of the video compression being blown up into a clear "winner". floor = 0: as before."""
     base: dict[int, list[float]] = {}
     for a, sp in zip(activity, speech):
         if not sp:
@@ -419,18 +692,20 @@ def normalize_by_silence(activity: Sequence[dict[int, float]], speech: Sequence[
         if len(vs) >= min_n:
             m = sum(vs) / len(vs)
             sd = (sum((v - m) ** 2 for v in vs) / len(vs)) ** 0.5
-            stats[p] = (m, sd if sd > 1e-9 else 1.0)
-    fallback = normalize_activity(activity)
+            stats[p] = (m, max(sd, floor) if floor > 0 else sd if sd > 1e-9 else 1.0)
+    fallback = normalize_activity(activity, floor)
     return [{p: (v - stats[p][0]) / stats[p][1] if p in stats else fallback[k][p] for p, v in a.items()}
             for k, a in enumerate(activity)]
 
 
 def sentence_scores(times: Sequence[float], activity: Sequence[dict[int, float]],
-                    segments: Sequence[dict], speech: Sequence[bool] | None = None) -> list[dict[int, float]]:
+                    segments: Sequence[dict], speech: Sequence[bool] | None = None,
+                    floor: float = 0.0) -> list[dict[int, float]]:
     """Per sentence: person -> mean normalised mouth activity while it is said. With `speech`
-    (who-is-speaking mask per sample) activity is measured against each face's silent motion."""
-    z = (normalize_by_silence(activity, speech) if speech is not None        # NS1-NS4
-         else normalize_activity(activity))                                            # NA1-NA3
+    (who-is-speaking mask per sample) activity is measured against each face's silent motion.
+    floor: the smallest spread taken seriously (NS5; 0 = as before)."""
+    z = (normalize_by_silence(activity, speech, floor=floor) if speech is not None    # NS1-NS5
+         else normalize_activity(activity, floor))                                     # NA1-NA3
     out = []
     for g in segments:
         a, b = float(g["start"]), float(g["end"])
@@ -446,7 +721,7 @@ def sentence_scores(times: Sequence[float], activity: Sequence[dict[int, float]]
 # --------------------------------------------------------------------------- 3. the camera
 
 def camera_path(samples: Sequence[dict], ids: Sequence[Sequence[int]], speaker: Sequence[int | None],
-                deadzone: float = 0.04, smooth: float = 0.15) -> list[dict]:
+                deadzone: float = 0.04, smooth: float = 0.15, wrap: bool = False) -> list[dict]:
     """Crop centre per sample, following the chosen person.
     Within one speaker: dead-zone + exponential smoothing (a calm camera). When the speaker
     changes: jump straight to the new face (a cut). When the speaker is not detected in a
@@ -458,6 +733,9 @@ def camera_path(samples: Sequence[dict], ids: Sequence[Sequence[int]], speaker: 
       CP3  after a speaker change the camera sits exactly on the new speaker's face
            (when that face is visible at the change)
       CP4  samples where the speaker is not visible leave the camera where it was
+      CP5  wrap=True (360 footage, x is a circle): the camera goes the SHORT way round to the
+           face - across the seam when that is nearer, never a 300 degree pan the other way -
+           and x is in [0, 1); CP1-CP4 hold with x distances taken the short way round
     """
     out: list[dict] = []
     cx = cy = None
@@ -473,26 +751,33 @@ def camera_path(samples: Sequence[dict], ids: Sequence[Sequence[int]], speaker: 
             if cx is None or spk != prev_spk:                 # first sight / new speaker: cut
                 cx, cy = face["x"], face["y"]
             else:
-                if abs(face["x"] - cx) > deadzone:
-                    cx += (face["x"] - cx) * smooth
+                dx = face["x"] - cx
+                if wrap:
+                    dx = (dx + 0.5) % 1.0 - 0.5               # CP5: the short way round
+                if abs(dx) > deadzone:
+                    cx += dx * smooth
                 if abs(face["y"] - cy) > deadzone:
                     cy += (face["y"] - cy) * smooth
+            if wrap:
+                cx %= 1.0
             prev_spk = spk
         x = min(1.0, max(0.0, cx)) if cx is not None else 0.5
         y = min(1.0, max(0.0, cy)) if cy is not None else 0.4
-        out.append({"t": s["t"], "x": round(x, 4), "y": round(y, 4), "speaker": prev_spk})
+        x = round(x, 4)
+        out.append({"t": s["t"], "x": x % 1.0 if wrap else x, "y": round(y, 4), "speaker": prev_spk})
     return out
 
 
 def crop_at(ts: Sequence[float], xs: Sequence[float], ys: Sequence[float],
-            speakers: Sequence[int | None], t: float) -> tuple[float, float]:
+            speakers: Sequence[int | None], t: float, wrap: bool = False) -> tuple[float, float]:
     """Crop centre at time t (between ~6/s samples). Within one speaker it is interpolated (smooth);
     across a change of speaker it is a HARD CUT at the first sample of the new speaker - never a
     whip-pan through the space between two people.
     Invariants: HC1 between two samples with different speakers the result is exactly one of the
     two samples' positions (the old one before the later sample's time, the new one from it);
     HC2 between two samples with the same speaker it is the linear interpolation; HC3 outside the
-    sampled range it is the nearest sample."""
+    sampled range it is the nearest sample; HC4 wrap=True (360 footage): x is interpolated the
+    short way round the circle (0.98 -> 0.02 passes 0, not 0.5) and stays in [0, 1)."""
     import bisect
     n = len(ts)
     if n == 0:
@@ -507,6 +792,8 @@ def crop_at(ts: Sequence[float], xs: Sequence[float], ys: Sequence[float],
         return xs[i], ys[i]                        # hold the old speaker until the new sample: cut
     span = ts[j] - ts[i]
     f = (t - ts[i]) / span if span > 0 else 0.0
+    if wrap:
+        return (xs[i] + ((xs[j] - xs[i] + 0.5) % 1.0 - 0.5) * f) % 1.0, ys[i] + (ys[j] - ys[i]) * f
     return xs[i] + (xs[j] - xs[i]) * f, ys[i] + (ys[j] - ys[i]) * f
 
 

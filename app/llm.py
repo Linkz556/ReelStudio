@@ -16,6 +16,7 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 import time
 from typing import Callable
 
@@ -115,6 +116,27 @@ def should_reload(was_free: bool, used_mb: int, total_mb: int, min_share: float 
         return False
     crowded_now = total_mb - used_mb < 0.1 * total_mb
     return (not was_free) or crowded_now
+
+
+def should_restore(home: str | None, offered: list[str], live: list[str], ours: str | None, emptied: bool,
+                   next_model: str | None = None) -> bool:
+    """Put the model the interactive apps use (`home`) back on the card? Only to undo what
+    ReelStudio itself did to the model server.
+    Invariants (tests/test_gpu.py):
+      HM1  never when there is no home model, the server does not offer it, or it is loaded
+      HM2  never over a model somebody else chose: when a model is loaded that ReelStudio did
+           not load itself, it stays
+      HM3  yes when ReelStudio emptied the server (unload_all) and it is still empty, or the
+           only model loaded is one ReelStudio loaded for a step ...
+      HM4  ... except when ReelStudio's very next step runs another local model (next_model):
+           that step loads its model at once, and loading `home` in between would only cost time"""
+    if not home or home not in offered or home in live:
+        return False
+    if next_model and next_model != home:
+        return False
+    if live:
+        return ours is not None and all(m == ours for m in live)
+    return emptied or ours is not None
 
 
 def is_router(listing: dict) -> bool:
@@ -250,9 +272,14 @@ def ensure_loaded(model: str, log: Callable[[str], None] = print, timeout: float
         was_free = _wait_for_vram(log)
         log(f"loading {model} in llama.cpp…")
         _load_and_wait(model, log, timeout)
+        _did["ours"], _did["emptied"] = model, False
         g = _gpu()
         if g is None or not should_reload(was_free, g[0], g[1], share):
             return
+        if attempt == 1:                       # GPU first, never silently second-best (app/gpu.py)
+            from . import gpu
+            gpu.warn(f"{model} runs partly on the CPU because other programs hold the graphics card's memory "
+                     f"({g[0] / 1024:.1f} of {g[1] / 1024:.0f} GB in use after loading)", log, kind="models")
         log(f"{model} landed mostly on the CPU ({g[0] / 1024:.1f} of {g[1] / 1024:.0f} GB on GPU)"
             + (" - reloading once" if attempt == 0 else " - continuing (slower)"))
 
@@ -269,18 +296,23 @@ def available_models() -> dict:
     }
 
 
-def unload_all(log: Callable[[str], None] = print, force: bool = False) -> None:
-    """Free VRAM before GPU-heavy steps (WhisperX, ComfyUI)."""
+def unload_all(log: Callable[[str], None] = print, force: bool = False) -> bool:
+    """Free VRAM before GPU-heavy steps (WhisperX, ComfyUI, video work that does not fit beside
+    a loaded model). True when it unloaded something."""
     if not force and not load_settings().get("llamacpp", {}).get("unload_before_gpu_steps", True):
-        return
+        return False
     try:
         listing = _listing()
         if not is_router(listing):
             if listing.get("data"):
                 log("llama.cpp: a plain llama-server cannot unload its model - if the next GPU step "
                     "runs out of memory, start it in router mode (README 'Install', step 3)")
-            return
+            return False
         live = loaded_models(listing)
+        if live:
+            from . import gpu
+            gpu.wait_for_interactive(log)      # never take a model away from under a running answer
+            _did["emptied"] = True
         for m in live:
             requests.post(f"{_base()}/models/unload", json={"model": m}, timeout=60)
         t0 = time.time()
@@ -288,8 +320,114 @@ def unload_all(log: Callable[[str], None] = print, force: bool = False) -> None:
             time.sleep(0.5)
         if live:
             log(f"llama.cpp: unloaded {', '.join(live)} to free VRAM (other apps reload on their next request)")
+        return bool(live)
     except Exception as e:  # server down - nothing is using VRAM anyway
         log(f"llama.cpp unload skipped ({e.__class__.__name__})")
+        return False
+
+
+# --------------------------------------------------------------------------- sharing the server with interactive apps
+#
+# The same llama.cpp server answers the glasses and the assistant (app/gpu.py, rule 3). Who is
+# being answered right now is in GET /slots (per model, on a router): one entry per slot with
+# "is_processing". ReelStudio's own requests are counted here (_mine) and taken off.
+
+_did = {"ours": None, "emptied": False}       # what ReelStudio last did to the server (for should_restore)
+_mine = 0
+_mine_lock = threading.Lock()
+
+
+class _Own:
+    """Marks one request of our own as in flight (`with _Own():`)."""
+
+    def __enter__(self) -> None:
+        global _mine
+        with _mine_lock:
+            _mine += 1
+
+    def __exit__(self, *exc) -> None:
+        global _mine
+        with _mine_lock:
+            _mine -= 1
+
+
+def interactive_busy() -> bool:
+    """Is the model server answering somebody else right now? False when it cannot be asked
+    (not running, no /slots): then nobody is using the card through it. Only LOADED models are
+    asked about - a question about another model would make the router load it."""
+    from . import gpu
+    try:
+        listing = _listing(timeout=2)
+        if is_router(listing):
+            states = {m["id"]: (m.get("status") or {}).get("value") for m in listing.get("data", [])}
+            if "loading" in states.values():          # somebody asked for a model (our own loads never
+                return True                           # look here: they wait for the load themselves)
+            ids = [i for i, st in states.items() if st == "loaded"]
+            urls = [(f"{_base()}/slots", {"model": i}) for i in ids]
+        else:
+            urls = [(f"{_base()}/slots", None)]
+        processing: list[dict] = []
+        for url, params in urls:
+            r = requests.get(url, params=params, timeout=2)
+            if r.ok and isinstance(r.json(), list):
+                processing += r.json()
+        return gpu.others_busy(processing, _mine)                                    # IW0
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        return False
+
+
+def changed_server() -> bool:
+    """Has ReelStudio emptied the model server or loaded a model on it since the last restore_home?"""
+    return _did["ours"] is not None or bool(_did["emptied"])
+
+
+def home_model() -> str | None:
+    """The model interactive apps expect to find loaded (settings llamacpp.home_model)."""
+    return (load_settings().get("llamacpp", {}).get("home_model") or "").strip() or None
+
+
+def restore_home(log: Callable[[str], None] = print, next_model: str | None = None) -> bool:
+    """Put the interactive apps' model back when ReelStudio emptied the server for a GPU step
+    (WhisperX, ComfyUI, video) or switched it to another model and is done (should_restore,
+    HM1-HM4). next_model: the local model ReelStudio's next step runs, if it runs one.
+    Returns whether it loaded it. Never raises over a server that is down or busy."""
+    home = home_model()
+    if not home or (_did["ours"] is None and not _did["emptied"]):
+        return False
+    try:
+        listing = _listing()
+        if not is_router(listing):
+            return False
+        offered = [m["id"] for m in listing.get("data", [])]
+        live = loaded_models(listing)
+        from . import gpu
+        if home in live:
+            # somebody asked for it while ReelStudio's GPU work held the card's memory: it may have
+            # been put mostly on the CPU - then it is loaded once more, now that there is room
+            g = _gpu() if _did["emptied"] and live == [home] else None
+            share = float(load_settings().get("llamacpp", {}).get("min_gpu_share", 0.6))
+            _did["ours"], _did["emptied"] = None, False
+            if g is None or not should_reload(False, g[0], g[1], share):
+                return False
+            gpu.wait_for_interactive(log)
+            log(f"{home} was loaded while the graphics card was busy and sits mostly on the CPU - loading it again")
+            requests.post(f"{_base()}/models/unload", json={"model": home}, timeout=60)
+            t0 = time.time()
+            while loaded_models(_listing()) and time.time() - t0 < 60:
+                time.sleep(0.5)
+            _load_and_wait(home, log, 900)
+            return True
+        if not should_restore(home, offered, live, _did["ours"], _did["emptied"], next_model):
+            return False
+        gpu.wait_for_interactive(log)
+        _wait_for_vram(log)
+        log(f"putting {home} back on the model server (other apps use it)…")
+        _load_and_wait(home, log, 900)
+        _did["ours"], _did["emptied"] = None, False
+        return True
+    except (requests.RequestException, RuntimeError, ValueError, KeyError) as e:
+        log(f"could not put {home} back on the model server ({e.__class__.__name__}) - it loads on its next request")
+        return False
 
 
 def resolve(spec: str) -> str:
@@ -371,15 +509,22 @@ def _partial_tag(text: str, tag: str) -> int:
 
 
 def _stream_local(payload: dict, label: str) -> str:
-    """POST a streaming chat completion; forward thinking + answer tokens to the sink."""
+    """POST a streaming chat completion; forward thinking + answer tokens to the sink.
+    A stopped job (app/cancel.py) ends the call: the connection is shut from the stopping
+    thread, so a read that waits for the next token returns at once, and llama.cpp stops
+    generating when its client is gone. Only the wait for the response to BEGIN cannot be cut
+    short; the job then stops at the first byte."""
+    from . import cancel
     hb = _Heartbeat(label)
+    undo = lambda: None
     out, in_think, carry = [], False, ""
     recent, since_check, finish = "", 0, None
     payload = {"max_tokens": token_budget(True), **payload}
     try:
-        with requests.post(f"{_base()}/v1/chat/completions", json={**payload, "stream": True},
-                           stream=True, timeout=(10, 900)) as r:
+        with _Own(), requests.post(f"{_base()}/v1/chat/completions", json={**payload, "stream": True},
+                                   stream=True, timeout=(10, 900)) as r:
             r.raise_for_status()
+            undo = cancel.on_stop(lambda: _hang_up(r))
             for raw_b in r.iter_lines():          # bytes: decode UTF-8 ourselves (no charset header)
                 raw = raw_b.decode("utf-8", errors="replace") if raw_b else ""
                 if not raw or not raw.startswith("data:"):
@@ -426,11 +571,24 @@ def _stream_local(payload: dict, label: str) -> str:
             if carry and not in_think:
                 out.append(carry)
                 _emit("output", carry)
+    except requests.RequestException:
+        cancel.check()                    # the broken read is our own hang-up
+        raise
     finally:
+        undo()
         hb.stop()
+    cancel.check()                        # a stream cut by a stop is not an answer
     if finish == "length":
         raise ModelLoop(f"{label} hit its {payload['max_tokens']}-token budget before finishing")
     return _strip_think("".join(out))
+
+
+def _hang_up(r) -> None:
+    """Shut the socket under a streaming response so a blocked read in another thread returns."""
+    import socket
+    sock = getattr(getattr(r.raw, "connection", None), "sock", None) or getattr(getattr(r.raw, "_connection", None), "sock", None)
+    if sock is not None:
+        sock.shutdown(socket.SHUT_RDWR)
 
 
 NO_THINK = {"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False}}   # Gemma uses the first, Qwen templates the second
@@ -476,6 +634,8 @@ def chat(spec: str, system: str, user: str, temperature: float = 0.4,
     if provider == LOCAL:
         ensure_server(log)
         ensure_loaded(model, log)
+        from . import gpu
+        gpu.wait_for_interactive(log)          # our question waits while somebody else is being answered
     _emit("call_start", {"model": spec, "prompt": f"{system}\n\n---\n\n{user}", "think": think})
     t0 = time.time()
     try:
@@ -543,6 +703,8 @@ def vision_json(spec: str, prompt: str, image_path, log: Callable[[str], None] =
         raise ValueError(f"vision check needs a local llama.cpp vision model, got '{spec}'")
     ensure_server(log)
     ensure_loaded(model, log)
+    from . import gpu
+    gpu.wait_for_interactive(log)
     img = Image.open(image_path).convert("RGB")
     img.thumbnail((max_side, max_side))
     buf = io.BytesIO()

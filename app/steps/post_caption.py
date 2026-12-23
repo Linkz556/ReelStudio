@@ -17,9 +17,15 @@ def run(ctx) -> None:
     tl = read_json(ctx.out("assemble") / "timeline.json")
     cuts = read_json(ctx.out("cut") / "cuts.json")
     ovs = read_json(ctx.out("overlay_check") / "overlays.json")["overlays"]
-    script = " ".join(s["text"] for s in tl["sentences"])
+    # a teaser hook is heard again in full later: the script has those words once
+    teaser = (tl.get("hook") or {}).get("kind") == "preview"
+    script = " ".join(s["text"] for s in tl["sentences"] if not (teaser and s.get("part") == "hook"))
+    plot = tl.get("plot") or {}
+    goal = {"journey": "the viewer should want to follow the creator's journey",
+            "learn": "the viewer learns one thing", "try": "the viewer should want to try this"}.get(plot.get("goal"))
     reply = chat_json(ctx.model, SYSTEM,
-                      f"Topic: {cuts.get('topic', '')}\nHook: {tl['hook'].get('card_text', '')}\n"
+                      f"Topic: {cuts.get('topic', '')}\nHook: {(tl.get('hook') or {}).get('card_text', '')}\n"
+                      + (f"Goal of the video: {goal}\n" if goal else "") +
                       f"Transcript of the final video:\n{script}", log=ctx.log)
     tags = " ".join("#" + t.lstrip("#").replace(" ", "") for t in reply.get("hashtags", []))
     credits = [f"{_plain(o.get('creator', '')) or 'unknown'} ({_plain(o['license'])}, {o['source']})"

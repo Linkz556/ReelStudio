@@ -9,12 +9,14 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import date, datetime
 from pathlib import Path
 
-from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.requests import ClientDisconnect
 
 from . import core
 
@@ -39,6 +41,7 @@ async def _lifespan(_app: FastAPI):
             _mark_interrupted(p)
         except (StateError, OSError) as e:          # one unreadable project must not stop the server
             print(f"could not tidy up {p.slug}: {e}")
+    _drop_unfinished_uploads()
     tasks = [asyncio.create_task(_gpu_pusher()), asyncio.create_task(_post_scheduler())]
     yield
     for t in tasks:
@@ -48,6 +51,9 @@ async def _lifespan(_app: FastAPI):
 
 def _mark_interrupted(p: Project) -> None:
     st = p.state
+    if st["status"] == "stopping":                  # the user had pressed STOP: that is what it is
+        from .pipeline import mark_stopped
+        return mark_stopped(p.slug)
     if st["status"] not in ("running", "queued"):
         return
     for name, s in st["steps"].items():
@@ -131,15 +137,34 @@ def _not_busy(slug: str) -> None:
         raise HTTPException(409, "this project is already running or queued - wait for it to finish")
 
 
-def _inbox_videos() -> list[str]:
-    """Videos waiting in Inbox/. A file stays there until its project's ingest step moves it, so
-    one that a queued or running project already owns is not offered (or started) again."""
+def _inbox_entries(waiting: bool | None = False) -> list:
+    """What waits in Inbox/, one entry per future project: a plain video, or the files of one
+    Insta360 recording together (insta360.inbox_entries, E1). A file stays in Inbox/ until its
+    project's ingest step moves it, so an entry with a file that a queued or running project
+    already owns is not offered (or started) again. waiting=True: the recordings that cannot
+    be run yet instead (a lens file is still missing); waiting=None: both."""
+    from .insta360 import inbox_entries
     INBOX.mkdir(parents=True, exist_ok=True)       # the user may have deleted the folder
-    taken = {Path(p.state.get("source_path", "")) for p in Project.all()
-             if p.state.get("status") in ("queued", "running")}
-    return sorted(p.name for p in INBOX.iterdir()
-                  if p.is_file() and p.suffix.lower() in VIDEO_EXT and not p.name.startswith(".")
-                  and p not in taken)
+    taken: set[Path] = set()
+    for p in Project.all():
+        st = p.state
+        if st.get("status") not in ("queued", "running", "stopping"):
+            continue
+        src = Path(st.get("source_path") or "")
+        taken.add(src)
+        group = st.get("insta360") if isinstance(st.get("insta360"), dict) else {}
+        for name in [*(group.get("masters") or []), group.get("proxy"), *(group.get("extras") or [])]:
+            if isinstance(name, str) and name:
+                taken.add(src.parent / Path(name).name)     # the group's files lie beside the first one
+    names = [p.name for p in INBOX.iterdir()
+             if p.is_file() and p.suffix.lower() in VIDEO_EXT and not p.name.startswith(".")]
+    return [e for e in inbox_entries(names, VIDEO_EXT)
+            if waiting in (None, bool(e.waiting_for)) and not any(INBOX / f in taken for f in e.files)]
+
+
+def _inbox_videos() -> list[str]:
+    """The names in the Inbox list (one per entry that can be run)."""
+    return [e.name for e in _inbox_entries()]
 
 
 def _open_path(path: Path, app_cmd: str | None = None) -> dict:
@@ -185,11 +210,21 @@ def doctor(full: bool = False):
 @app.get("/api/state")
 def state():
     j = jobs()
+    inbox = _inbox_videos()
+    entries = _inbox_entries(waiting=None)
     return {
         "steps": [{"name": n, "title": t, "kind": k} for n, t, k in STEPS],
         "settings": _public(load_settings()),
-        "inbox": _inbox_videos(),
-        "projects": [p.state for p in Project.all()],
+        "inbox": inbox,
+        # Insta360 recordings: what the entry is made of (the badge beside its name), and the
+        # ones that are not offered yet with the reason
+        "inbox_info": {e.name: {"badge": e.badge, "files": list(e.files)} for e in entries
+                       if e.insta360 and not e.waiting_for},
+        "inbox_waiting": [{"name": e.name, "why": e.waiting_for} for e in entries if e.waiting_for],
+        "upload": {"max_bytes": _upload_limit(), "ext": sorted(VIDEO_EXT)},      # the page checks before it sends
+        # kind / parent / plot_of / plot_id are always there (None when the project has none)
+        "projects": [{"kind": None, "parent": None, "plot_of": None, "plot_id": None, **p.state}
+                     for p in Project.all()],
         "current": j.current, "queue": j.pending(),
     }
 
@@ -263,11 +298,15 @@ _run_lock = threading.Lock()
 def run(files: list[str] | None = Body(None, embed=True)):
     started = []
     with _run_lock:                                # two clicks at once must not both take a file
-        free = _inbox_videos()
-        for name in ([Path(f).name for f in files] if files else free):
-            if name not in free:
+        entries = _inbox_entries()
+        by_file = {f: e for e in entries for f in e.files}     # any file of a recording names the recording
+        wanted = [by_file.get(Path(f).name) for f in files] if files else entries
+        done: set[str] = set()
+        for e in wanted:
+            if e is None or e.name in done:
                 continue
-            p = Project.create(INBOX / name)
+            done.add(e.name)
+            p = Project.create(INBOX / e.name, e.group)
             jobs().submit(p.slug)
             started.append(p.slug)
     return {"started": started}
@@ -347,19 +386,124 @@ def rerun(slug: str, step: str = Body(..., embed=True)):
     return {"ok": True}
 
 
-@app.post("/api/projects/{slug}/hook")
-def choose_hook(slug: str, hook_id: int = Body(..., embed=True)):
+STOP_WAIT = 10.0        # seconds the stop request waits for the running step to let go
+
+
+@app.post("/api/projects/{slug}/stop")
+def stop(slug: str):
+    """The STOP button (pipeline.JobQueue.stop, invariants ST1-ST6).
+    Waiting -> out of the queue, "stopped". Running -> the step is told to stop and the programs
+    it started are ended; the answer comes when nothing runs for the project any more
+    ("stopped") or, when the step is inside something that cannot be interrupted, after
+    STOP_WAIT seconds ("stopping" - it becomes "stopped" by itself, and the page is told over
+    the live stream). Neither running nor waiting -> 409. The queue goes on with the next one."""
     p = _project(slug)
-    try:
-        options = (core.read_json(step_path(p, "hooks") / "hooks.json") or {}).get("options", [])
-    except FileNotFoundError:
-        options = []
-    if hook_id not in [h.get("id") for h in options]:
-        raise HTTPException(400, "no such hook for this project")
-    _not_busy(slug)
-    p.update(selected_hook=hook_id)
-    jobs().submit(slug, "assemble")
+    was = jobs().stop(slug)
+    if was == "stopping":
+        raise HTTPException(409, "this project is already stopping - the current step is letting go")
+    if was is None:
+        if p.state.get("status") not in ("running", "queued", "stopping"):
+            raise HTTPException(409, "this project is not running or queued - there is nothing to stop")
+        from .pipeline import mark_stopped
+        mark_stopped(slug)                         # ST1: it only said so; nothing runs for it
+        was = "stale"
+    elif was == "running":
+        jobs().wait_until_idle(slug, STOP_WAIT)
+    from .pipeline import current_slug
+    return {"ok": True, "was": was, "status": Project(current_slug(slug) or slug).state.get("status")}
+
+
+# ------------------------------------------------------------------ recordings, clips, plots
+# docs/plots-and-pacing-plan.md, "API contract". The three GETs only read (app/plots.py): opening
+# the page never moves or rewrites anything in a project, old or new.
+
+@app.get("/api/recordings")
+def recordings():
+    from . import plots
+    return plots.recordings()
+
+
+@app.get("/api/recordings/{slug}")
+def recording(slug: str):
+    from . import plots
+    _project(slug)
+    return plots.recording(slug)
+
+
+@app.get("/api/clips/{slug}/plots")
+def clip_plots(slug: str):
+    from . import plots
+    _project(slug)
+    return plots.clip_plots(slug)
+
+
+def _clip(slug: str) -> Project:
+    """The clip named in a URL (a plot reel's name means its clip). 400 for a recording with
+    several topics: its clips have the plots."""
+    from .pipeline import current_slug, is_plot_reel
+    p = _project(slug)
+    st = p.state
+    if is_plot_reel(st):
+        p = _project(current_slug(str(st["plot_of"])) or "")
+        st = p.state
+    if st.get("kind") == "source":
+        raise HTTPException(400, "this is a recording with several clips - plots belong to one clip")
+    return p
+
+
+@app.post("/api/clips/{slug}/plot")
+def choose_plot(slug: str, plot_id: int = Body(..., embed=True)):
+    """Remember which plot of the clip is shown. Never renders anything."""
+    from . import plots
+    p = _clip(slug)
+    if plot_id not in [x.get("id") for x in plots.load(p).get("plots", [])]:
+        raise HTTPException(400, "no such plot for this clip")
+    p.update(selected_plot=plot_id)
     return {"ok": True}
+
+
+_render_lock = threading.Lock()
+
+
+@app.post("/api/clips/{slug}/plots/{plot_id}/render")
+def render_plot(slug: str, plot_id: int):
+    """RENDER ANYWAY: make and queue the reel of a held plot (one with a weak ending).
+    409 when that plot already has a reel (rendered, running or waiting)."""
+    from . import plots
+    p = _clip(slug)
+    plot = next((x for x in plots.load(p).get("plots", []) if x.get("id") == plot_id), None)
+    if plot is None:
+        raise HTTPException(404, "no such plot for this clip")
+    with _render_lock:                             # two clicks make one reel
+        if jobs().busy(p.slug):
+            raise HTTPException(409, "this clip is being planned right now - wait for it to finish")
+        if plot_id in plots.reels_of(p.slug):
+            raise HTTPException(409, "this plot is already rendered or queued")
+        reel = plots.make_reel(p, plot)
+        jobs().submit(reel, "cut")
+    BUS.publish({"type": "project", "slug": p.slug, "state": p.state})
+    return {"ok": True, "reel": reel}
+
+
+@app.post("/api/clips/{slug}/replan")
+def replan(slug: str):
+    """Run the Plot step again. The reels of the old plots are set aside in Projects/_old/
+    (never deleted). 409 when a plot is approved, or the clip or one of its reels is busy."""
+    from . import plots
+    p = _clip(slug)
+    reels = plots.reels_of(p.slug)
+    if jobs().busy(p.slug) or any(jobs().busy(r) for r in reels.values()):
+        raise HTTPException(409, "this clip or one of its plots is running or queued - wait, or stop it first")
+    states = {r: Project(r).state for r in reels.values()}
+    if any(st.get("status") == "approved" for st in states.values()) or p.state.get("status") == "approved":
+        raise HTTPException(409, "a plot of this clip is approved - unapprove it before planning again")
+    if any(_held(st) for st in states.values()):
+        raise HTTPException(409, "a plot of this clip is on the calendar - approve or reject it before planning again")
+    if any(st.get("status") in ("running", "queued", "stopping") for st in states.values()):
+        raise HTTPException(409, "a plot of this clip is running or queued - wait, or stop it first")
+    moved = plots.archive_reels(p)
+    jobs().submit(p.slug, "plot")
+    return {"ok": True, "archived": moved}
 
 
 _making: set[tuple[str, int]] = set()      # (source project, clip) being cut right now
@@ -433,11 +577,57 @@ def approve(slug: str):
         shutil.copy2(p.dir / "caption.md", dest / "caption.md")
     p.update(status="approved", finished_path=str(dest), approved_at=time.time())
     try:
+        _take_slot(p)                              # HO1: a new version goes out on the old one's day
         planner_state()                            # lands on the calendar right away
     except ScheduleError:
         pass                                       # the reel IS approved; the planner tab says what is wrong
     BUS.publish({"type": "planner"})
     return {"ok": True, "path": str(dest)}
+
+
+def _take_slot(reel: Project) -> None:
+    """An approved plot reel takes over the calendar slot its clip holds from before the clip was
+    made again (planner.hand_over HO1/HO2). The old video stays in Finished/, off the calendar."""
+    from .pipeline import current_slug
+    from .planner import hand_over
+    clip = current_slug(str(reel.state.get("plot_of") or ""))
+    if not clip:
+        return
+    with file_lock(SCHEDULE):
+        old = _entries()
+        entries = hand_over(old, clip, reel.slug)
+        if entries == old:
+            return
+        core.write_json(SCHEDULE, {"entries": entries})
+    c = Project(clip)
+    c.update(approved_at=None, finished_path=None,
+             replaced={"by": reel.slug, "approved_at": c.state.get("approved_at"), "finished_path": c.state.get("finished_path")})
+
+
+def _give_slot_back(reel: Project) -> None:
+    """The new version is unapproved or rejected after all: the video it replaced goes out on that
+    day again (HO1), as long as it is still in Finished/. Call it before planner_state drops the entry."""
+    from .pipeline import current_slug
+    from .planner import hand_over
+    clip = current_slug(str(reel.state.get("plot_of") or ""))
+    was = Project(clip).state.get("replaced") if clip else None
+    if not isinstance(was, dict) or was.get("by") != reel.slug or not (FINISHED / clip / f"{clip}.mp4").is_file():
+        return
+    with file_lock(SCHEDULE):
+        old = _entries()
+        entries = hand_over(old, reel.slug, clip)
+        if entries == old:
+            return
+        Project(clip).update(approved_at=was.get("approved_at"), finished_path=was.get("finished_path"), replaced=None)
+        core.write_json(SCHEDULE, {"entries": entries})
+
+
+def _held(st: dict) -> bool:
+    """Approved once, never unapproved or rejected, and its video is still in Finished/: the reel is
+    only being made again, so it keeps its calendar slot (planner SY2)."""
+    slug = st["slug"]
+    return bool(st.get("approved_at")) and st.get("status") not in ("approved", "rejected") \
+        and (FINISHED / slug / f"{slug}.mp4").is_file()
 
 
 @app.post("/api/projects/{slug}/unapprove")
@@ -460,7 +650,8 @@ def unapprove(slug: str):
             raise HTTPException(409, f"could not remove Finished/{slug} ({e.strerror or type(e).__name__}) "
                                      "- it is still approved") from None
         p.update(status="awaiting_review", finished_path=None, approved_at=None)
-        planner_state()                            # SY2: the reel leaves the calendar
+        _give_slot_back(p)                         # the video it replaced takes its day again
+        planner_state()                            # SY2: else the reel leaves the calendar
     BUS.publish({"type": "planner"})
     return {"ok": True}
 
@@ -469,6 +660,10 @@ def unapprove(slug: str):
 def reject(slug: str, note: str = Body("", embed=True)):
     p = _project(slug)
     _not_busy(slug)                                # the pipeline would overwrite the status
+    try:
+        _give_slot_back(p)
+    except ScheduleError:
+        pass                                       # the planner tab says what is wrong
     p.update(status="rejected", notes=p.state.get("notes", []) + [note] if note else p.state.get("notes", []))
     return {"ok": True}
 
@@ -490,6 +685,110 @@ def open_in(slug: str, what: str = Body(..., embed=True)):
 def open_inbox():
     INBOX.mkdir(parents=True, exist_ok=True)
     return _open_path(INBOX)
+
+
+# ------------------------------------------------------------------ transfer: videos in from another device, reels out
+# The name rules are app/transfer.py (U1-U3, D1); this is the IO. Invariants (tests/test_transfer.py):
+#   T1  a video shows up in Inbox/ only when all of it has arrived: it is written under a hidden
+#       ".upload-*.part" name (never listed, never run) and renamed at the end. An upload that
+#       is cancelled, cut off, too big or refused leaves nothing behind.
+#   T2  an upload never replaces a file: a name that is taken gets " (2)" - except an Insta360
+#       file (.insv / .lrv), which is refused instead (409): its name pairs it with its other
+#       files, so it is stored under the camera's name or not at all (U4).
+#   T3  the upload is never held in memory: it is streamed to disk chunk by chunk.
+#   T4  nothing a client sends (name, size, body) gives a 5xx or a file outside Inbox/.
+
+_upload_lock = threading.Lock()
+DISK_RESERVE = 2 * 1024 ** 3           # an upload never fills the disk: this much stays free
+
+
+def _upload_limit() -> int:
+    """Largest upload in bytes: settings transfer.max_upload_gb (20 when missing or unusable)."""
+    gb = (load_settings().get("transfer") or {}).get("max_upload_gb")
+    if isinstance(gb, bool) or not isinstance(gb, (int, float)) or not 0 < gb <= 1000:
+        gb = 20
+    return int(gb * 1024 ** 3)
+
+
+def _drop_unfinished_uploads() -> None:
+    """Uploads that were under way when the server stopped (T1)."""
+    try:
+        for part in INBOX.glob(".upload-*.part"):
+            part.unlink(missing_ok=True)
+    except OSError as e:
+        print(f"could not tidy up unfinished uploads: {e}")
+
+
+@app.post("/api/inbox/upload")
+async def upload(request: Request, name: str = ""):
+    """One video from the device the browser runs on, into Inbox/. The request body is the file
+    itself (not a form), so it can be streamed; the file name is the `name` parameter."""
+    from .transfer import NameTaken, safe_name, upload_name
+    try:
+        clean = safe_name(name, tuple(sorted(VIDEO_EXT)))                         # T4 (U1)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    limit = _upload_limit()
+    too_big = HTTPException(413, f"the video is too big (over {limit / 1024 ** 3:g} GB) - "
+                                 "raise transfer.max_upload_gb in the settings to allow it")
+    declared = request.headers.get("content-length", "")
+    declared = int(declared) if declared.isdigit() else None
+    if declared is not None and declared > limit:
+        raise too_big
+    part = None
+    try:
+        INBOX.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(INBOX).free < (declared or 0) + DISK_RESERVE:
+            raise HTTPException(413, "not enough free disk space on the ReelStudio computer for this video")
+        part = INBOX / f".upload-{uuid.uuid4().hex}.part"                        # T1
+        size = 0
+        with open(part, "wb") as f:
+            async for chunk in request.stream():                                 # T3
+                size += len(chunk)
+                if size > limit:
+                    raise too_big
+                await asyncio.to_thread(f.write, chunk)
+        if size == 0:
+            raise HTTPException(400, "the upload was empty - send the video file as the request body")
+        if declared is not None and size != declared:
+            raise HTTPException(400, "the upload was cut off - send it again")
+        with _upload_lock:                                                       # T2: two uploads, one name
+            final = INBOX / upload_name(clean, [p.name for p in INBOX.iterdir()])
+            part.replace(final)
+    except NameTaken as e:
+        raise HTTPException(409, str(e)) from None
+    except ClientDisconnect:
+        raise HTTPException(400, "the upload was cancelled") from None
+    except OSError as e:
+        raise HTTPException(409, f"could not save the video ({e.strerror or type(e).__name__})") from None
+    finally:
+        if part is not None:
+            try:
+                part.unlink(missing_ok=True)                                     # T1: gone unless it was renamed
+            except OSError:
+                pass
+    BUS.publish({"type": "inbox"})
+    return {"ok": True, "name": final.name, "size": size}
+
+
+def _as_download(video: Path, title, slug: str) -> FileResponse:
+    """A reel as a file to keep: the browser saves it (attachment) under the reel's title."""
+    from .transfer import download_name
+    return FileResponse(video, media_type="video/mp4", filename=download_name(title, slug))
+
+
+@app.get("/api/projects/{slug}/download")
+def download(slug: str):
+    """The rendered reel of this project, to save on the device that asks."""
+    p = _project(slug)
+    video = p.dir / "render" / f"{slug}.mp4"
+    try:
+        there = video.is_file()
+    except (OSError, ValueError):
+        there = False
+    if not there:
+        raise HTTPException(404, "nothing rendered yet")
+    return _as_download(video, p.state.get("title"), slug)
 
 
 # ------------------------------------------------------------------ post planner
@@ -546,8 +845,12 @@ def _thumb(slug: str) -> Path | None:
     with file_lock(thumb):                         # two calendars open: one ffmpeg, not two writers
         if not thumb.exists() or thumb.stat().st_mtime < video.stat().st_mtime:
             tmp = thumb.with_name("thumb.tmp.jpg")
-            for at in ("1.5", "0"):                # a reel shorter than 1.5 s still gets its first frame
-                subprocess.run([find("ffmpeg") or "ffmpeg", "-v", "error", "-y", "-ss", at, "-i", str(video),
+            from . import gpu
+            # the graphics card decodes first; the plain run after it is the CPU (one frame: no warning)
+            for at, on_gpu in [(at, g) for g in ([True, False] if gpu.wanted("video") else [False]) for at in ("1.5", "0")]:
+                # a reel shorter than 1.5 s still gets its first frame
+                subprocess.run([find("ffmpeg") or "ffmpeg", "-v", "error", "-y", *gpu.decode_args(on_gpu), "-ss", at,
+                                "-i", str(video),
                                 "-frames:v", "1", "-vf", "scale=180:-2:out_range=full,format=yuvj420p",
                                 "-q:v", "4", str(tmp)], timeout=30,
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -563,13 +866,15 @@ def planner_state() -> dict:
     from . import publish
     from .planner import first_day, sync, window
     cfg = _planner_cfg()
-    approved = [p.state for p in Project.all()
-                if p.state.get("status") == "approved" and (FINISHED / p.slug / f"{p.slug}.mp4").is_file()]
+    states = [p.state for p in Project.all()]
+    held = {st["slug"] for st in states if _held(st)}
+    approved = [st for st in states
+                if st.get("status") == "approved" and (FINISHED / st["slug"] / f"{st['slug']}.mp4").is_file()]
     approved.sort(key=lambda st: _number(st.get("approved_at")) or _number(st.get("updated")))
     with file_lock(SCHEDULE):                                                      # P2
         old = _entries()
         entries = sync(old, [st["slug"] for st in approved], first_day(datetime.now(), cfg["post_time"]),
-                       cfg["per_day"], cfg["post_time"], cfg["platforms"])
+                       cfg["per_day"], cfg["post_time"], cfg["platforms"], held)
         if entries != old:
             core.write_json(SCHEDULE, {"entries": entries})
     info = {st["slug"]: st for st in approved}
@@ -689,8 +994,9 @@ def planner_entry(slug: str = Body(...), platforms: list[str] | None = Body(None
 
 
 @app.get("/api/finished/{slug}/{what}")
-def finished_file(slug: str, what: str):
-    """The approved copy of a reel, for the calendar: its video or a thumbnail."""
+def finished_file(slug: str, what: str, download: bool = False):
+    """The approved copy of a reel, for the calendar: its video or a thumbnail.
+    download=true sends the video as a file to keep, named after the reel."""
     plain = not slug.startswith(".") and not any(c in slug for c in "/\\\0")
     try:
         if not plain or what not in ("video", "thumb"):
@@ -700,6 +1006,8 @@ def finished_file(slug: str, what: str):
             raise HTTPException(404)
     except (OSError, ValueError, subprocess.SubprocessError):     # a 5000-character name, no ffmpeg, a hung ffmpeg
         raise HTTPException(404) from None
+    if download is True and what == "video":
+        return _as_download(f, Project(slug).state.get("title"), slug)
     return FileResponse(f)
 
 

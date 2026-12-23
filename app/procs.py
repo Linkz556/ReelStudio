@@ -26,9 +26,11 @@ def spawn_detached(cmd: list[str], cwd: Path, log_path: Path, env: dict | None =
         kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
     else:
         kw["start_new_session"] = True
+    from . import cancel
     try:
-        return subprocess.Popen(cmd, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=log,
-                                stderr=subprocess.STDOUT, env=env, **kw)
+        with cancel.untracked():            # it outlives the job that happened to need it first
+            return subprocess.Popen(cmd, cwd=str(cwd), stdin=subprocess.DEVNULL, stdout=log,
+                                    stderr=subprocess.STDOUT, env=env, **kw)
     finally:
         log.close()
 

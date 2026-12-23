@@ -109,13 +109,17 @@ def explain(exc: BaseException) -> str | None:
     return None
 
 
-def melt_missing_plugins(melt: str) -> list[str]:
+SPLIT_PLUGIN = ("filters", "qtblend", "MLT's qt module")     # the Transform effect a split layout uses
+
+
+def melt_missing_plugins(melt: str, extra: tuple = ()) -> list[str]:
     """MLT plug-ins the generated Kdenlive project needs that this melt does not have.
     Without frei0r.cairoblend melt still exits 0 - and writes a black video with only the
-    captions on it - so this must be checked before rendering, not after."""
+    captions on it - so this must be checked before rendering, not after. `extra` = further
+    (query, service, what) a particular project needs (SPLIT_PLUGIN when it has a split)."""
     missing = []
     for query, service, what in (("transitions", "frei0r.cairoblend", "frei0r-plugins"),
-                                 ("filters", "avfilter.subtitles", "MLT's avfilter module")):
+                                 ("filters", "avfilter.subtitles", "MLT's avfilter module"), *extra):
         try:
             out = subprocess.run([melt, "-query", query], capture_output=True, text=True,
                                  timeout=60, errors="replace")

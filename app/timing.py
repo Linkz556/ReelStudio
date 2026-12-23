@@ -300,20 +300,29 @@ def hook_first(keep: Sequence[Sequence[int]], hook: Sequence[int] | None,
 
 
 def out_to_src(clips: Sequence[dict], out_frame: int) -> int | None:
-    """Output frame -> source frame. Inverse of src_to_out on the timeline.
-    Invariant TM1: src_to_out(out_to_src(f)) == f for every f in [0, total)."""
+    """Output frame -> source frame: every output frame shows exactly one source frame.
+    Invariant TM1: out_frame is in src_to_outs(clips, out_to_src(clips, out_frame)) for every
+    out_frame in [0, total) - and when no source frame is in the reel twice,
+    src_to_out(out_to_src(f)) == f."""
     for c in clips:
         if c["out_in"] <= out_frame < c["out_out"]:
             return c["src_in"] + out_frame - c["out_in"]
     return None
 
 
+def src_to_outs(clips: Sequence[dict], src_frame: int) -> list[int]:
+    """Source frame -> EVERY output frame that shows it, in output order: none when it was cut,
+    two when the moment is a teaser hook AND plays again in its sentence.
+    Invariant TM2: out_to_src(clips, f) == src_frame for every f returned, and no other output
+    frame shows src_frame."""
+    return [c["out_in"] + src_frame - c["src_in"] for c in clips if c["src_in"] <= src_frame < c["src_out"]]
+
+
 def src_to_out(clips: Sequence[dict], src_frame: int) -> int | None:
-    """Source frame -> output frame, None if that frame was cut."""
-    for c in clips:
-        if c["src_in"] <= src_frame < c["src_out"]:
-            return c["out_in"] + src_frame - c["src_in"]
-    return None
+    """Source frame -> the FIRST output frame that shows it, None if that frame was cut.
+    A reel with a teaser shows some source frames twice: use src_to_outs for all of them."""
+    found = src_to_outs(clips, src_frame)
+    return found[0] if found else None
 
 
 # --------------------------------------------------------------------------- captions

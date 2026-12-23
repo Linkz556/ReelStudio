@@ -1,170 +1,143 @@
-"""4. Clip & Cut.
+"""6. Pace & Cut: one plot -> the stretches of the recording its reel plays, in play order.
 
-Pass A (LLM): the model lists the transcript segments to KEEP (on-topic, last good take)
-- aiming for the target length; every segment it leaves out is cut.
-Pass B (rules): inside what's left, drop filler words and any pause longer than
-`max_pause`.
-Output: cuts.json - keep[] intervals (source seconds) and removed[] intervals,
-each with a human-readable reason. Edit `llm_removed` / `force_keep` in this file
-and re-run from this step to override the model.
+No model: the Plot step decided WHAT is said; this step decides where the cuts fall
+(app/pace_math.py, PC-A / PC-B):
+  - a pause up to cutting.max_pause (0.8 s) between words that follow each other is left alone:
+    no cut there;
+  - a longer pause is shortened to cutting.pause_target (0.6 s), cut inside the silence; where
+    the reel goes from hook to middle to ending to call to action the beat is cutting.beat (0.8 s);
+  - every filler ("um", "uh" - cutting.fillers) is removed; a cut never lands inside a word;
+  - a teaser hook is one more stretch in front: its sentence plays again in full in its place.
+Output: cuts.json - order (word ranges), pieces (source seconds, play order), frames, and
+removed[] with a human-readable reason for the cut list in the app.
+To override the plot by hand: put segment ids in `llm_removed` ([{"id", "reason"}]) or
+`force_keep` ([ids]), set "locked": true and re-run from this step.
+To take single words out (a repeat, a false start): put them in `cut_words` ([{"i", "w"}], i = the
+word's number in the recording) and re-run from this step; no lock is needed.
 """
-import re
-
+from .. import plots
 from ..core import read_json, write_json
-from ..llm import chat_json
-from ..timing import (content_removals, keep_intervals, keep_to_removals, normalize_ids, normalize_removals,
-                      trim_dangling_end, trim_fragment_start, is_good_opener)
-
-SYSTEM = """You are the editor of a ~{target}s Instagram Reel: a talking-head video about
-local AI inference / computer science. You get the raw transcript as numbered segments,
-each with its length in seconds.
-List the segments to KEEP: the core explanation of ONE topic, intact and in order.
-Leave out segments that are off-topic, repeat information already said, are false starts
-or abandoned sentences, are earlier retakes (keep only the LAST good take), or are dead
-weight ("ok let me start", "is this recording"). Every segment you do not list is cut.
-Aim for {target}s of kept speech; never go under {min_s}s unless the raw is shorter.
-The reel must OPEN on a line that makes complete sense to someone who just scrolled in: the
-first kept segment must be marked [ok opener] AND state something on its own - never a line
-that continues an earlier thought ("Or what class you want to play", "really what you're
-looking for is...", "but the harness I recommend...") or needs an earlier line to make sense.
-The reel must END on a complete thought that lands the point: the last kept segment finishes
-the explanation or gives the takeaway. Never end on a question, a half-finished sentence, a
-reply or interjection ("right?", "exactly", "yeah") whose other half is cut, or a line that
-hands over to the other speaker. If the raw ends mid-conversation, stop at the last segment
-that completes the point.
-If nothing is usable as a reel, return an empty keep list.
-"keep" is the list of segment ids to keep, as plain integers.
-JSON schema: {{"topic": str, "keep": [int], "notes": str}}"""
-
-WORD_RE = re.compile(r"[^a-z']")
-
-
-def _norm(w: str) -> str:
-    return WORD_RE.sub("", w.lower())
+from ..pace_math import (filler_indexes, flat_words, hand_cuts, pace_settings, piece_frames, pieces_seconds, play_pieces,
+                         stretched)
+from ..plot_math import add_to_middle, play_order, segment_ranges
+from ..timing import normalize_removals
 
 
 def run(ctx) -> None:
     tr = read_json(ctx.out("transcribe") / "transcript.json")
     segs, dur = tr["segments"], tr["duration"]
     cfg = ctx.settings["cutting"]
-    target = ctx.settings["target_seconds"]
-    fillers = set(cfg["fillers"])
+    fps = ctx.settings["fps"]
+    pace = pace_settings(cfg)
+    plan, plot = plots.plot_of_reel(ctx.project)
+    seg_ids = [g["id"] for g in segs]
+    by_id = {g["id"]: g for g in segs}
+    words = flat_words(segs)
+    removed_words = filler_indexes(words, cfg["fillers"])
+    ranges = segment_ranges(segs)
+    cta_ids = [i for i in plot.get("cta_ids") or [] if i in by_id]
 
-    # ---- Pass A: content decisions (or reuse hand-edited ones)
     path = ctx.dir / "cuts.json"
     prev = read_json(path) or {}
+    cut_words = hand_cuts(prev.get("cut_words"), words)                                    # HC1, HC2
+    by_hand = {c["i"] for c in cut_words} - removed_words
+    removed_words = removed_words | by_hand
+    if by_hand:
+        ctx.log("words you cut by hand: " + " ".join(c["w"] for c in cut_words))
+    llm_removed, force_keep = [], []
     if prev.get("locked"):
-        ctx.log("cuts.json is locked - reusing your hand-edited content decisions")
-        ctx.decide("content: which sentences to keep", "your hand-edited cut list", "cuts.json is locked")
-        llm_removed = normalize_removals(prev.get("llm_removed", []), [s["id"] for s in segs])
-        topic = prev.get("topic", "")
-    else:
-        listing = "\n".join(f"{s['id']}: ({s['end'] - s['start']:.1f}s)"
-                            f"{' [ok opener]' if is_good_opener(s['text']) else ''} {s['text']}" for s in segs)
-        reply = chat_json(ctx.model,
-                          SYSTEM.format(target=target, min_s=int(target * 0.6)),
-                          f"Raw length {dur:.0f}s. Segments:\n{listing}", log=ctx.log)
-        seg_ids = [s["id"] for s in segs]
-        if not isinstance(reply, dict):                    # a bare [3, 4, 9] reply = the keep list
-            reply = {"keep": reply}
-        if "keep" not in reply and "remove" in reply:      # an older-style reply still works
-            llm_removed = normalize_removals(reply["remove"], seg_ids)
-            llm_kept = [i for i in seg_ids if i not in {r["id"] for r in llm_removed}]
-        else:
-            llm_kept = normalize_ids(reply.get("keep", []), seg_ids)
-            llm_removed = keep_to_removals(llm_kept, seg_ids)                        # KR1-KR3
-        topic = reply.get("topic", "")
-        model_kept = list(llm_kept)
-        ctx.decide("content: which sentences to keep (model)", model_kept,
-                   str(reply.get("reason") or reply.get("notes") or "model's keep list (see model call 1)"),
-                   "cut SYSTEM prompt", topic=topic, target_seconds=target)
-        ended = trim_dangling_end(llm_kept, segs, min_keep=int(target * 0.6))         # TE1-TE4
-        if ended != llm_kept:
-            dropped = [g["text"] for g in segs if g["id"] in set(llm_kept) - set(ended)]
-            ctx.log(f"ending on a complete thought: dropped trailing {dropped}")
-        opened = trim_fragment_start(ended, segs, min_keep=int(target * 0.6))           # TS1-TS4
-        if opened != ended:
-            ctx.log("opening on a complete thought: dropped leading "
-                    f"{[g['text'] for g in segs if g['id'] in set(ended) - set(opened)]}")
-        if opened != llm_kept:
-            llm_kept = opened
-            llm_removed = keep_to_removals(llm_kept, seg_ids)
-        for g in segs:
-            i = g["id"]
-            if i not in model_kept:
-                choice, why, rule = "cut", "the model left it out", "cut SYSTEM prompt"
-            elif i not in ended:
-                choice, why, rule = "cut", ("the reel must not end on it (question, interjection or "
-                                            "fragment under 1s)"), "TE1-TE4"
-            elif i not in opened:
-                choice, why, rule = "cut", ("the reel must not open on it (continues an earlier thought or "
-                                            "too short to stand alone)"), "TS1-TS4"
-            else:
-                choice, why, rule = "keep", "the model kept it and no rule removed it", None
-            ctx.decide(f"sentence {i} [{g['start']:.1f}-{g['end']:.1f}s]", choice, why, rule,
-                       text=g["text"], opener_ok=is_good_opener(g["text"]))
-        if not llm_kept:
-            raise RuntimeError(f"the model kept no segments - nothing in this video is usable as a "
-                               f"reel (topic: {topic or 'none'}; notes: {reply.get('notes', '')})"[:400])
-        ctx.log(f"topic: {topic}")
-        ctx.log(f"model kept {len(llm_kept)} of {len(segs)} segment(s)")
-    ctx.progress(0.5)
-    force_keep = set(prev.get("force_keep", []))
-    removed_ids = content_removals(llm_removed, force_keep, [s["id"] for s in segs])   # C1-C2
+        llm_removed = normalize_removals(prev.get("llm_removed", []), seg_ids)
+        force_keep = [i for i in prev.get("force_keep", []) if i in by_id]
+        drop = {r["id"] for r in llm_removed} - set(force_keep)
+        middle = [{**p, "ids": [i for i in p["ids"] if i not in drop]} for p in plot["middle"]]
+        ending = [i for i in plot["ending"]["ids"] if i not in drop] or plot["ending"]["ids"][-1:]
+        plot = {**plot, "middle": [p for p in middle if p["ids"]], "ending": {"ids": ending}}
+        plot["body"] = [i for p in plot["middle"] for i in p["ids"]] + ending
+        plot = add_to_middle({**plot, "order_reason": plot.get("order_reason") or "hand edit"}, force_keep, seg_ids)
+        if plot["hook"].get("kind") == "preview" and plot["hook"]["seg"] not in plot["body"]:
+            plot = {**plot, "hook": {**plot["hook"], "kind": "claim"}}
+        ctx.log(f"cuts.json is locked - your hand edit is applied to the plot (removed {sorted(drop)}, "
+                f"added {force_keep})")
+        ctx.decide("content: which sentences play", "the plot with your hand edit", "cuts.json is locked")
 
-    # ---- Pass B: word-level keep list
-    kept_words, cut_words, removed = [], [], []
-    for s in segs:
-        if s["id"] in removed_ids:
-            removed.append({"start": s["start"], "end": s["end"], "kind": "content",
-                            "reason": removed_ids[s["id"]], "text": s["text"]})
-            cut_words += s["words"]
+    hook = plot["hook"]
+    order = play_order(plot, ranges, cta_ids)                                              # PO1-PO3
+    pieces = play_pieces(words, order, removed_words, dur, **pace)                         # PA1-PA6
+    if not pieces:
+        raise RuntimeError("this plot plays nothing - plan the clip again (RE-PLAN)")
+    frames = piece_frames(pieces, fps)                                                     # PF1-PF3
+    kept_len = pieces_seconds(pieces)
+
+    def text_of(p: dict) -> str:
+        return " ".join(words[i]["w"] for _, a, b in p["runs"] for i in range(a, b) if i not in removed_words)
+
+    # ---- what was left out, with reasons (the cut list in the app)
+    body = set(plot["body"])
+    played = {i for b in order for i in range(b["i0"], b["i1"])}
+    removed = []
+    for g in segs:
+        if g["id"] in body or g["id"] in cta_ids:
             continue
-        for w in s["words"]:
-            if _norm(w["w"]) in fillers:
-                removed.append({"start": w["s"], "end": w["e"], "kind": "filler",
-                                "reason": f"filler '{w['w']}'", "text": w["w"]})
-                cut_words.append(w)
-            else:
-                kept_words.append(w)
-
-    # speech islands: join words whose gap is <= max_pause, then pad (invariants K1-K3)
-    keep = keep_intervals(kept_words, dur, cfg["max_pause"], cfg["pad_before"], cfg["pad_after"],
-                          blocked=cut_words)                                          # K1-K4
-
-    # everything not kept and not already explained is a pause
-    cursor = 0.0
-    for s, e in keep + [[dur, dur]]:
-        if s - cursor > 0.05:
-            explained = any(r["start"] < s and r["end"] > cursor for r in removed)
-            if not explained:
-                removed.append({"start": round(cursor, 3), "end": round(s, 3), "kind": "pause",
-                                "reason": f"pause {s - cursor:.2f}s", "text": ""})
-        cursor = max(cursor, e)
+        a, b = ranges[g["id"]]
+        part = "the hook line is taken from it" if hook.get("mode") == "front" and hook["seg"] == g["id"] else None
+        removed.append({"start": g["start"], "end": g["end"], "kind": "content",
+                        "reason": part or "not in this plot", "text": g["text"]})
+    for i in sorted(played & removed_words):
+        w = words[i]
+        removed.append({"start": w["s"], "end": w["e"], "kind": "filler",
+                        "reason": f"cut by hand '{w['w']}'" if i in by_hand else f"filler '{w['w']}'", "text": w["w"]})
+    seq = [(i, b["role"]) for b in order for i in range(b["i0"], b["i1"]) if i not in removed_words]
+    odd = stretched(words, [i for i, _ in seq])                                            # SW1
+    if odd:
+        w = words[odd[0]]
+        ctx.warn(f"the transcript may have missed speech: {len(odd)} word(s) of this reel are impossibly long "
+                 f"(\"{w['w']}\" lasts {w['e'] - w['s']:.1f}s at {w['s']:.1f}s of the recording) - listen there; "
+                 "what is said may not be in the captions or the plan",
+                 words=[{"w": words[i]["w"], "s": words[i]["s"], "e": words[i]["e"]} for i in odd[:8]])
+    long_pauses = 0
+    for (i, _), (j, _) in zip(seq, seq[1:]):
+        gap = words[j]["s"] - words[i]["e"]
+        if j == i + 1 and gap > pace["keep_pause"]:
+            long_pauses += 1
+            removed.append({"start": round(words[i]["e"] + pace["long_pause"] / 2, 3),
+                            "end": round(words[j]["s"] - pace["long_pause"] / 2, 3), "kind": "pause",
+                            "reason": f"pause {gap:.2f}s shortened", "text": ""})
+    removed = [r for r in removed if r["end"] > r["start"]]
     removed.sort(key=lambda r: r["start"])
 
-    kept_len = sum(e - s for s, e in keep)
-    ctx.decide("word-level trim", f"{dur:.1f}s raw -> {kept_len:.1f}s kept",
-               f"fillers {sorted(fillers)} cut; silences over {cfg['max_pause']}s cut; "
-               f"{cfg['pad_before']}s / {cfg['pad_after']}s padding that never reaches a cut word",
-               "K1-K4", fillers_cut=sum(r["kind"] == "filler" for r in removed),
-               pauses_cut=sum(r["kind"] == "pause" for r in removed), keep_intervals=len(keep))
+    for g in segs:
+        role = ("call to action" if g["id"] in cta_ids else "ending" if g["id"] in plot["ending"]["ids"]
+                else "middle" if g["id"] in body else None)
+        ctx.decide(f"sentence {g['id']} [{g['start']:.1f}-{g['end']:.1f}s]", f"plays ({role})" if role else "cut",
+                   "the plot has it" if role else "the plot leaves it out", "PL3, PL7", text=g["text"])
+    fillers_cut = sum(r["kind"] == "filler" for r in removed)
+    ctx.decide("pace", f"{dur:.1f}s raw -> {kept_len:.1f}s in {len(pieces)} piece(s)",
+               f"pauses up to {pace['keep_pause']:g}s are left alone; longer ones are shortened to "
+               f"{pace['long_pause']:g}s ({pace['beat']:g}s between hook, middle, ending and call to action); "
+               f"fillers {sorted(set(cfg['fillers']))} are removed; no cut inside a word",
+               "PC-A, PC-B (PA1-PA6)", fillers_cut=fillers_cut, long_pauses_shortened=long_pauses, pieces=len(pieces))
     write_json(path, {
-        "topic": topic,
-        "locked": False,
-        "note": "Edit llm_removed / force_keep (segment ids) and set locked:true to override the model.",
+        "topic": plan.get("topic", ""),
+        "plot": {"id": plot.get("id"), "title": plot.get("title"), "goal": plot.get("goal"), "hook": hook,
+                 "middle": plot["middle"], "ending": plot["ending"], "cta_ids": cta_ids},
+        "locked": bool(prev.get("locked")),
+        "note": "Edit llm_removed ([{id, reason}]) / force_keep (segment ids) and set locked:true to override the plot.",
         "source_duration": round(dur, 3),
         "kept_duration": round(kept_len, 3),
         "llm_removed": llm_removed,
-        "kept_ids": [s["id"] for s in segs if s["id"] not in removed_ids],
+        "cut_words": cut_words,
+        "kept_ids": plot["body"] + cta_ids,
         "force_keep": sorted(force_keep),
-        "keep": [[round(s, 3), round(e, 3)] for s, e in keep],
+        "order": order,
+        "pieces": [{"s": p["s"], "e": p["e"], "role": p["runs"][0][0], "runs": p["runs"], "text": text_of(p)} for p in pieces],
+        "frames": frames,
+        "keep": [[p["s"], p["e"]] for p in pieces],
         "removed": removed,
     })
-    ctx.log(f"{dur:.1f}s raw -> {kept_len:.1f}s kept "
-            f"({sum(r['kind'] == 'filler' for r in removed)} fillers, "
-            f"{sum(r['kind'] == 'pause' for r in removed)} pauses, "
-            f"{sum(r['kind'] == 'content' for r in removed)} content cuts)")
-    if kept_len > target * 1.5:
-        ctx.log(f"note: still {kept_len:.0f}s - above target; review content cuts")
+    ctx.log(f"plot {int(plot.get('id') or 0) + 1} '{plot.get('title', '')}': {dur:.1f}s raw -> {kept_len:.1f}s in "
+            f"{len(pieces)} piece(s) ({fillers_cut} filler(s) removed, {long_pauses} long pause(s) shortened, "
+            f"{sum(r['kind'] == 'content' for r in removed)} sentence(s) not in the plot)")
+    if hook.get("mode") == "front":
+        ctx.log(f"hook ({hook['kind']}): \"{hook['text']}\""
+                + (" - its sentence plays again in full later" if hook["kind"] == "preview" else ""))
     ctx.artifact(path, "cut list with reasons")

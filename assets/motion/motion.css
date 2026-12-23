@@ -2,7 +2,7 @@
    Geometry mirrors app/graphics.py so the animated windows look exactly like the PNG ones. */
 :root {
   --red: #E53935; --black: #0A0A0A; --white: #FFFFFF;
-  --border: 6px; --shadow: 14px; --title-h: 48px;
+  --border: 6px; --shadow: 14px; --title-h: 72px;   /* motion_math.TITLE_H */
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { width: 1080px; height: 1920px; overflow: hidden; background: transparent; }
@@ -30,6 +30,10 @@ html, body { width: 1080px; height: 1920px; overflow: hidden; background: transp
   overflow: hidden; }
 .rs-win .body img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 40%;
   display: block; transform-origin: 50% 40%; }
+/* split panel: the same window, full width, no shadow, black up to the top of the frame.
+   It is opaque from its first frame to its last (motion.js never moves or fades it). */
+.rs-win.split .frame { box-shadow: none; }
+.rs-win.split .band { position: absolute; left: 0; right: 0; background: var(--black); }
 /* glitch ghosts: solid offset copies that flash during a glitch entrance */
 .rs-ghost { position: absolute; visibility: hidden; mix-blend-mode: normal; }
 .rs-ghost.red { background: var(--red); }

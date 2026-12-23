@@ -22,6 +22,8 @@ samples/
 *.mp4
 *.mov
 *.mkv
+*.insv
+*.lrv
 
 # Vendored third-party installs (setup.sh fetches them)
 vendor/ComfyUI/

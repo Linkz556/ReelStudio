@@ -29,15 +29,20 @@ def _chromium():
         pytest.skip(f"headless Chromium is not available: {e}")
 
 
+# the steps, in their folders steps/NN_name, of a reel made before plots existed
+OLD_STEPS = ["ingest", "transcribe", "split", "reframe", "cut", "hooks", "assemble", "overlay_plan", "overlays", "overlay_check",
+             "captions", "motion", "kdenlive", "render", "post_caption"]
+
+
 def _seed(home: Path) -> None:
-    """One reel waiting for review (rendered, with hooks and cuts) and one video in the Inbox."""
-    from app.pipeline import STEP_NAMES
+    """One reel from before plots existed, waiting for review (rendered, with hooks and cuts), as it
+    lies on the user's disk today, and one video in the Inbox."""
     p = home / "Projects" / SLUG
     (p / "render").mkdir(parents=True)
     make_video(p / "render" / f"{SLUG}.mp4", seconds=1)
     (p / "caption.md").write_text("First caption", encoding="utf-8")
     steps = {}
-    for i, name in enumerate(STEP_NAMES):
+    for i, name in enumerate(OLD_STEPS):
         (p / "steps" / f"{i + 1:02d}_{name}").mkdir(parents=True)
         steps[name] = {"status": "done", "progress": 1, "started": 100.0 + i, "ended": 101.0 + i, "artifacts": []}
     cut, hooks = p / "steps" / "05_cut", p / "steps" / "06_hooks"
@@ -99,10 +104,11 @@ def _project(app, slug=SLUG):
 
 
 def test_page_loads_with_all_step_cards_and_no_script_errors(page):
-    assert page.locator("#pipeline .step").count() == 15
+    from app.pipeline import STEPS
+    assert page.locator("#pipeline .step").count() == len(STEPS)
     assert page.locator("#pipeline .step .name").first.inner_text() == "INGEST"
     assert "READY REEL" in page.locator("#projHead h1").inner_text().upper()
-    assert page.locator("#projects li").count() >= 1 and page.locator("#inbox li").count() == 1
+    assert page.locator("#recordings li").count() >= 1 and page.locator("#inbox li").count() == 1
     page.wait_for_timeout(500)
     assert page.problems == []
 
@@ -116,11 +122,13 @@ def test_setup_banner_lists_what_is_missing_with_the_fix_and_can_be_closed(page)
     assert page.locator("#doctor").count() == 0
 
 
-def test_review_shows_the_video_hooks_caption_and_cuts(page):
+def test_review_of_an_older_reel_shows_its_video_caption_and_cuts(page):
+    """Made before plots: no plots, no empty section for them, and everything it had except the hook choice."""
     page.wait_for_selector("#reviewBody video")
     assert page.locator("#reviewBody video").get_attribute("src").startswith(f"/api/projects/{SLUG}/file")
     assert page.locator("#caption").input_value() == "First caption"
-    assert page.locator(".hook").count() == 2 and page.locator(".hook.sel .t").inner_text() == "HOOK ONE"
+    assert page.locator(".plot, #rvPlots h2, .hook").count() == 0 and "made before plots existed" in page.locator("#rvPlots").inner_text()
+    page.wait_for_selector(".cutbar")
     assert "20s → 12s" in page.locator("#reviewBody").inner_text().lower()
     assert "steps/05_cut/cuts.json" in page.locator("#reviewBody").inner_text()
     assert page.locator("#approve").is_enabled()
@@ -142,7 +150,7 @@ def test_saving_the_caption_writes_it_to_the_project(page, app):
 
 
 def test_changing_a_step_model_and_think_is_saved_to_the_local_settings(page, app):
-    card = page.locator('[data-step="cut"]')
+    card = page.locator('[data-step="plot"]')
     card.locator(".fold").click()
     card.locator("select.model").select_option("llamacpp:gemma-4")       # the configured one, offline
     think = card.locator(".think input")
@@ -150,9 +158,9 @@ def test_changing_a_step_model_and_think_is_saved_to_the_local_settings(page, ap
     think.click()
     page.locator(".toast", has_text="thinking").wait_for()               # this save, not an earlier toast
     local = json.loads((app.home / "config" / "settings.local.json").read_text())
-    assert local["think"]["cut"] is (not before)
+    assert local["think"]["plot"] is (not before)
     defaults = json.loads((Path(__file__).resolve().parent.parent / "config" / "settings.json").read_text())
-    assert defaults["think"]["cut"] is True                              # the tracked file is untouched
+    assert defaults["think"]["plot"] is before                            # the tracked file is untouched
     assert "(offline)" in card.locator("select.model").inner_text()
 
 
@@ -161,13 +169,13 @@ def test_step_log_is_shown_when_the_card_is_opened(page):
     if "folded" in (card.get_attribute("class") or ""):
         card.locator(".fold").click()
     card.locator(".toggle").click()
-    assert "kept 12.0s" in card.locator(".log").inner_text()
+    card.locator(".log", has_text="kept 12.0s").wait_for()
 
 
 def test_live_view_opens_and_closes(page):
-    page.locator('[data-step="hooks"] .step-title').click()
+    page.locator('[data-step="overlay_plan"] .step-title').click()
     page.wait_for_selector("#live[open]")
-    assert "HOOKS" in page.locator("#liveTitle").inner_text()
+    assert "OVERLAY PLAN" in page.locator("#liveTitle").inner_text()
     page.keyboard.press("Escape")
     page.wait_for_selector("#live:not([open])", state="attached")
 
@@ -176,7 +184,7 @@ def test_reject_saves_the_note(page, app):
     page.wait_for_selector("#reject")
     page.once("dialog", lambda d: d.accept("audio is clipped"))
     page.click("#reject")
-    page.wait_for_function(f"""() => [...document.querySelectorAll('#projects [data-slug]')]
+    page.wait_for_function(f"""() => [...document.querySelectorAll('#recordings [data-slug]')]
         .some(li => li.dataset.slug === '{SLUG}' && li.querySelector('.chip').textContent === 'REJECTED')""")
     st = _project(app)
     assert st["status"] == "rejected" and st["notes"] == ["audio is clipped"]
@@ -186,7 +194,7 @@ def test_approve_copies_the_reel_and_shows_where_it_went(page, app):
     """No desktop opener in this environment: the GUI must show the folder instead of failing silently."""
     page.wait_for_selector("#approve")
     page.click("#approve")
-    page.wait_for_function(f"""() => [...document.querySelectorAll('#projects [data-slug]')]
+    page.wait_for_function(f"""() => [...document.querySelectorAll('#recordings [data-slug]')]
         .some(li => li.dataset.slug === '{SLUG}' && li.querySelector('.chip').textContent === 'APPROVED')""")
     assert (app.home / "Finished" / SLUG / f"{SLUG}.mp4").stat().st_size > 1000
     assert (app.home / "Finished" / SLUG / "caption.md").exists()
@@ -197,20 +205,21 @@ def test_approve_copies_the_reel_and_shows_where_it_went(page, app):
 
 def test_running_a_broken_video_shows_the_reason_live_without_a_reload(page, app):
     page.locator("#inbox [data-run]").click()
-    page.wait_for_function("""() => [...document.querySelectorAll('#projects li .chip')]
+    page.wait_for_function("""() => [...document.querySelectorAll('#recordings li .chip')]
         .some(c => c.textContent === 'ERROR')""", timeout=30000)
-    card = page.locator('[data-step="ingest"]')
-    page.wait_for_function("""() => document.querySelector('[data-step="ingest"]').classList.contains('error')""")
+    card = page.locator('.step[data-step="ingest"]')
+    page.wait_for_function("""() => document.querySelector('.step[data-step="ingest"]').classList.contains('error')""")
     assert "cannot read broken take.mp4" in card.locator(".activity").inner_text()
     assert page.locator("#inbox li.empty").count() == 1            # the file left the Inbox
     slug = [p["slug"] for p in _state(app)["projects"] if p["slug"] != SLUG][0]
     assert _project(app, slug)["steps"]["ingest"]["status"] == "error"
 
 
-def test_rerun_button_is_refused_politely_for_unknown_hook(page, app):
+def test_the_hook_choice_that_re_rendered_a_reel_is_gone(page, app):
+    """Plots took its place (docs/plots-and-pacing-plan.md, "API contract")."""
     r = page.evaluate(f"""async () => (await fetch('/api/projects/{SLUG}/hook', {{method: 'POST',
-        headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{hook_id: 99}})}})).status""")
-    assert r == 400
+        headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{hook_id: 1}})}})).status""")
+    assert r in (404, 405) and _project(app)["status"] == "approved"
 
 
 def test_broken_settings_file_is_explained_in_the_page(app):

@@ -323,6 +323,7 @@ function buildSteps() {                          // the cards are built once; re
   const cards = S.steps.map((s, i) => {
     const el = $("#stepTpl").content.firstElementChild.cloneNode(true);
     el.dataset.step = s.name;
+    el.classList.toggle("folded", !isOpen(s.name));      // from the first paint, not when the project's data arrives
     $(".num", el).textContent = String(i + 1).padStart(2, "0");
     $(".name", el).textContent = s.title.toUpperCase();
     $(".fold", el).setAttribute("aria-label", `${s.title}: show or hide details`);

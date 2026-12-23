@@ -160,7 +160,7 @@ def test_changing_a_step_model_and_think_is_saved_to_the_local_settings(page, ap
     local = json.loads((app.home / "config" / "settings.local.json").read_text())
     assert local["think"]["plot"] is (not before)
     defaults = json.loads((Path(__file__).resolve().parent.parent / "config" / "settings.json").read_text())
-    assert defaults["think"]["plot"] is True                              # the tracked file is untouched
+    assert defaults["think"]["plot"] is before                            # the tracked file is untouched
     assert "(offline)" in card.locator("select.model").inner_text()
 
 

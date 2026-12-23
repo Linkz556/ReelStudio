@@ -49,6 +49,7 @@ def _install_fakes(mp, ws):
     s["steps"]["overlays"] = "none"            # no FLUX
     s["steps"]["overlay_check"] = "none"       # no vision model
     s["overlays"]["sources"] = []              # no network
+    s["plots"]["min_usable"] = 1.0             # the test footage is 10 s long; a real plot under 12 s is dropped
     core.save_settings(s)
 
 

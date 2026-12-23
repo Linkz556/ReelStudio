@@ -138,6 +138,14 @@ def test_a_scheduled_reel_made_again_keeps_its_day_and_the_new_version_takes_it(
     assert days == {new[1]: day, "reel-b": before[1]["day"]}                  # HO1: same day, new video
     assert (client.FINISHED / "reel-a" / "reel-a.mp4").exists()               # the old video is not deleted
     assert client.finished_file(new[1], "video").path
+    for undo in (client.unapprove, lambda s: client.reject(s, note="")):      # changed your mind: the old video is back
+        undo(new[1])
+        assert seen() == before
+        client.approve(new[1])
+        assert {e["slug"]: e["day"] for e in seen()} == days
+    client.unapprove(new[1])
+    client.approve(new[0])                                                    # and the other plot can take the slot
+    assert {e["slug"]: e["day"] for e in seen()} == {new[0]: day, "reel-b": before[1]["day"]}
 
 
 # ------------------------------------------------------------------ over HTTP, on the real app

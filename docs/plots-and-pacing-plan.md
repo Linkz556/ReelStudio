@@ -21,7 +21,7 @@ Planned with Opus. Backend: Fable. Front end: Opus.
    A weak-ending plot is NOT rendered automatically; the user gets a button to render it.
    Changed by the user after the first test: when EVERY plot of a clip is weak, the best two are rendered.
    A scheduled reel that is made again keeps its calendar slot and its approved video; the new version
-   takes the slot when it is approved.
+   takes the slot when it is approved, and gives it back when it is unapproved or rejected.
 6. One goal per video: follow my journey / learn / try something.
    "Posting every day" CTA: only when said on camera - then it is always put in, after the payoff.
 7. Hands-off, but the plan (goal, hook, middle, ending) is visible in the app.

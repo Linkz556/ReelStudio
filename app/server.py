@@ -599,7 +599,27 @@ def _take_slot(reel: Project) -> None:
         if entries == old:
             return
         core.write_json(SCHEDULE, {"entries": entries})
-    Project(clip).update(approved_at=None, finished_path=None)
+    c = Project(clip)
+    c.update(approved_at=None, finished_path=None,
+             replaced={"by": reel.slug, "approved_at": c.state.get("approved_at"), "finished_path": c.state.get("finished_path")})
+
+
+def _give_slot_back(reel: Project) -> None:
+    """The new version is unapproved or rejected after all: the video it replaced goes out on that
+    day again (HO1), as long as it is still in Finished/. Call it before planner_state drops the entry."""
+    from .pipeline import current_slug
+    from .planner import hand_over
+    clip = current_slug(str(reel.state.get("plot_of") or ""))
+    was = Project(clip).state.get("replaced") if clip else None
+    if not isinstance(was, dict) or was.get("by") != reel.slug or not (FINISHED / clip / f"{clip}.mp4").is_file():
+        return
+    with file_lock(SCHEDULE):
+        old = _entries()
+        entries = hand_over(old, reel.slug, clip)
+        if entries == old:
+            return
+        Project(clip).update(approved_at=was.get("approved_at"), finished_path=was.get("finished_path"), replaced=None)
+        core.write_json(SCHEDULE, {"entries": entries})
 
 
 def _held(st: dict) -> bool:
@@ -630,7 +650,8 @@ def unapprove(slug: str):
             raise HTTPException(409, f"could not remove Finished/{slug} ({e.strerror or type(e).__name__}) "
                                      "- it is still approved") from None
         p.update(status="awaiting_review", finished_path=None, approved_at=None)
-        planner_state()                            # SY2: the reel leaves the calendar
+        _give_slot_back(p)                         # the video it replaced takes its day again
+        planner_state()                            # SY2: else the reel leaves the calendar
     BUS.publish({"type": "planner"})
     return {"ok": True}
 
@@ -639,6 +660,10 @@ def unapprove(slug: str):
 def reject(slug: str, note: str = Body("", embed=True)):
     p = _project(slug)
     _not_busy(slug)                                # the pipeline would overwrite the status
+    try:
+        _give_slot_back(p)
+    except ScheduleError:
+        pass                                       # the planner tab says what is wrong
     p.update(status="rejected", notes=p.state.get("notes", []) + [note] if note else p.state.get("notes", []))
     return {"ok": True}
 
